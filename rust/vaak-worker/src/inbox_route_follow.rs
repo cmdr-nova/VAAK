@@ -78,10 +78,10 @@ pub(crate) fn inboxes(doc: &Value) -> Option<(String, Option<String>)> {
 }
 
 /// PHP's Accept for a Follow (`ap_local_accept_and_follow_back`).
-pub(crate) fn accept_doc(local: &str, follow_id: &str, follower: &str, nonce: &str) -> Value {
+pub(crate) fn accept_doc(local: &str, follow_id: &str, follower: &str, suffix: &str) -> Value {
     json!({
         "@context": "https://www.w3.org/ns/activitystreams",
-        "id": format!("{local}/accepts/{nonce}"),
+        "id": format!("{local}/accepts/{suffix}"),
         "type": "Accept",
         "actor": local,
         "object": {"id": follow_id, "type": "Follow", "actor": follower, "object": local},
@@ -89,7 +89,8 @@ pub(crate) fn accept_doc(local: &str, follow_id: &str, follower: &str, nonce: &s
     })
 }
 
-fn nonce() -> String {
+/// The random tail of an Accept id (`bin2hex(random_bytes(10))`).
+fn accept_suffix() -> String {
     use rand::TryRng;
     let mut b = [0u8; 10];
     rand::rngs::SysRng.try_fill_bytes(&mut b).expect("os rng");
@@ -215,7 +216,7 @@ pub(crate) async fn route(
     let Some((priv_path, sign_key_id)) = crate::inbox_key_fetch::actor_key_paths(&acct.actor_key, &dir) else {
         return Routed::Defer("no_signer");
     };
-    let accept = accept_doc(&acct.local, &p.follow_id, &follower, &nonce());
+    let accept = accept_doc(&acct.local, &p.follow_id, &follower, &accept_suffix());
     let object_id = doc.get("object").and_then(as_id);
     let applied = apply(
         db,
@@ -401,10 +402,10 @@ mod tests {
 
     #[test]
     fn accept_matches_php_shape() {
-        let a = accept_doc("https://mkultra.monster/users/luna", "https://m.test/f/1", "https://m.test/users/a", "00ff");
-        assert_eq!(a["id"], "https://mkultra.monster/users/luna/accepts/00ff");
+        let a = accept_doc("https://mkultra.monster/users/luna", "https://m.test/f/1", "https://m.test/users/a", "tail");
+        assert_eq!(a["id"], "https://mkultra.monster/users/luna/accepts/tail");
         assert_eq!(a["object"]["object"], "https://mkultra.monster/users/luna");
         assert_eq!(a["to"], json!(["https://m.test/users/a"]));
-        assert_eq!(nonce().len(), 20);
+        assert_eq!(accept_suffix().len(), 20);
     }
 }
