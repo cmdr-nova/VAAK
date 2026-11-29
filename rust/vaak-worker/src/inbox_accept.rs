@@ -105,6 +105,7 @@ impl Accepted {
             Accepted::Routed(_, "local_undo_reblog") => "routed_local_undo_reblog",
             Accepted::Routed(_, "local_undo_quote") => "routed_local_undo_quote",
             Accepted::Routed(_, "local_observe") => "routed_local_observe",
+            Accepted::Routed(_, "local_accept_followback") => "routed_local_accept_followback",
             Accepted::Routed(_, _) => "routed_delete_noop",
         }
     }
@@ -350,7 +351,7 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
             return Ok(Accepted::Duplicate);
         }
     }
-    // Cutover F3/F4/F5: Rust routes a Delete, an Undo, a like or a boost itself when every guard
+    // Cutover F3/F4/F5/F6: Rust routes a Delete, an Undo, a like, a boost or a follow itself when every guard
     // holds; anything else, or any deferral, is spooled for the drain.
     if !mismatch {
         use crate::inbox_route_delete::Routed;
@@ -392,6 +393,21 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
                 )
                 .await,
             ),
+            "Follow" if crate::inbox_route_follow::enabled() => Some(
+                crate::inbox_route_follow::route(
+                    &mut db,
+                    &mut redis,
+                    &cfg.redis_queue_url,
+                    &cfg.notif_cache_dir,
+                    &ip,
+                    &key_id,
+                    uri.path(),
+                    &sig_path,
+                    &kind,
+                    body,
+                )
+                .await,
+            ),
             "Undo" if crate::inbox_route_undo::enabled() => Some(
                 crate::inbox_route_undo::route(&mut db, &mut redis, &cfg.notif_cache_dir, &blocked, &ip, &key_id, uri.path(), &sig_path, &kind, body)
                     .await,
@@ -403,7 +419,7 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
                 idle_return(db);
                 return Ok(Accepted::Routed(spool_id, result));
             }
-            Some(Routed::Defer(why)) if why != "not_delete" && why != "not_undo" && why != "not_like" => {
+            Some(Routed::Defer(why)) if why != "not_delete" && why != "not_undo" && why != "not_like" && why != "not_follow" => {
                 stat(cfg, &format!("route_defer_{why}")).await;
             }
             _ => {}

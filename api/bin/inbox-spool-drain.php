@@ -212,7 +212,7 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
 }
 
 /**
- * Cutover F5/F5b: a like or boost Rust routed itself leaves the phone push to PHP as a job
+ * Cutover F5/F5b/F6: a like, boost or follow Rust routed itself leaves the phone push to PHP as a job
  * on vaak:queue:inbox_webpush (rust/vaak-worker/src/inbox_route_like.rs). Same
  * call ap_local_observe makes after storing the mention row.
  */
@@ -226,6 +226,27 @@ function inbox_drain_webpush_job(PDO $db, string $raw): void
     $actor = (string) ($job['actor'] ?? '');
     $objectId = (string) ($job['object_id'] ?? '');
     $owner = (int) ($job['owner_user_id'] ?? 0);
+    if ($type === 'follow') {
+        // Cutover F6: the Follow branch's push, with the events row Rust wrote.
+        $eventId = (int) ($job['event_id'] ?? 0);
+        if ($actor === '' || $eventId < 1 || $owner < 1) {
+            return;
+        }
+        try {
+            require_once dirname(__DIR__) . '/ap-webpush.php';
+            if (!function_exists('ap_masto_notification_id_for_follow_event')) {
+                require_once dirname(__DIR__) . '/ap-r2.php';
+                require_once dirname(__DIR__) . '/ap-masto-entities.php';
+            }
+            $nid = function_exists('ap_masto_notification_id_for_follow_event')
+                ? ap_masto_notification_id_for_follow_event($eventId, isset($job['created_at']) ? (string) $job['created_at'] : null)
+                : null;
+            ap_webpush_notify_event('follow', $actor, $nid, null, $owner);
+        } catch (Throwable $e) {
+            error_log('[ap-webpush] rust follow hook: ' . $e->getMessage());
+        }
+        return;
+    }
     if (!in_array($type, ['favourite', 'reblog'], true) || $actor === '' || $objectId === '' || $owner < 1) {
         return;
     }
