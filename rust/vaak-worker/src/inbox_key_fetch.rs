@@ -245,7 +245,7 @@ fn user_agent() -> String {
 
 /// `ap_actor_key_paths` + `ap_request_actor_set`: the private key path and
 /// key id of a local account, or None for an empty key.
-fn actor_key_paths(actor_key: &str, dir: &str) -> Option<(String, String)> {
+pub(crate) fn actor_key_paths(actor_key: &str, dir: &str) -> Option<(String, String)> {
     let key: String = actor_key.trim().to_ascii_lowercase().chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
     if key.is_empty() {
         return None;
@@ -360,6 +360,45 @@ pub(crate) async fn fetch(
     let _: std::result::Result<(), _> = redis::cmd("SET").arg(neg_key(key_id)).arg(neg.to_string()).arg("EX").arg(NEG_TTL).query_async(redis).await;
     tracing::info!(key_id = %short(key_id), http = last_http, reason = %last_reason, "inbox key_fetch_fail");
     Err(Miss::Failed)
+}
+
+/// Redis key `ap_fetch_actor_doc` caches an actor document under.
+pub(crate) fn actor_doc_key(url: &str) -> String {
+    format!("vaak:actor-doc:{}", hex::encode(Sha256::digest(url.trim_end_matches('/').as_bytes())))
+}
+
+fn is_actor_doc(doc: &Value) -> bool {
+    doc.is_object() && (doc.get("type").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) || doc.get("inbox").is_some())
+}
+
+/// `ap_fetch_actor_doc`: the cached document (5 minutes, shared with PHP),
+/// else a signed GET of each candidate URL, cached on success. Shares the key
+/// fetch's per-actor and per-host budget. None on any miss.
+pub(crate) async fn actor_doc(redis: &mut redis::aio::ConnectionManager, actor: &str, as_actor: Option<&str>) -> Option<Value> {
+    let actor = actor.trim();
+    if actor.is_empty() || actor.len() > 500 || !actor.starts_with("https://") {
+        return None;
+    }
+    let urls = candidates(actor);
+    for url in &urls {
+        let cached: Option<String> = redis::cmd("GET").arg(actor_doc_key(url)).query_async(redis).await.ok()?;
+        if let Some(doc) = cached.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).filter(is_actor_doc) {
+            return Some(doc);
+        }
+    }
+    if !budget_take(redis, actor).await.ok()? {
+        return None;
+    }
+    let signer = signer(as_actor)?;
+    for url in &urls {
+        let Some(host) = crate::inbox_accept::host_of(url) else { continue };
+        let Some(addrs) = public_addrs(&host).await else { continue };
+        let Ok(got) = signed_get(&signer, url, &addrs).await else { continue };
+        let Some(doc) = got.body.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(is_actor_doc) else { continue };
+        let _: std::result::Result<(), _> = redis::cmd("SET").arg(actor_doc_key(url)).arg(doc.to_string()).arg("EX").arg(300).query_async(redis).await;
+        return Some(doc);
+    }
+    None
 }
 
 /// `ap_relay_is_accepted_key`: the key's host is an accepted relay's inbox host.
