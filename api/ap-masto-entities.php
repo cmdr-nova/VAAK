@@ -4042,7 +4042,12 @@ function ap_masto_status_context(int $statusId, array $opts = []): array
             && ap_masto_local_note_actor_id($remoteParentUrl) === null
             && !preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+/#', $remoteParentUrl)) {
             $ancestors = array_merge(
-                ap_masto_context_ancestors_from_object_url($remoteParentUrl, $maxDepth, $allowFetch),
+                ap_masto_context_ancestors_from_object_url(
+                    $remoteParentUrl,
+                    $maxDepth,
+                    $allowFetch,
+                    !empty($opts['bluesky_ancestors'])
+                ),
                 $ancestors
             );
         }
@@ -4133,8 +4138,12 @@ function ap_masto_status_context(int $statusId, array $opts = []): array
  *
  * @return list<array<string,mixed>>
  */
-function ap_masto_context_ancestors_from_object_url(string $objectUrl, int $maxDepth = 20, bool $allowFetch = true): array
-{
+function ap_masto_context_ancestors_from_object_url(
+    string $objectUrl,
+    int $maxDepth = 20,
+    bool $allowFetch = true,
+    bool $bluesky = false
+): array {
     $ancestors = [];
     $curUrl = rtrim($objectUrl, '/');
     $seenUrl = [];
@@ -4144,6 +4153,34 @@ function ap_masto_context_ancestors_from_object_url(string $objectUrl, int $maxD
             break;
         }
         $seenUrl[$curUrl] = true;
+
+        // A Bluesky parent (a reply made on the Bluesky app and imported, or
+        // one composed in VAAK) has no AS2 document. Use its local twin when
+        // there is one, else the cached / AppView post, then follow its own
+        // reply ref. Opt-in: only the in-app Status page paints these cards.
+        if ($bluesky && str_starts_with($curUrl, 'https://bsky.app/profile/')) {
+            if (!function_exists('ap_bsky_feed_item_from_any_url')) {
+                require_once __DIR__ . '/ap-bsky.php';
+            }
+            $twin = ap_bsky_local_note_id_for_at_uri($curUrl, 0, false);
+            $twin = is_string($twin) ? rtrim($twin, '/') : '';
+            if ($twin !== '' && str_starts_with($twin, 'https://') && !isset($seenUrl[$twin])) {
+                $curUrl = $twin;
+                $depth--;
+                continue;
+            }
+            $item = ap_bsky_feed_item_from_any_url($curUrl, 0, $allowFetch);
+            $post = is_array($item['post'] ?? null) ? $item['post'] : null;
+            $card = is_array($post) && function_exists('ap_normalize_from_bsky_post')
+                ? ap_normalize_from_bsky_post($item) : null;
+            if (!is_array($card)) {
+                break;
+            }
+            array_unshift($ancestors, $card);
+            $next = trim((string) ($post['record']['reply']['parent']['uri'] ?? ''));
+            $curUrl = str_starts_with($next, 'at://') ? rtrim(ap_bsky_https_url_from_at_uri($next, null), '/') : '';
+            continue;
+        }
 
         // A Nostr parent (https://njump.me/note1…) that is a crosspost of a
         // local post: walk on from that post. Other Nostr notes have no AS2

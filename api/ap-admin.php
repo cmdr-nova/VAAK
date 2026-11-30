@@ -14593,8 +14593,19 @@ function admin_direct_event_content_blocked(array $event): bool
 function admin_direct_filter_blocked_statuses(array $cards): array
 {
     $out = [];
+    $owner = null;
     foreach ($cards as $card) {
-        if (is_array($card) && !admin_direct_status_content_blocked($card)) $out[] = $card;
+        if (!is_array($card) || admin_direct_status_content_blocked($card)) continue;
+        // Bluesky parents (Status page ancestors) keep the same block/mute
+        // checks as posts in an opened Bluesky thread.
+        $bskyPost = $card['bsky_post'] ?? null;
+        $bskyPost = is_array($bskyPost['post'] ?? null) ? $bskyPost['post'] : $bskyPost;
+        if (is_array($bskyPost) && str_starts_with((string) ($bskyPost['uri'] ?? ''), 'at://')
+            && function_exists('admin_library_bsky_item_allowed')) {
+            $owner ??= admin_owner_user_id();
+            if (!admin_library_bsky_item_allowed(['post' => $bskyPost], $owner, 0, true)) continue;
+        }
+        $out[] = $card;
     }
     return $out;
 }
@@ -26149,6 +26160,7 @@ if ($isPartial && $view === 'status' && isset($_GET['thread'])) {
         $ctx = ap_masto_status_context((int) $stStatusId, [
             'allow_fetch' => true,
             'max_ancestor_depth' => 12,
+            'bluesky_ancestors' => true,
         ]);
         $stAncestors = admin_direct_filter_blocked_statuses(is_array($ctx['ancestors'] ?? null) ? $ctx['ancestors'] : []);
         $stDescendants = admin_direct_filter_blocked_statuses(is_array($ctx['descendants'] ?? null) ? $ctx['descendants'] : []);
@@ -35711,7 +35723,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           $stAncestors = [];
           $stDescendants = [];
           // First paint: cache-only thread walk (no sync AS2). Deeper parents load via AJAX.
-          $stCtxOpts = ['allow_fetch' => false, 'max_ancestor_depth' => 20];
+          $stCtxOpts = ['allow_fetch' => false, 'max_ancestor_depth' => 20, 'bluesky_ancestors' => true];
           if (is_array($stEvent)) {
               $stEvent['_fetch_reply_parent'] = false;
               $stStatusId = ap_masto_event_status_id(
@@ -35815,6 +35827,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               $ctx = ap_masto_status_context((int) $stStatusId, [
                   'allow_fetch' => true,
                   'max_ancestor_depth' => 12,
+                  'bluesky_ancestors' => true,
               ]);
               $stAncestors = admin_direct_filter_blocked_statuses(is_array($ctx['ancestors'] ?? null) ? $ctx['ancestors'] : []);
               $stDescendants = admin_direct_filter_blocked_statuses(is_array($ctx['descendants'] ?? null) ? $ctx['descendants'] : $stDescendants);

@@ -16,6 +16,11 @@ declare(strict_types=1);
  * CDN-pointing rows (no storage key) plus its alt text back. Posts AppView no
  * longer serves are repaired from the stored attachments, without alt text.
  *
+ * And reply parents: a reply made on the Bluesky app to someone else's post
+ * was imported with no in_reply_to, so it painted as a standalone post. Each
+ * import whose record has a reply ref and a blank in_reply_to now gets its
+ * parent (local twin, else the parent's bsky.app permalink).
+ *
  * Not installed as cron and not run by deploy. Run --dry-run first.
  *
  *   php api/bin/bsky-import-links-backfill.php --user=cmdr_nova --dry-run
@@ -139,7 +144,18 @@ foreach (array_chunk($missing, 25) as $chunk) {
 
 $updated = [];
 $mediaUpdated = [];
+$replyUpdated = [];
 $errors = 0;
+foreach ($posts as $uri => $post) {
+    $r = ap_bsky_repair_imported_note_reply($byUri[$uri], $post, $ownerId, $dryRun);
+    if (empty($r['ok'])) {
+        $errors++;
+        continue;
+    }
+    if (!empty($r['updated'])) {
+        $replyUpdated[] = $byUri[$uri] . ' -> ' . (string) ($r['in_reply_to'] ?? '');
+    }
+}
 foreach ($posts as $uri => $post) {
     $r = ap_bsky_repair_imported_note_content($byUri[$uri], $post, $dryRun);
     if (empty($r['ok'])) {
@@ -160,7 +176,7 @@ foreach ($byUri as $uri => $noteId) {
         $mediaUpdated[] = $noteId;
     }
 }
-if (!$dryRun && ($updated !== [] || $mediaUpdated !== [])) {
+if (!$dryRun && ($updated !== [] || $mediaUpdated !== [] || $replyUpdated !== [])) {
     ap_timeline_cache_invalidate_owner($ownerId);
     if (function_exists('admin_tl_cache_clear')) {
         admin_tl_cache_clear();
@@ -168,7 +184,7 @@ if (!$dryRun && ($updated !== [] || $mediaUpdated !== [])) {
 }
 
 fwrite(STDOUT, sprintf(
-    "bsky-import-links-backfill user=%s dry_run=%d imported_rows=%d with_uri=%d found=%d appview_fetched=%d failed_batches=%d %s=%d media_%s=%d errors=%d\n",
+    "bsky-import-links-backfill user=%s dry_run=%d imported_rows=%d with_uri=%d found=%d appview_fetched=%d failed_batches=%d %s=%d media_%s=%d reply_%s=%d errors=%d\n",
     $user,
     $dryRun ? 1 : 0,
     $rows,
@@ -180,6 +196,8 @@ fwrite(STDOUT, sprintf(
     count($updated),
     $dryRun ? 'would_update' : 'updated',
     count($mediaUpdated),
+    $dryRun ? 'would_update' : 'updated',
+    count($replyUpdated),
     $errors
 ));
 if ($firstError !== '') {
@@ -190,4 +208,7 @@ foreach (array_slice($updated, 0, 20) as $id) {
 }
 foreach (array_slice($mediaUpdated, 0, 20) as $id) {
     fwrite(STDOUT, "  media {$id}\n");
+}
+foreach (array_slice($replyUpdated, 0, 20) as $line) {
+    fwrite(STDOUT, "  reply {$line}\n");
 }
