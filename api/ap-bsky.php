@@ -14836,6 +14836,27 @@ function ap_bsky_split_thread_text(string $text, int $limit = AP_BSKY_POST_GRAPH
 }
 
 /**
+ * Drop the run of fediverse-style @user@host handles at the start of a reply
+ * mirrored to Bluesky ("@ada@remote.example @bea@other.example hi" -> "hi").
+ * Stops at the first word that is not one. Bluesky handles (@alice.bsky.social,
+ * or the @alice.bsky.social@bsky.app alias) and bare local @user stay, since
+ * those become mention facets or were typed on purpose. Handles later in the
+ * text are untouched.
+ */
+function ap_bsky_strip_leading_fedi_mentions(string $text): string
+{
+    $text = str_replace(["\r\n", "\r"], "\n", $text);
+    $out = $text;
+    while (preg_match('/^\s*@([^\s@]+)@([^\s@]+\.[^\s@]+?)[.,:;!?]*(?=\s|$)/u', $out, $m)) {
+        if (strtolower($m[2]) === 'bsky.app') {
+            break;
+        }
+        $out = (string) substr($out, strlen($m[0]));
+    }
+    return $out === $text ? $text : trim($out);
+}
+
+/**
  * Build app.bsky.richtext.facet list for URLs and hashtags (byte offsets).
  *
  * @return list<array<string,mixed>>
@@ -15278,6 +15299,15 @@ function ap_bsky_crosspost_status_inner(
     // empty commentary — never mirror those placeholders onto Bluesky.
     if (in_array($plainText, ['(media)', '(poll)', '(quote)'], true)) {
         $plainText = '';
+    }
+    // A reply that threads on Bluesky does not need the fediverse @user@host
+    // seed the composer put in front: Bluesky links it by the reply ref, and
+    // those handles would only show as unlinked text there.
+    if (is_array($replyRef)) {
+        $stripped = ap_bsky_strip_leading_fedi_mentions($plainText);
+        if ($stripped !== '' || $mediaLocalIds !== [] || $quoteRef !== null) {
+            $plainText = $stripped;
+        }
     }
     $spoilerText = trim(ap_fix_utf8($spoilerText));
     if ($spoilerText !== '') {

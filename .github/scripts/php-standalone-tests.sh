@@ -57,6 +57,7 @@ php_tests=(
   api/bin/bsky-reply-parent-pending-smoke.php
   api/bin/bsky-appview-takedown-smoke.php
   api/bin/bluemoji-facet-smoke.php
+  api/bin/bsky-reply-strip-fedi-mentions-smoke.php
   api/bin/bite-ingest-notify-smoke.php
   api/bin/notif-push-id-smoke.php
   api/bin/webpush-browser-subs-smoke.php
