@@ -5831,6 +5831,109 @@ function ap_bsky_repair_imported_note_content(string $noteId, array $post, bool 
 }
 
 /**
+ * in_reply_to for a post imported from the Bluesky appview.
+ *
+ * A parent with a local twin (our own earlier post, imported or mirrored)
+ * links to that note; an uncached own parent is imported first. Any other
+ * parent (someone else's Bluesky post) links to its bsky.app permalink in
+ * DID form, the same shape a reply composed in VAAK stores. Before this, a
+ * reply to another account was saved with no parent at all, so it painted as
+ * a standalone post with no thread above it.
+ *
+ * @param array<string,mixed> $record app.bsky.feed.post record
+ */
+function ap_bsky_import_reply_parent_target(int $ownerUserId, array $record, int $depth = 0): ?string
+{
+    $reply = is_array($record['reply'] ?? null) ? $record['reply'] : null;
+    $parentUri = is_array($reply['parent'] ?? null) ? trim((string) ($reply['parent']['uri'] ?? '')) : '';
+    if (!preg_match('~^at://(did:[^/\s]+)/app\.bsky\.feed\.post/([^/\s?#]+)$~', $parentUri, $m)) {
+        return null;
+    }
+    $parentNote = ap_bsky_local_note_id_for_at_uri($parentUri, $ownerUserId);
+    if (!is_string($parentNote) || !str_starts_with($parentNote, 'https://')) {
+        $parentNote = null;
+        $parentItem = ap_bsky_post_item_by_uri($parentUri);
+        $parentPost = is_array($parentItem['post'] ?? null) ? $parentItem['post'] : null;
+        if (is_array($parentPost) && $depth < 4) {
+            // Only imports our own posts; anyone else's comes back skipped.
+            $parentImp = ap_bsky_import_own_post_as_local($ownerUserId, $parentPost, $depth + 1);
+            if (!empty($parentImp['note_id']) && is_string($parentImp['note_id'])
+                && str_starts_with($parentImp['note_id'], 'https://')) {
+                $parentNote = $parentImp['note_id'];
+            }
+        }
+    }
+    if (is_string($parentNote)) {
+        return rtrim($parentNote, '/');
+    }
+    return 'https://bsky.app/profile/' . $m[1] . '/post/' . rawurlencode($m[2]);
+}
+
+/**
+ * Give an earlier import its missing reply parent (see
+ * ap_bsky_import_reply_parent_target). Only fills a blank in_reply_to.
+ *
+ * @param array<string,mixed> $post PostView
+ * @return array{ok:bool,updated:bool,in_reply_to?:string,error?:string}
+ */
+function ap_bsky_repair_imported_note_reply(string $noteId, array $post, int $ownerUserId, bool $dryRun = false): array
+{
+    $noteId = rtrim(trim($noteId), '/');
+    $record = is_array($post['record'] ?? null) ? $post['record'] : [];
+    if ($noteId === '' || !is_array($record['reply'] ?? null)) {
+        return ['ok' => true, 'updated' => false];
+    }
+    try {
+        $st = ap_db()->prepare('SELECT id, in_reply_to, raw_create_json, create_id FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1');
+        $st->execute([$noteId, $noteId . '/']);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return ['ok' => false, 'updated' => false, 'error' => 'Note missing'];
+        }
+        if (trim((string) ($row['in_reply_to'] ?? '')) !== '') {
+            return ['ok' => true, 'updated' => false];
+        }
+        $create = json_decode((string) ($row['raw_create_json'] ?? ''), true);
+        if (!is_array($create) || !is_array($create['object'] ?? null)
+            || (string) ($create['object']['vaakOrigin'] ?? '') !== 'bluesky') {
+            return ['ok' => true, 'updated' => false];
+        }
+        $target = ap_bsky_import_reply_parent_target($ownerUserId, $record, 1);
+        if ($target === null || $target === $noteId) {
+            return ['ok' => true, 'updated' => false];
+        }
+        if ($dryRun) {
+            return ['ok' => true, 'updated' => true, 'in_reply_to' => $target];
+        }
+        $create['object']['inReplyTo'] = $target;
+        ap_db()->prepare('UPDATE outbox_notes SET in_reply_to = ?, raw_create_json = ? WHERE id = ?')->execute([
+            $target,
+            json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            (string) $row['id'],
+        ]);
+        // A local parent also threads through masto_statuses (status context,
+        // Mastodon clients); a Bluesky parent is walked from outbox in_reply_to.
+        if (str_starts_with($target, 'https://mkultra.monster/') && function_exists('ap_masto_status_by_note_id')) {
+            $prow = ap_masto_status_by_note_id($target);
+            $parentLocal = is_array($prow) ? (int) ($prow['local_id'] ?? 0) : 0;
+            if ($parentLocal > 0) {
+                ap_db()->prepare('UPDATE masto_statuses SET in_reply_to_local_id = ? WHERE note_id = ? AND in_reply_to_local_id IS NULL')
+                    ->execute([$parentLocal, (string) $row['id']]);
+            }
+        }
+        if (function_exists('ap_public_doc_invalidate_note')) {
+            ap_public_doc_invalidate_note($noteId, (string) ($row['create_id'] ?? '') ?: null);
+        }
+        if (function_exists('ap_timeline_cache_invalidate_owner')) {
+            ap_timeline_cache_invalidate_owner($ownerUserId);
+        }
+        return ['ok' => true, 'updated' => true, 'in_reply_to' => $target];
+    } catch (Throwable $e) {
+        return ['ok' => false, 'updated' => false, 'error' => $e->getMessage()];
+    }
+}
+
+/**
  * Import a Bluesky-native post (authored by the connected account) as a local
  * VAAK outbox note for Your Posts + HTML profile. Does NOT federate Create.
  *
@@ -5863,6 +5966,7 @@ function ap_bsky_import_own_post_as_local(int $ownerUserId, array $post, int $de
         $existing = rtrim($existing, '/');
         $repaired = ap_bsky_repair_imported_note_quote($existing, $post, $ownerUserId);
         $relinked = ap_bsky_repair_imported_note_content($existing, $post);
+        ap_bsky_repair_imported_note_reply($existing, $post, $ownerUserId);
         if (!empty($relinked['updated'])) {
             if (function_exists('ap_timeline_cache_invalidate_owner')) {
                 ap_timeline_cache_invalidate_owner($ownerUserId);
@@ -5911,6 +6015,7 @@ function ap_bsky_import_own_post_as_local(int $ownerUserId, array $post, int $de
             $repaired = ap_bsky_repair_imported_note_quote($noteId, $post, $ownerUserId);
             $relinked = ap_bsky_repair_imported_note_content($noteId, $post);
             $remedia = ap_bsky_repair_imported_note_media($noteId, $post, $ownerUserId);
+            ap_bsky_repair_imported_note_reply($noteId, $post, $ownerUserId);
             if (!empty($relinked['updated']) || !empty($remedia['updated'])) {
                 if (function_exists('ap_timeline_cache_invalidate_owner')) {
                     ap_timeline_cache_invalidate_owner($ownerUserId);
@@ -5929,25 +6034,7 @@ function ap_bsky_import_own_post_as_local(int $ownerUserId, array $post, int $de
     }
 
     // Ensure parent self-thread notes exist first (HTML profile reply threading).
-    $inReplyTo = null;
-    $reply = is_array($record['reply'] ?? null) ? $record['reply'] : null;
-    $parentUri = is_array($reply['parent'] ?? null) ? trim((string) ($reply['parent']['uri'] ?? '')) : '';
-    if (str_starts_with($parentUri, 'at://')) {
-        $parentNote = ap_bsky_local_note_id_for_at_uri($parentUri, $ownerUserId);
-        if (!is_string($parentNote) || !str_starts_with($parentNote, 'https://')) {
-            $parentItem = ap_bsky_post_item_by_uri($parentUri);
-            $parentPost = is_array($parentItem['post'] ?? null) ? $parentItem['post'] : null;
-            if (is_array($parentPost)) {
-                $parentImp = ap_bsky_import_own_post_as_local($ownerUserId, $parentPost, $depth + 1);
-                if (!empty($parentImp['note_id']) && is_string($parentImp['note_id'])) {
-                    $parentNote = $parentImp['note_id'];
-                }
-            }
-        }
-        if (is_string($parentNote) && str_starts_with($parentNote, 'https://')) {
-            $inReplyTo = rtrim($parentNote, '/');
-        }
-    }
+    $inReplyTo = ap_bsky_import_reply_parent_target($ownerUserId, $record, $depth);
 
     $text = trim((string) ($record['text'] ?? ''));
     $published = trim((string) ($record['createdAt'] ?? ($post['indexedAt'] ?? '')));
