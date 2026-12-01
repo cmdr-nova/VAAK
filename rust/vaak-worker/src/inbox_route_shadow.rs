@@ -28,6 +28,8 @@
 //! when that account approves followers by hand (`actor_profile.
 //! manually_approves`), else `local_accept_followback {owner_user_id}`. The
 //! drain checks the result and the `ap_follow_requests` or `followers` row.
+//!
+//! Cutover F7 adds `Accept` and `Reject` (`inbox_route_response`).
 
 use std::time::Duration;
 
@@ -160,6 +162,16 @@ async fn query(db: &Client, ids: &[String]) -> anyhow::Result<&'static str> {
 /// or is slow. `path` is the inbox path (a personal inbox picks the owner).
 pub(crate) async fn predict(db: &Client, body: &[u8], path: &str) -> Option<String> {
     let doc: Value = serde_json::from_slice(body).ok()?;
+    if let Some(r) = crate::inbox_route_response::classify(&doc) {
+        return match tokio::time::timeout(PREDICT_TIMEOUT, crate::inbox_route_response::predict(db, &r)).await {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "inbox route shadow accept/reject lookup failed");
+                None
+            }
+            Err(_) => None,
+        };
+    }
     if let Some(target) = follow_target(&doc) {
         // None from the lookup: no active local account (PHP falls through).
         return match tokio::time::timeout(PREDICT_TIMEOUT, predict_follow(db, &target)).await {
