@@ -348,4 +348,69 @@ $check((int) ($shadow['disagree:local_accept_followback'] ?? 0) === 1,
     'F6: a follow PHP could not complete is a disagreement (' . json_encode($shadow) . ')');
 $seedAlice();
 
+// Cutover F7 shadow: Accept and Reject of what we sent. Rust predicts the
+// branch PHP takes (quote, relay, outbound follow, ack, or none of them) and
+// the row it writes; the drain agrees on each.
+$f5Actor = 'https://mkultra.monster/users/f5_owner';
+$db->exec("INSERT INTO ap_relays (inbox_url, state, follow_activity_id, created_at, updated_at)
+           VALUES ('https://relay-f7.test/inbox', 'pending', 'https://mkultra.monster/relay-follows/f7', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')");
+$relayId = (int) $db->query("SELECT id FROM ap_relays WHERE inbox_url = 'https://relay-f7.test/inbox'")->fetchColumn();
+$carol = 'https://remote.test/users/carol';
+$db->prepare("INSERT INTO following (owner_actor_id, actor_id, followed_at, host, follow_state, follow_activity_id, state_at)
+              VALUES (?, ?, '2026-01-01T00:00:00Z', 'remote.test', 'pending', 'https://mkultra.monster/follows/f7-2', '2026-01-01T00:00:00Z')")
+    ->execute([$f5Actor, $carol]);
+$f7Cases = [
+    // [label, activity, predicted result]
+    ['Accept of our follow (embedded)',
+        ['id' => $alice . '#accepts/f7-1', 'type' => 'Accept', 'actor' => $alice,
+         'object' => ['id' => 'https://mkultra.monster/follows/f7-1', 'type' => 'Follow', 'actor' => $f5Actor, 'object' => $alice]],
+        "follow_accepted {$f5Actor} {$alice}"],
+    ['Reject of our follow by id (same host signer)',
+        ['id' => $alice . '#rejects/f7-2', 'type' => 'Reject', 'actor' => $alice, 'object' => 'https://mkultra.monster/follows/f7-2/'],
+        "follow_rejected {$f5Actor} {$carol}"],
+    ['Accept of our relay follow',
+        ['id' => $alice . '#accepts/f7-3', 'type' => 'Accept', 'actor' => $alice,
+         'object' => ['id' => 'https://mkultra.monster/relay-follows/f7', 'type' => 'Follow', 'actor' => $f5Actor,
+                      'object' => 'https://www.w3.org/ns/activitystreams#Public']],
+        "relay_accepted {$relayId}"],
+    ['Accept of a follow of us (ack)',
+        ['id' => $alice . '#accepts/f7-4', 'type' => 'Accept', 'actor' => $alice,
+         'object' => ['id' => $alice . '#follows/f7-4', 'type' => 'Follow', 'actor' => $alice, 'object' => $f5Actor]],
+        'follow_accept_ack'],
+    ['Reject of something unknown',
+        ['id' => $alice . '#rejects/f7-5', 'type' => 'Reject', 'actor' => $alice, 'object' => 'https://remote.test/nothing/f7-5'],
+        'response_none'],
+    ['Accept of a quote request',
+        ['id' => $alice . '#accepts/f7-6', 'type' => 'Accept', 'actor' => $alice,
+         'object' => ['id' => $f5Actor . '/notes/f7-missing/quote', 'type' => 'QuoteRequest', 'actor' => $f5Actor,
+                      'object' => $alice . '/notes/1', 'instrument' => $f5Actor . '/notes/f7-missing']],
+        'quote'],
+];
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+foreach ($f7Cases as [$label, $doc, $want]) {
+    $body = json_encode($doc, JSON_UNESCAPED_SLASHES);
+    [$status] = smoke_post($rust, '/inbox', $body, $aliceKey, $priv);
+    $check($status === 202, "F7: {$label} is spooled (got {$status})");
+    $predicted = $db->query("SELECT r.rust_result FROM ap_inbox_spool s JOIN ap_inbox_route_shadow r ON r.spool_id = s.id
+                             WHERE s.body = " . $db->quote($body))->fetchColumn();
+    $check($predicted === $want, "F7: Rust predicts the {$label} (got " . var_export($predicted, true) . ')');
+}
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['agree'] ?? 0) === count($f7Cases) && !isset($shadow['disagree']) && !isset($shadow['skipped']),
+    'F7: the drain agrees on every Accept/Reject and the row it wrote (' . json_encode($shadow) . ')');
+$state = $db->query("SELECT follow_state FROM following WHERE actor_id = " . $db->quote($carol))->fetchColumn();
+$check($state === 'rejected', 'F7: PHP marked the rejected follow');
+// A prediction naming the wrong row is caught.
+$db->exec("UPDATE ap_relays SET state = 'pending' WHERE id = {$relayId}");
+$again = json_encode(['id' => $alice . '#accepts/f7-7', 'type' => 'Reject', 'actor' => $alice, 'object' => 'https://mkultra.monster/relay-follows/f7'], JSON_UNESCAPED_SLASHES);
+[$status] = smoke_post($rust, '/inbox', $again, $aliceKey, $priv);
+$db->exec("UPDATE ap_inbox_route_shadow SET rust_result = 'relay_rejected 999999'
+           WHERE spool_id = (SELECT id FROM ap_inbox_spool WHERE body = " . $db->quote($again) . ")");
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['disagree:relay_rejected'] ?? 0) === 1,
+    'F7: a prediction naming a row PHP did not write is a disagreement (' . json_encode($shadow) . ')');
+
 echo "inbox-rust-accept: {$n} checks passed\n";

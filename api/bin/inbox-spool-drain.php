@@ -212,6 +212,77 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
 }
 
 /**
+ * Cutover F7 shadow: an Accept or Reject. Rust predicted "quote" (agrees with
+ * any quote_* result), "relay_accepted|relay_rejected {relay_id}",
+ * "follow_accepted|follow_rejected {owner} {followed}", "follow_accept_ack" or
+ * "response_none" (none of those branches: agrees with any other result).
+ * Agree on a relay or follow result also needs the row PHP wrote: that
+ * ap_relays state, or that following row's follow_state. PHP outcomes from
+ * before the router (a block, a drain-level drop) count as skipped.
+ */
+function inbox_drain_response_shadow_note(PDO $db, int $id, string $rust, string $php): void
+{
+    $parts = explode(' ', $rust, 3);
+    $rustResult = $parts[0];
+    $branch = ['relay_accepted', 'relay_rejected', 'follow_accepted', 'follow_rejected', 'follow_accept_ack'];
+    $field = 'agree';
+    $why = '';
+    if ($php === 'blocked' || $php === 'actor_mismatch' || $php === 'forward_dropped' || $php === 'bad_json'
+        || $php === 'bad_key' || str_starts_with($php, 'rejected:')) {
+        $field = 'skipped';
+    } elseif ($rustResult === 'quote') {
+        if (!str_starts_with($php, 'quote_')) {
+            $field = 'disagree';
+            $why = 'result';
+        }
+    } elseif ($rustResult === 'response_none') {
+        if (str_starts_with($php, 'quote_') || in_array($php, $branch, true)) {
+            $field = 'disagree';
+            $why = 'result';
+        }
+    } elseif ($php !== $rustResult) {
+        $field = 'disagree';
+        $why = 'result';
+    } else {
+        try {
+            if (str_starts_with($rustResult, 'relay_')) {
+                $st = $db->prepare('SELECT state FROM ap_relays WHERE id = ?');
+                $st->execute([(int) ($parts[1] ?? 0)]);
+                $want = $rustResult === 'relay_accepted' ? 'accepted' : 'rejected';
+                if ($st->fetchColumn() !== $want) {
+                    $field = 'disagree';
+                    $why = 'relay_state';
+                }
+            } elseif ($rustResult !== 'follow_accept_ack') {
+                $st = $db->prepare('SELECT follow_state FROM following WHERE owner_actor_id = ? AND actor_id = ? LIMIT 1');
+                $st->execute([(string) ($parts[1] ?? ''), (string) ($parts[2] ?? '')]);
+                $want = $rustResult === 'follow_accepted' ? 'accepted' : 'rejected';
+                if ($st->fetchColumn() !== $want) {
+                    $field = 'disagree';
+                    $why = 'following_state';
+                }
+            }
+        } catch (Throwable $e) {
+            $field = 'skipped';
+        }
+    }
+    if ($field === 'disagree') {
+        ap_log(sprintf('route_shadow_disagree id=%d rust=%s php=%s why=%s', $id, $rustResult, $php, $why));
+    }
+    $redis = function_exists('ap_redis_client') ? ap_redis_client() : null;
+    if (!$redis) {
+        return;
+    }
+    try {
+        $redis->hIncrBy('vaak:inbox_route_shadow:stats:v1', $field, 1);
+        $redis->hIncrBy('vaak:inbox_route_shadow:stats:v1', $field . ':' . $rustResult, 1);
+        $redis->expire('vaak:inbox_route_shadow:stats:v1', 14 * 86400);
+    } catch (Throwable $e) {
+        // Shadow stats only.
+    }
+}
+
+/**
  * Cutover F5/F5b/F6: a like, boost or follow Rust routed itself leaves the phone push to PHP as a job
  * on vaak:queue:inbox_webpush (rust/vaak-worker/src/inbox_route_like.rs). Same
  * call ap_local_observe makes after storing the mention row.
@@ -397,6 +468,11 @@ while (time() < $deadline) {
             $rust = inbox_drain_route_shadow_result($db, $id);
             if ($rust !== null) {
                 inbox_drain_follow_shadow_note($db, $id, $rust, (string) $out['result'], (string) $row['body']);
+            }
+        } elseif ($shadowType === 'accept' || $shadowType === 'reject') {
+            $rust = inbox_drain_route_shadow_result($db, $id);
+            if ($rust !== null) {
+                inbox_drain_response_shadow_note($db, $id, $rust, (string) $out['result']);
             }
         }
     } catch (Throwable $e) {
