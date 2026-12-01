@@ -13761,6 +13761,7 @@ if ($prefillReplyTo !== '' && $prefillEditNote === '' && $prefillDraftId <= 0) {
 }
 // Replies seed the textarea with @author (+ other mentions) so you can keep typing.
 // Continuing your own post still prefills the other people that post mentioned.
+// Bluesky posts get no seed: replies thread by reply ref there, not by @mention.
 $replyIsSelf = $prefillReplyTo !== ''
     && function_exists('vaak_is_own_url')
     && vaak_is_own_url($prefillReplyTo)
@@ -13771,6 +13772,7 @@ if (
     && $prefillEditNote === ''
     && $prefillDraftId <= 0
     && $prefillEditContent === ''
+    && !(function_exists('admin_reply_target_is_bluesky') && admin_reply_target_is_bluesky($prefillReplyTo))
 ) {
     $seedHandles = [];
     if ($prefillMention !== '') {
@@ -21524,6 +21526,24 @@ function actor_handle(?string $actorId, ?string $username = null, bool $allowFet
         return $base !== '' ? ('@' . $base . '@' . $host) : $host;
     }
     return (string) $actorId;
+}
+
+/**
+ * True when a reply target is a Bluesky post (at:// record or bsky.app post
+ * link). Bluesky threads replies through the record's reply ref, and its apps
+ * never prefill the parent author's @handle, so the composer leaves the text
+ * empty for these. Mentions typed by hand still get facets on send. Bridgy
+ * copies (bsky.brid.gy/...) go out over ActivityPub and keep the fediverse
+ * @mention seed. Same rule as vaakIsBlueskyPostUrl() in vaak-15.js.
+ */
+function admin_reply_target_is_bluesky(string $url): bool
+{
+    $url = trim($url);
+    if ($url === '') {
+        return false;
+    }
+    return (bool) preg_match('~^at://[^/\s]+/app\.bsky\.feed\.post/[^/\s]+$~i', $url)
+        || (bool) preg_match('~^https://(?:www\.)?bsky\.app/profile/[^/\s]+/post/[^/?#\s]+/?(?:[?#].*)?$~i', $url);
 }
 
 /**

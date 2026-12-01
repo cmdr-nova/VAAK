@@ -239,6 +239,7 @@ node_tests=(
   api/bin/paste-media-regression.js
   api/bin/home-feed-chip-regression.js
   api/bin/compose-quote-reset-regression.js
+  api/bin/bsky-reply-no-mention-regression.js
 )
 for test in "${node_tests[@]}"; do
   echo "==> ${test}"

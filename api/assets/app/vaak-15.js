@@ -1008,6 +1008,17 @@
     return !!(m && self && self !== '__guest__' && m[1].toLowerCase() === self);
   }
 
+  // Bluesky post targets (at:// record or bsky.app post link). Bluesky threads
+  // replies through the record's reply ref and its apps never prefill the
+  // parent author's @handle, so the reply composer starts empty for these.
+  // Bridgy copies (bsky.brid.gy) go out over ActivityPub and keep the seed.
+  // Same rule as admin_reply_target_is_bluesky() in ap-admin.php.
+  function vaakIsBlueskyPostUrl(url) {
+    const u = String(url || '').trim();
+    return /^at:\/\/[^/\s]+\/app\.bsky\.feed\.post\/[^/\s]+$/i.test(u)
+      || /^https:\/\/(?:www\.)?bsky\.app\/profile\/[^/\s]+\/post\/[^/?#\s]+\/?(?:[?#].*)?$/i.test(u);
+  }
+
   function applyReplyQuoteChrome(opts) {
     opts = opts || {};
     if (typeof window.__apResetComposeChrome === 'function') {
@@ -1079,6 +1090,8 @@
       const self = String(window.VAAK_ACTOR_KEY || '').trim().replace(/^@+/, '').toLowerCase();
       if (peer && peer[1].toLowerCase() !== self) mentionParts.push('@' + peer[1]);
     }
+    // Bluesky replies: no @handle seed, matching the Bluesky apps.
+    if (!quoteObject && vaakIsBlueskyPostUrl(replyUrl)) mentionParts.length = 0;
     const mentionSeed = mentionParts.join(' ');
     if (ta) {
       delete ta.dataset.autoMention;
