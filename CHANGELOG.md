@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.95.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.95.0) - 2026-12-01
+
+### ✨ Features
+* Shadow-predict incoming Accept and Reject (cutover F7) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/469
+* Drop the auto @handle on replies to Bluesky posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/470
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.94.0...v0.95.0
+
 ## [0.94.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.94.0) - 2026-12-01
 
 ### ✨ Features
