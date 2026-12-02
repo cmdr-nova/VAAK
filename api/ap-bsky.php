@@ -2279,8 +2279,11 @@ function ap_bsky_cid_for_uri(string $uri, int $ownerUserId = 0, ?bool &$notFound
 
 /**
  * When replying to our own dual-published / split thread, parent at the tip
- * (latest self-segment under the same root) so Bluesky nests the continuation
- * instead of forking a sibling off the root. Leaves other people's posts alone.
+ * of our own self-reply chain below the parent (split segments, or earlier
+ * self-continuations) so Bluesky nests the continuation instead of forking a
+ * sibling. Only follows posts by us whose reply.parent is the previous link:
+ * our replies on other branches of the same thread (e.g. a reply to someone
+ * else under our OP) are never picked. Leaves other people's posts alone.
  *
  * @param array{uri:string,cid:string} $parent
  * @return array{uri:string,cid:string}
@@ -2299,43 +2302,32 @@ function ap_bsky_self_thread_tip_ref(array $parent, int $ownerUserId): array
         return $parent;
     }
 
-    // Resolve the thread root for this parent (itself if it's the root).
-    $rootUri = $parentUri;
-    try {
-        $st = ap_db()->prepare(
-            'SELECT reply_root FROM bsky_posts WHERE bsky_uri = ? LIMIT 1'
-        );
-        $st->execute([$parentUri]);
-        $rr = trim((string) ($st->fetchColumn() ?: ''));
-        if ($rr !== '' && str_starts_with($rr, 'at://')) {
-            $rootUri = $rr;
-        }
-    } catch (Throwable $e) {
-        // keep parentUri as root guess
-    }
-
-    // Newest own post under this root (includes the root itself).
+    // Walk down our own direct replies, newest child first at each fork.
     $tipUri = $parentUri;
     $tipCid = $parentCid;
     try {
         $st = ap_db()->prepare(
-            'SELECT bsky_uri, bsky_cid, published_at, indexed_at
+            'SELECT bsky_uri, bsky_cid
              FROM bsky_posts
              WHERE author_did = ?
-               AND (bsky_uri = ? OR reply_root = ?)
+               AND reply_parent = ?
              ORDER BY COALESCE(published_at, indexed_at) DESC NULLS LAST, updated_at DESC
              LIMIT 1'
         );
-        $st->execute([$myDid, $rootUri, $rootUri]);
-        $tip = $st->fetch(PDO::FETCH_ASSOC);
-        if (is_array($tip) && !empty($tip['bsky_uri'])) {
-            $tipUri = (string) $tip['bsky_uri'];
-            if (!empty($tip['bsky_cid'])) {
-                $tipCid = (string) $tip['bsky_cid'];
+        $seen = [$tipUri => true];
+        for ($hop = 0; $hop < 64; $hop++) {
+            $st->execute([$myDid, $tipUri]);
+            $child = $st->fetch(PDO::FETCH_ASSOC);
+            $childUri = is_array($child) ? trim((string) ($child['bsky_uri'] ?? '')) : '';
+            if ($childUri === '' || isset($seen[$childUri]) || !str_starts_with($childUri, 'at://')) {
+                break;
             }
+            $seen[$childUri] = true;
+            $tipUri = $childUri;
+            $tipCid = trim((string) ($child['bsky_cid'] ?? ''));
         }
     } catch (Throwable $e) {
-        // fall through
+        // fall through with whatever tip we reached
     }
 
     if ($tipUri === $parentUri) {
