@@ -19298,6 +19298,144 @@ function ap_remote_actor_host_fetch_allowed(string $actorId): bool
 }
 
 /**
+ * Store a fetched AS2 actor document in remote_actors (and the Mastodon
+ * /users/{name} twin). Shared by ap_remote_actor_ensure and inbound Follow,
+ * which already holds the follower's document.
+ *
+ * When this turns a missing or placeholder row (Mastodon /ap/users/{snowflake}
+ * with no preferredUsername yet) into a real handle, notification pages built
+ * meanwhile still carry the host-name placeholder, so the owners who got a
+ * recent notification from this actor have their list caches dropped.
+ */
+function ap_remote_actor_store_doc(string $actorId, array $doc): void
+{
+    $actorId = rtrim(trim($actorId), '/');
+    if ($actorId === '' || !str_starts_with($actorId, 'https://')) {
+        return;
+    }
+    $before = ap_remote_actor_get($actorId);
+    $wasPlaceholder = !is_array($before)
+        || ap_remote_actor_username_is_placeholder(isset($before['username']) ? (string) $before['username'] : null);
+    $uname = null;
+    if (!empty($doc['preferredUsername']) && is_string($doc['preferredUsername'])) {
+        $uname = ap_remote_actor_normalize_username($doc['preferredUsername']);
+    }
+    $dname = null;
+    if (!empty($doc['name']) && is_string($doc['name'])) {
+        $dname = trim($doc['name']);
+    }
+    $icon = ap_remote_actor_as2_media_url($doc['icon'] ?? null, $actorId);
+    $image = ap_remote_actor_as2_media_url($doc['image'] ?? null, $actorId);
+    // Wafrn leaves icon/image out of some actor documents but
+    // names the account's Bluesky DID in alsoKnownAs. Borrow that
+    // profile's avatar/banner so the account is not faceless.
+    if (!is_string($icon) || $icon === '') {
+        $twin = ap_remote_actor_did_twin_media($doc);
+        if ($twin['avatar'] !== null) {
+            $icon = $twin['avatar'];
+            if (!is_string($image) || $image === '') {
+                $image = $twin['banner'];
+            }
+        }
+    }
+    if (is_string($icon) && $icon !== '') {
+        ap_remote_actor_icon_miss_clear($actorId);
+    } else {
+        ap_remote_actor_icon_miss_set($actorId, 6 * 3600);
+    }
+    $host = parse_url($actorId, PHP_URL_HOST);
+    $hostNorm = is_string($host) ? strtolower($host) : null;
+    $summaryHtml = null;
+    if (!empty($doc['summary']) && is_string($doc['summary'])) {
+        $summaryHtml = trim($doc['summary']);
+        if ($summaryHtml === '') {
+            $summaryHtml = null;
+        }
+    }
+    $profileJson = null;
+    if (!empty($doc['attachment']) && is_array($doc['attachment'])) {
+        $profileJson = $doc['attachment'];
+    }
+    $fields = [
+        'username' => ($uname !== null && $uname !== '') ? $uname : null,
+        'display_name' => ($dname !== null && $dname !== '') ? $dname : null,
+        'host' => $hostNorm,
+        'icon_source_url' => $icon,
+        'image_source_url' => $image,
+        'summary' => $summaryHtml,
+        'profile_json' => $profileJson,
+    ];
+    ap_remote_actor_upsert($actorId, $fields);
+    // Mastodon dual IRI: seed /users/{preferredUsername} when we only
+    // knew /ap/users/{snowflake}, so later labels resolve without a fetch.
+    if (is_string($uname) && $uname !== '' && $hostNorm !== ''
+        && !ap_remote_actor_username_is_placeholder($uname)) {
+        $canon = 'https://' . $hostNorm . '/users/' . rawurlencode($uname);
+        if (rtrim($canon, '/') !== $actorId) {
+            ap_remote_actor_upsert($canon, $fields);
+        }
+    }
+    if (function_exists('ap_remote_emoji_ingest_actor_doc')) {
+        ap_remote_emoji_ingest_actor_doc($actorId, $doc);
+    }
+    if (function_exists('ap_wafrn_remember_actor_document')) {
+        ap_wafrn_remember_actor_document($actorId, $doc);
+    }
+    if ($wasPlaceholder && is_string($uname) && $uname !== ''
+        && !ap_remote_actor_username_is_placeholder($uname)) {
+        ap_remote_actor_notifications_refresh($actorId);
+    }
+}
+
+/**
+ * Drop notification list caches for owners with a recent notification from
+ * $actorId, so the next paint rebuilds the account from the fresh row.
+ */
+function ap_remote_actor_notifications_refresh(string $actorId): void
+{
+    $actorId = rtrim(trim($actorId), '/');
+    if ($actorId === '' || !function_exists('ap_notification_projection_invalidate_owner')) {
+        return;
+    }
+    $ids = [$actorId, $actorId . '/'];
+    $owners = [];
+    try {
+        $db = ap_db();
+        // Notification caches live 15 minutes at most; a day covers a slow warm.
+        $cutoff = gmdate('c', time() - 86400);
+        $st = $db->prepare(
+            'SELECT DISTINCT target_actor FROM events
+             WHERE actor_id IN (?, ?) AND created_at >= ? AND target_actor IS NOT NULL'
+        );
+        $st->execute([$ids[0], $ids[1], $cutoff]);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $target) {
+            $owner = function_exists('ap_db_owner_user_id_for_actor')
+                ? (int) ap_db_owner_user_id_for_actor((string) $target)
+                : 0;
+            if ($owner > 0) {
+                $owners[$owner] = true;
+            }
+        }
+        $st = $db->prepare(
+            'SELECT DISTINCT owner_user_id FROM mentions
+             WHERE created_at >= ? AND actor_id IN (?, ?) AND owner_user_id IS NOT NULL'
+        );
+        $st->execute([$cutoff, $ids[0], $ids[1]]);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $owner) {
+            if ((int) $owner > 0) {
+                $owners[(int) $owner] = true;
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-db] remote actor notification refresh skipped: ' . $e->getMessage());
+        return;
+    }
+    foreach (array_keys($owners) as $owner) {
+        ap_notification_projection_invalidate_owner($owner);
+    }
+}
+
+/**
  * Ensure we have a human username and icon for an actor (esp. Bridgy Fed Bluesky DIDs).
  * Fetches the AS2 actor doc when the cache is missing, still a placeholder, icon-less, or older than 12h.
  *
@@ -19441,71 +19579,7 @@ function ap_remote_actor_ensure(string $actorId, bool $allowFetch = true): ?arra
         try {
             $doc = ap_fetch_as2_object($actorId);
             if (is_array($doc)) {
-                $uname = null;
-                if (!empty($doc['preferredUsername']) && is_string($doc['preferredUsername'])) {
-                    $uname = ap_remote_actor_normalize_username($doc['preferredUsername']);
-                }
-                $dname = null;
-                if (!empty($doc['name']) && is_string($doc['name'])) {
-                    $dname = trim($doc['name']);
-                }
-                $icon = ap_remote_actor_as2_media_url($doc['icon'] ?? null, $actorId);
-                $image = ap_remote_actor_as2_media_url($doc['image'] ?? null, $actorId);
-                // Wafrn leaves icon/image out of some actor documents but
-                // names the account's Bluesky DID in alsoKnownAs. Borrow that
-                // profile's avatar/banner so the account is not faceless.
-                if (!is_string($icon) || $icon === '') {
-                    $twin = ap_remote_actor_did_twin_media($doc);
-                    if ($twin['avatar'] !== null) {
-                        $icon = $twin['avatar'];
-                        if (!is_string($image) || $image === '') {
-                            $image = $twin['banner'];
-                        }
-                    }
-                }
-                if (is_string($icon) && $icon !== '') {
-                    ap_remote_actor_icon_miss_clear($actorId);
-                } else {
-                    ap_remote_actor_icon_miss_set($actorId, 6 * 3600);
-                }
-                $host = parse_url($actorId, PHP_URL_HOST);
-                $hostNorm = is_string($host) ? strtolower($host) : null;
-                $summaryHtml = null;
-                if (!empty($doc['summary']) && is_string($doc['summary'])) {
-                    $summaryHtml = trim($doc['summary']);
-                    if ($summaryHtml === '') {
-                        $summaryHtml = null;
-                    }
-                }
-                $profileJson = null;
-                if (!empty($doc['attachment']) && is_array($doc['attachment'])) {
-                    $profileJson = $doc['attachment'];
-                }
-                $fields = [
-                    'username' => ($uname !== null && $uname !== '') ? $uname : null,
-                    'display_name' => ($dname !== null && $dname !== '') ? $dname : null,
-                    'host' => $hostNorm,
-                    'icon_source_url' => $icon,
-                    'image_source_url' => $image,
-                    'summary' => $summaryHtml,
-                    'profile_json' => $profileJson,
-                ];
-                ap_remote_actor_upsert($actorId, $fields);
-                // Mastodon dual IRI: seed /users/{preferredUsername} when we only
-                // knew /ap/users/{snowflake}, so later labels resolve without a fetch.
-                if (is_string($uname) && $uname !== '' && $hostNorm !== ''
-                    && !ap_remote_actor_username_is_placeholder($uname)) {
-                    $canon = 'https://' . $hostNorm . '/users/' . rawurlencode($uname);
-                    if (rtrim($canon, '/') !== $actorId) {
-                        ap_remote_actor_upsert($canon, $fields);
-                    }
-                }
-                if (function_exists('ap_remote_emoji_ingest_actor_doc')) {
-                    ap_remote_emoji_ingest_actor_doc($actorId, $doc);
-                }
-                if (function_exists('ap_wafrn_remember_actor_document')) {
-                    ap_wafrn_remember_actor_document($actorId, $doc);
-                }
+                ap_remote_actor_store_doc($actorId, $doc);
                 $row = ap_remote_actor_get($actorId);
             } else {
                 $negativeUntil[$actorId] = time() + 300;

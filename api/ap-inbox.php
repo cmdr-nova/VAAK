@@ -5097,6 +5097,16 @@ function ap_local_accept_and_follow_back(array $activity): bool
         ap_log('local_follow_skip cannot fetch ' . ap_short($follower));
         return false;
     }
+    // The "followed you" row is painted from remote_actors. Without this, a
+    // Mastodon /ap/users/{snowflake} follower had no username yet and the
+    // notification showed the host name until a background warm caught up.
+    if (function_exists('ap_remote_actor_store_doc')) {
+        try {
+            ap_remote_actor_store_doc($follower, $followerDoc);
+        } catch (Throwable $e) {
+            error_log('[ap-inbox] follower actor store: ' . $e->getMessage());
+        }
+    }
     // Prefer canonical id from the fetched doc (Bridgy gateway actors, etc.)
     $canonical = ap_as_id($followerDoc['id'] ?? null);
     if ($canonical) {

@@ -229,7 +229,9 @@ $check(ap_remote_actor_did_twin_media($wafrnDoc) === ['avatar' => null, 'banner'
 unset($GLOBALS['ap_remote_actor_did_profile_fetch']);
 $dbSrc = (string) file_get_contents($root . '/ap-db.php');
 $ensure = vaak_extract_function($dbSrc, 'ap_remote_actor_ensure');
-$check(str_contains($ensure, '$twin = ap_remote_actor_did_twin_media($doc);'), 'actor refresh falls back to the Bluesky twin when the doc has no icon');
+$check(str_contains($ensure, 'ap_remote_actor_store_doc($actorId, $doc);'), 'actor refresh stores the fetched doc through the shared helper');
+$storeDoc = vaak_extract_function($dbSrc, 'ap_remote_actor_store_doc');
+$check(str_contains($storeDoc, '$twin = ap_remote_actor_did_twin_media($doc);'), 'actor refresh falls back to the Bluesky twin when the doc has no icon');
 $check(str_contains(vaak_extract_function($r2, 'ap_remote_media_ensure'), "if (\$iconSrc === null) {"), 'media warm uses the stored twin avatar when the doc has none');
 
 @unlink(ap_media_warm_lock_path());
