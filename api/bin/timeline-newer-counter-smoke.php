@@ -58,6 +58,25 @@ newer_check(
     'a boost with only an announce id still has a stable key'
 );
 
+$twinAttrs = admin_tl_card_identity_attrs([
+    'timeline_key' => 'bsky:at://did:plc:gabbo/app.bsky.feed.post/3n3o',
+    'status_id' => 'bsky:abc',
+    'note_id' => 'at://did:plc:gabbo/app.bsky.feed.post/3n3o',
+    'fedi_twin' => 'https://gabboman.xyz/fediverse/post/01a2/',
+]);
+newer_check(
+    str_contains($twinAttrs, 'data-fedi-twin="https://gabboman.xyz/fediverse/post/01a2"'),
+    'a Bluesky twin claims its fediverse post id (Wafrn dual-publish)'
+);
+newer_check(
+    !str_contains(admin_tl_card_identity_attrs(['boost' => true, 'status_id' => '9', 'fedi_twin' => 'https://gabboman.xyz/fediverse/post/01a2']), 'data-fedi-twin'),
+    'a boost never claims a twin id'
+);
+newer_check(
+    !str_contains(admin_tl_card_identity_attrs(['status_id' => '9', 'fedi_twin' => 'at://x']), 'data-fedi-twin'),
+    'only https twin ids are emitted'
+);
+
 newer_check(admin_tl_newer_cursor(100, []) === 100, 'empty slice keeps the previous cursor');
 newer_check(admin_tl_newer_cursor(100, [90, 0, -4]) === 100, 'older or empty timestamps do not move the cursor');
 newer_check(admin_tl_newer_cursor(100, [110, 140, 120]) === 140, 'cursor is the newest returned card only');

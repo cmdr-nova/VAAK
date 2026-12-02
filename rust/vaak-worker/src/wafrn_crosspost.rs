@@ -280,7 +280,7 @@ pub async fn filter_statuses(db: &Client, statuses: &mut Vec<Value>) -> Result<(
         return Ok(());
     }
     let uris: Vec<String> = bsky_at.iter().map(|pi| posts[*pi].1.id.clone()).collect();
-    let links = match lookup_links(db, &uris).await {
+    let links = match lookup_twin_ids(db, &uris).await {
         Ok(links) => links,
         Err(_) => return Ok(()),
     };
@@ -478,7 +478,7 @@ pub async fn stamp_fedi_twins(db: &Client, statuses: &mut [Value]) -> Result<()>
         return Ok(());
     }
     let uris: Vec<String> = pending.iter().map(|(_, uri)| uri.clone()).collect();
-    let links = lookup_links(db, &uris).await?;
+    let links = lookup_twin_ids(db, &uris).await?;
     for (index, uri) in pending {
         let fedi = links.get(&uri).map(|fedi| post_identity(fedi)).unwrap_or_default();
         if fedi.starts_with("https://") {
@@ -506,14 +506,7 @@ pub async fn bsky_fediverse_id(db: &Client, uri: &str) -> Result<String> {
         .query_opt("SELECT raw_json FROM bsky_posts WHERE bsky_uri = $1 LIMIT 1", &[&uri])
         .await?;
     let raw: Option<String> = row.and_then(|row| row.get(0));
-    let fedi = raw
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|raw| {
-            raw.pointer("/record/fediverseId")
-                .and_then(Value::as_str)
-                .map(post_identity)
-        })
-        .unwrap_or_default();
+    let fedi = post_identity(&record_fediverse_id(raw.as_deref().unwrap_or("")));
     Ok(if fedi.starts_with("https://") { fedi } else { String::new() })
 }
 
@@ -709,6 +702,133 @@ async fn lookup_links(db: &Client, uris: &[String]) -> Result<HashMap<String, St
             if !fedi.trim().is_empty() {
                 out.insert(uri, fedi);
             }
+        }
+    }
+    Ok(out)
+}
+
+/// `bsky_post_links` fediverse ids, then the cached record's `fediverseId`
+/// for posts whose link row is missing or was written without it. Only
+/// records that mention the field are read, so ordinary Bluesky posts cost
+/// one indexed lookup and no JSON decode.
+async fn lookup_twin_ids(db: &Client, uris: &[String]) -> Result<HashMap<String, String>> {
+    let mut out = lookup_links(db, uris).await?;
+    let missing: Vec<String> = uris
+        .iter()
+        .filter(|uri| uri.starts_with("at://") && !out.contains_key(*uri))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    for chunk in missing.chunks(200) {
+        let keys = chunk.to_vec();
+        let rows = db
+            .query(
+                "SELECT bsky_uri, raw_json FROM bsky_posts
+                 WHERE bsky_uri = ANY($1) AND strpos(COALESCE(raw_json, ''), '\"fediverseId\"') > 0",
+                &[&keys],
+            )
+            .await?;
+        for row in rows {
+            let uri: String = row.get(0);
+            let raw: Option<String> = row.get(1);
+            let fedi = record_fediverse_id(raw.as_deref().unwrap_or(""));
+            if !fedi.is_empty() {
+                out.insert(uri, fedi);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `record.fediverseId` of a cached post view. A quoted post's own
+/// `fediverseId` (inside `embed`) does not count.
+pub fn record_fediverse_id(raw: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|raw| {
+            raw.pointer("/record/fediverseId")
+                .or_else(|| raw.pointer("/post/record/fediverseId"))
+                .and_then(Value::as_str)
+                .map(|fedi| fedi.trim().to_string())
+        })
+        .filter(|fedi| fedi.starts_with("https://"))
+        .unwrap_or_default()
+}
+
+/// Bluesky posts (`uri`, author DID, `fediverseId`) whose fediverse copy
+/// comes from an account the owner follows. That copy reaches Home through
+/// ActivityPub, so the Bluesky one is a duplicate even when it lands first.
+/// Same rule as the live fan-out skip (`timeline_fanout::home_bsky_twin_owners`);
+/// a Home rebuild used to put the twin back when the fediverse copy was still
+/// in flight. The poster is the learned Wafrn DID link, or whoever VAAK saw
+/// create the fediverse post.
+pub async fn followed_twin_uris(
+    db: &Client,
+    following: &[String],
+    posts: &[(String, String, String)],
+) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    let followed: HashSet<String> = following
+        .iter()
+        .map(|actor| post_identity(actor))
+        .filter(|actor| actor.starts_with("https://"))
+        .collect();
+    if followed.is_empty() {
+        return Ok(out);
+    }
+    let cands: Vec<(&str, &str, String)> = posts
+        .iter()
+        .filter_map(|(uri, did, fedi)| {
+            let fedi = post_identity(fedi);
+            (uri.starts_with("at://") && fedi.starts_with("https://") && !fedi.starts_with("https://bsky.app/"))
+                .then_some((uri.as_str(), did.as_str(), fedi))
+        })
+        .collect();
+    if cands.is_empty() {
+        return Ok(out);
+    }
+    let dids: Vec<String> = cands.iter().map(|(_, did, _)| did.to_string()).collect();
+    let did_to_actors = match lookup_actor_links(db, &dids, &[]).await {
+        Ok(map) => map,
+        Err(err) if missing_actors_table(&err) => HashMap::new(),
+        Err(err) => return Err(err),
+    };
+    let mut objects: Vec<String> = Vec::new();
+    for (_, _, fedi) in &cands {
+        objects.push(fedi.clone());
+        objects.push(format!("{fedi}/"));
+    }
+    objects.sort();
+    objects.dedup();
+    let mut creators: HashMap<String, HashSet<String>> = HashMap::new();
+    for chunk in objects.chunks(200) {
+        let keys = chunk.to_vec();
+        let rows = db
+            .query(
+                "SELECT object_id, actor_id FROM events
+                 WHERE object_id = ANY($1) AND type = 'Create'",
+                &[&keys],
+            )
+            .await?;
+        for row in rows {
+            let object: Option<String> = row.get(0);
+            let actor: Option<String> = row.get(1);
+            creators
+                .entry(post_identity(&object.unwrap_or_default()))
+                .or_default()
+                .insert(post_identity(&actor.unwrap_or_default()));
+        }
+    }
+    for (uri, did, fedi) in cands {
+        let linked = did_to_actors
+            .get(did)
+            .into_iter()
+            .flatten()
+            .map(|actor| post_identity(actor));
+        let seen = creators.get(&fedi).into_iter().flatten().cloned();
+        if linked.chain(seen).any(|actor| followed.contains(&actor)) {
+            out.insert(uri.to_string());
         }
     }
     Ok(out)
@@ -1303,6 +1423,16 @@ mod tests {
         assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "favourite"})), None);
         assert_eq!(notification_mention_db_id(&json!({"id": follow, "type": "mention"})), None);
         assert_eq!(notification_mention_db_id(&json!({"id": "12345", "type": "mention"})), Some(12345));
+    }
+
+    #[test]
+    fn record_fediverse_id_reads_only_the_post_record() {
+        let own = r#"{"uri":"at://did:plc:a/app.bsky.feed.post/1","record":{"text":"hi","fediverseId":"https:\/\/gabboman.xyz\/fediverse\/post\/01a2"}}"#;
+        assert_eq!(record_fediverse_id(own), "https://gabboman.xyz/fediverse/post/01a2");
+        let quote = r#"{"record":{"text":"look"},"embed":{"record":{"value":{"fediverseId":"https://app.wafrn.net/fediverse/post/q"}}}}"#;
+        assert_eq!(record_fediverse_id(quote), "");
+        assert_eq!(record_fediverse_id("not json"), "");
+        assert_eq!(record_fediverse_id(r#"{"record":{"fediverseId":"at://x"}}"#), "");
     }
 
     #[test]

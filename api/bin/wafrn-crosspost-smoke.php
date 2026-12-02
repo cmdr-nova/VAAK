@@ -33,6 +33,18 @@ foreach ($fixture['cases'] as $case) {
     $check($output == $expect, $id . ' matches the shared fixture');
 }
 
+$gabbo = 'at://did:plc:wvlbhx2c2srslifqzdiyaqpt/app.bsky.feed.post/3n3ot54mkbk23';
+$check(
+    ap_wafrn_bsky_fedi_twin($gabbo, ['fediverseId' => 'https://Gabboman.xyz/fediverse/post/01a236da/']) === 'https://gabboman.xyz/fediverse/post/01a236da',
+    'card twin comes from the record fediverseId, normalised'
+);
+$check(
+    ap_wafrn_bsky_fedi_twin($gabbo, ['text' => 'x'], 'https://gabboman.xyz/fediverse/activity/post/01a236da') === 'https://gabboman.xyz/fediverse/post/01a236da',
+    'card twin falls back to the status stamp'
+);
+$check(ap_wafrn_bsky_fedi_twin('https://bsky.app/profile/x/post/1', ['fediverseId' => 'https://a.example/fediverse/post/1']) === '', 'only at:// cards get a twin');
+$check(ap_wafrn_bsky_fedi_twin($gabbo, ['fediverseId' => 'https://bsky.app/profile/x/post/1']) === '', 'a bsky.app permalink is not a fediverse twin');
+
 $api = dirname(__DIR__);
 $root = dirname(__DIR__, 2);
 $names = array_map('basename', vaak_migrate_deploy_sql_files($api));
