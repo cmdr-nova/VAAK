@@ -3573,6 +3573,26 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     }
     bsky.sort_by(|a, b| b.sort.cmp(&a.sort).then(b.indexed_at.cmp(&a.indexed_at)));
     collapse_repeated_external_posts(&mut bsky);
+    // Wafrn-style dual-publish from an account the owner follows on the
+    // fediverse: the ActivityPub copy is the one Home keeps. Fan-out already
+    // skips these; without this a rebuild re-added the Bluesky copy whenever
+    // it was indexed before the fediverse copy arrived, and both showed.
+    let twin_rows: Vec<(String, String, String)> = bsky
+        .iter()
+        .filter(|key| !key.fedi.is_empty())
+        .map(|key| (key.uri.clone(), key.author_did.clone(), key.fedi.clone()))
+        .collect();
+    if !twin_rows.is_empty() {
+        match crate::wafrn_crosspost::followed_twin_uris(&db, &following, &twin_rows).await {
+            Ok(twins) if !twins.is_empty() => bsky.retain(|key| !twins.contains(&key.uri)),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                owner = owner_user_id,
+                error = %format!("{e:#}"),
+                "native home wafrn twin skip failed"
+            ),
+        }
+    }
     ranked = merge_bsky_ranked(ranked, &bsky, &hidden);
     // Opt-in Nostr follows (Settings > Profile npub link). Read-only notes,
     // placed by post time like unweighted Bluesky posts.

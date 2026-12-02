@@ -504,6 +504,41 @@ function ap_wafrn_did_is_linked(string $did): bool
     return $memo[$did];
 }
 
+/**
+ * The fediverse post a Bluesky card mirrors, for the card's data-fedi-twin
+ * alias (Rust: wafrn_crosspost::stamp_fedi_twins). The browser's seen-card
+ * check then drops whichever copy of a Wafrn dual-publish arrives second,
+ * even across live polls. Order: the record carried on the card, the status
+ * stamp, then bsky_post_links. Returns '' when the post mirrors nothing.
+ *
+ * @param array<string,mixed>|null $record
+ */
+function ap_wafrn_bsky_fedi_twin(string $uri, ?array $record = null, string $stamped = ''): string
+{
+    static $memo = [];
+    $uri = rtrim(trim($uri), '/');
+    if (!str_starts_with($uri, 'at://')) {
+        return '';
+    }
+    $pick = static function (string $raw): string {
+        $id = ap_wafrn_post_identity($raw);
+        return str_starts_with($id, 'https://') && !str_starts_with($id, 'https://bsky.app/') ? $id : '';
+    };
+    foreach ([(string) ($record['fediverseId'] ?? ''), $stamped] as $raw) {
+        $id = $pick($raw);
+        if ($id !== '') {
+            return $id;
+        }
+    }
+    if (array_key_exists($uri, $memo)) {
+        return $memo[$uri];
+    }
+    $link = function_exists('ap_bsky_post_link_by_uri') ? ap_bsky_post_link_by_uri($uri) : null;
+    $memo[$uri] = is_array($link) ? $pick((string) ($link['fediverse_id'] ?? '')) : '';
+
+    return $memo[$uri];
+}
+
 /** @param array<string,mixed> $st */
 function ap_wafrn_status_did(array $st): string
 {

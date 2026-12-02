@@ -22993,6 +22993,13 @@ function admin_render_masto_status_card(
         'note_id' => $cardIsBoost ? '' : $uri,
         'announce_id' => $cardIsBoost && $announceEventId > 0 ? (string) $announceEventId : '',
         'sort' => $cardSort,
+        'fedi_twin' => (!$cardIsBoost && $isBsky && function_exists('ap_wafrn_bsky_fedi_twin'))
+            ? ap_wafrn_bsky_fedi_twin(
+                $uri,
+                is_array($st['bsky_post']['record'] ?? null) ? $st['bsky_post']['record'] : null,
+                (string) ($st['vaak_fedi_twin'] ?? ($st['fediverse_id'] ?? ''))
+            )
+            : '',
     ]);
     $createHydrateAttrs = '';
     if ($boostHydrate && $announceEventId > 0) {
@@ -25241,6 +25248,12 @@ function admin_render_bsky_feed_item(array $item, string $feedKey = 'following',
     }
     $rankActor = $authorDid !== '' ? $authorDid : $authorProfileUrl;
     $rankAttrs = admin_home_rank_tracking_attrs('bsky', $uri, $rankActor);
+    $fediTwin = (!$isRepost && function_exists('ap_wafrn_bsky_fedi_twin'))
+        ? ap_wafrn_bsky_fedi_twin($uri, is_array($post['record'] ?? null) ? $post['record'] : null)
+        : '';
+    if ($fediTwin !== '') {
+        $rankAttrs .= ' data-fedi-twin="' . h($fediTwin) . '"';
+    }
     ?>
     <article class="tweet tweet-bsky<?= $isRepost ? ' tweet-boost' : '' ?><?= $isHome ? ' tweet-bsky-home' : '' ?>" data-bsky-uri="<?= h($uri) ?>" data-bsky-cid="<?= h($cid) ?>"<?= $rankAttrs ?>>
       <?php if ($reasonLabel !== ''): ?>
@@ -26323,6 +26336,12 @@ function admin_tl_card_identity_attrs(array $identity): string
     $sort = (int) ($identity['sort'] ?? 0);
     if ($sort > 0) {
         $html .= ' data-sort="' . $sort . '"';
+    }
+    // Bluesky copy of a Wafrn dual-publish: claims the fediverse post's id
+    // too, so a later poll does not paint the other copy (vaak-07.js).
+    $fediTwin = $boost ? '' : rtrim(trim((string) ($identity['fedi_twin'] ?? '')), '/');
+    if (str_starts_with($fediTwin, 'https://')) {
+        $html .= ' data-fedi-twin="' . htmlspecialchars($fediTwin, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '"';
     }
     return $html;
 }
