@@ -41,6 +41,7 @@ php_tests=(
   api/bin/avatar-refresh-smoke.php
   api/bin/post-media-warm-busy-smoke.php
   api/bin/remote-avatar-refresh-smoke.php
+  api/bin/follow-notify-actor-name-smoke.php
   api/bin/quote-author-best-known-smoke.php
   api/bin/quote-media-placeholder-smoke.php
   api/bin/bite-queue-smoke.php
