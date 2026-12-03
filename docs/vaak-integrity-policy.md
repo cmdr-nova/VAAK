@@ -6,7 +6,9 @@
   PostgreSQL instance.
 - Remote firehose events and Bluesky cache rows are retained for 30 days in the
   hot database and then moved to the compact `ap_cold_archive` tier. The cold
-  tier is retained for 365 days by maintenance. Local outbox notes, accounts,
+  tier is retained for 90 days by maintenance (`--archive-days`). Terminal
+  queue rows are deleted after 7 days; only failed ones get a cold copy,
+  succeeded deliveries and cache warms are dropped outright. Local outbox notes, accounts,
   moderation state, DMs, and durable action/publication records are not subject
   to this remote-cache retention window.
 - Delivery failures are not silently replayed. 4xx/405/404 and exhausted

@@ -1,0 +1,33 @@
+# /etc/logrotate.d/mkultra-ap  (install as root: replaces the old file, which
+# listed only a handful of logs; ap-bsky-notifs.log, ap-queue.log, ap-admin.log
+# and the other worker logs were never rotated).
+#
+#   install -m 0644 deploy/mkultra-ap.logrotate /etc/logrotate.d/mkultra-ap
+#   logrotate --debug /etc/logrotate.d/mkultra-ap   # dry run, changes nothing
+#
+# copytruncate: cron jobs and workers append with >> and never reopen the file.
+# A glob and an explicit name for the same file make logrotate refuse the
+# whole config, so every VAAK log is covered by these two globs only.
+/var/log/mkultra/*.log
+/var/log/mkultra-ap-*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    maxsize 50M
+}
+
+/var/log/mkultra-discord-feed.log
+/var/log/mkultra-tumblr-rss.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    maxsize 100M
+}
