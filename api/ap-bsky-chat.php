@@ -267,6 +267,64 @@ function ap_bsky_chat_is_group(array $convo): bool
     return str_contains($kind, 'groupConvo');
 }
 
+/**
+ * True when the owner blocked this Bluesky account in any way VAAK knows:
+ * a block made in VAAK, a VAAK list set to block, a server block, or a
+ * Bluesky block / subscribed block list (bsky_hide_dids). Mutes do not count.
+ * Blocked people drop out of the DM list, badge and search, their
+ * conversations do not open, and VAAK sends them nothing.
+ */
+function ap_bsky_chat_peer_blocked(int $ownerUserId, string $did, string $handle = ''): bool
+{
+    $did = trim($did);
+    $handle = strtolower(ltrim(trim($handle), '@'));
+    if ($ownerUserId < 1 || ($did === '' && $handle === '')) {
+        return false;
+    }
+    $key = $ownerUserId . '|' . $did . '|' . $handle;
+    if (isset($GLOBALS['ap_bsky_chat_blocked_memo'][$key])) {
+        return $GLOBALS['ap_bsky_chat_blocked_memo'][$key];
+    }
+    $blocked = false;
+    if (str_starts_with($did, 'did:')) {
+        try {
+            $st = ap_db()->prepare("SELECT 1 FROM bsky_hide_dids WHERE owner_user_id = ? AND did = ? AND reason IN ('block', 'listblock') LIMIT 1");
+            $st->execute([$ownerUserId, $did]);
+            $blocked = (bool) $st->fetchColumn();
+        } catch (Throwable $e) {
+            // No hide table yet: VAAK-side blocks below still apply.
+        }
+    }
+    if (!$blocked && function_exists('ap_actor_is_content_blocked')) {
+        $refs = [];
+        if (str_starts_with($did, 'did:')) {
+            $refs[] = $did;
+            $refs[] = 'https://bsky.app/profile/' . $did;
+        }
+        if ($handle !== '' && !str_starts_with($handle, 'did:')) {
+            $refs[] = 'https://bsky.app/profile/' . $handle;
+        }
+        foreach ($refs as $ref) {
+            try {
+                if (ap_actor_is_content_blocked($ref, null, $ownerUserId)) {
+                    $blocked = true;
+                    break;
+                }
+            } catch (Throwable $e) {
+            }
+        }
+    }
+    $GLOBALS['ap_bsky_chat_blocked_memo'][$key] = $blocked;
+    return $blocked;
+}
+
+/** @param list<array<string,mixed>> $rows Conversation rows minus blocked peers. */
+function ap_bsky_chat_without_blocked(int $ownerUserId, array $rows): array
+{
+    return array_values(array_filter($rows, static fn ($row): bool => is_array($row)
+        && !ap_bsky_chat_peer_blocked($ownerUserId, (string) ($row['peer_did'] ?? ''), (string) ($row['peer_handle'] ?? ''))));
+}
+
 /** Store one ConvoView. Group convos are skipped. */
 function ap_bsky_chat_upsert_convo(int $ownerUserId, array $convo, string $ownDid): void
 {
@@ -561,11 +619,16 @@ function ap_bsky_chat_conversations(int $ownerUserId, int $limit = 60): array
          ORDER BY last_at DESC LIMIT ?"
     );
     $st->execute([$ownerUserId, max(1, min(200, $limit))]);
-    return $st->fetchAll();
+    return ap_bsky_chat_without_blocked($ownerUserId, $st->fetchAll());
 }
 
-/** @return array<string,mixed>|null */
-function ap_bsky_chat_convo(int $ownerUserId, string $convoId): ?array
+/**
+ * One cached conversation. A blocked peer's conversation is not available
+ * unless $includeBlocked (used only to leave or decline it).
+ *
+ * @return array<string,mixed>|null
+ */
+function ap_bsky_chat_convo(int $ownerUserId, string $convoId, bool $includeBlocked = false): ?array
 {
     if ($convoId === '' || !ap_bsky_chat_ready_for($ownerUserId)) {
         return null;
@@ -573,7 +636,13 @@ function ap_bsky_chat_convo(int $ownerUserId, string $convoId): ?array
     $st = ap_db()->prepare('SELECT * FROM bsky_chat_convos WHERE owner_user_id = ? AND convo_id = ? LIMIT 1');
     $st->execute([$ownerUserId, $convoId]);
     $row = $st->fetch();
-    return is_array($row) ? $row : null;
+    if (!is_array($row)) {
+        return null;
+    }
+    if (!$includeBlocked && ap_bsky_chat_peer_blocked($ownerUserId, (string) ($row['peer_did'] ?? ''), (string) ($row['peer_handle'] ?? ''))) {
+        return null;
+    }
+    return $row;
 }
 
 /** Unread messages across Bluesky conversations (cache only, no network). */
@@ -583,9 +652,10 @@ function ap_bsky_chat_unread_count(int $ownerUserId): int
         return 0;
     }
     try {
-        $st = ap_db()->prepare('SELECT COALESCE(SUM(unread_count), 0) FROM bsky_chat_convos WHERE owner_user_id = ? AND muted = 0');
+        $st = ap_db()->prepare('SELECT peer_did, peer_handle, unread_count FROM bsky_chat_convos WHERE owner_user_id = ? AND muted = 0 AND unread_count > 0');
         $st->execute([$ownerUserId]);
-        return (int) $st->fetchColumn();
+        return (int) array_sum(array_map(static fn (array $row): int => (int) $row['unread_count'],
+            ap_bsky_chat_without_blocked($ownerUserId, $st->fetchAll())));
     } catch (Throwable $e) {
         return 0;
     }
@@ -598,9 +668,11 @@ function ap_bsky_chat_unread_tip(int $ownerUserId): string
         return '';
     }
     try {
-        $st = ap_db()->prepare('SELECT MAX(rev) FROM bsky_chat_convos WHERE owner_user_id = ? AND unread_count > 0 AND muted = 0');
+        $st = ap_db()->prepare('SELECT peer_did, peer_handle, rev FROM bsky_chat_convos WHERE owner_user_id = ? AND unread_count > 0 AND muted = 0');
         $st->execute([$ownerUserId]);
-        return (string) ($st->fetchColumn() ?: '');
+        $revs = array_map(static fn (array $row): string => (string) ($row['rev'] ?? ''),
+            ap_bsky_chat_without_blocked($ownerUserId, $st->fetchAll()));
+        return $revs === [] ? '' : (string) max($revs);
     } catch (Throwable $e) {
         return '';
     }
@@ -751,6 +823,10 @@ function ap_bsky_chat_send(int $ownerUserId, string $convoId, string $recipient,
         if ($did === $ownDid) {
             return ['ok' => false, 'error' => 'You can’t message yourself.'];
         }
+        $typedHandle = strtolower(ltrim(trim(str_starts_with(trim($recipient), 'bsky:') ? substr(trim($recipient), 5) : $recipient), '@'));
+        if (ap_bsky_chat_peer_blocked($ownerUserId, $did, str_contains($typedHandle, '/') ? '' : $typedHandle)) {
+            return ['ok' => false, 'error' => 'You blocked this account, so VAAK won’t message them. Unblock them first.'];
+        }
         $res = ap_bsky_chat_xrpc($ownerUserId, 'chat.bsky.convo.getConvoForMembers', 'GET', ['members' => $did]);
         if (empty($res['ok']) || !is_array($res['json']['convo'] ?? null)) {
             if (!empty($res['scope'])) {
@@ -761,6 +837,10 @@ function ap_bsky_chat_send(int $ownerUserId, string $convoId, string $recipient,
         }
         ap_bsky_chat_upsert_convo($ownerUserId, $res['json']['convo'], $ownDid);
         $convoId = (string) ($res['json']['convo']['id'] ?? '');
+        // The handle may only be known now (a block on the profile URL).
+        if (ap_bsky_chat_convo($ownerUserId, $convoId) === null) {
+            return ['ok' => false, 'error' => 'You blocked this account, so VAAK won’t message them. Unblock them first.'];
+        }
     } elseif (ap_bsky_chat_convo($ownerUserId, $convoId) === null) {
         return ['ok' => false, 'error' => 'That conversation is not available.'];
     }
@@ -893,6 +973,9 @@ function ap_bsky_chat_people_search(int $ownerUserId, string $q, int $limit = 4)
         foreach ($st->fetchAll() as $row) {
             $handle = (string) ($row['peer_handle'] ?? '');
             $seen[strtolower($handle)] = true;
+            if (ap_bsky_chat_peer_blocked($ownerUserId, (string) ($row['peer_did'] ?? ''), $handle)) {
+                continue;
+            }
             $out[] = [
                 'actor_id' => 'bsky:' . (string) $row['peer_did'],
                 'name' => (string) ($row['peer_name'] ?? '') !== '' ? (string) $row['peer_name'] : $handle,
@@ -905,7 +988,8 @@ function ap_bsky_chat_people_search(int $ownerUserId, string $q, int $limit = 4)
         // The typed-handle suggestion below still works.
     }
     if (count($out) < $limit && !isset($seen[$q]) && !str_contains($q, '@')
-        && preg_match('/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)+$/', $q)) {
+        && preg_match('/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)+$/', $q)
+        && !ap_bsky_chat_peer_blocked($ownerUserId, '', $q)) {
         $out[] = ['actor_id' => 'bsky:' . $q, 'name' => '@' . $q, 'handle' => '@' . $q, 'avatar_url' => '', 'network' => 'bluesky'];
     }
     return $out;
@@ -977,7 +1061,8 @@ function ap_bsky_chat_action(int $ownerUserId, string $convoId, string $op, stri
     if (!ap_bsky_chat_ready_for($ownerUserId)) {
         return ['ok' => false, 'error' => 'Bluesky DMs are off.'];
     }
-    $convo = ap_bsky_chat_convo($ownerUserId, $convoId);
+    // A blocked peer's conversation can still be left or declined, nothing else.
+    $convo = ap_bsky_chat_convo($ownerUserId, $convoId, in_array($op, ['decline', 'leave'], true));
     if ($convo === null) {
         return ['ok' => false, 'error' => 'That conversation is not available.'];
     }
@@ -1050,5 +1135,8 @@ function ap_bsky_chat_convo_for_peer(int $ownerUserId, string $peerDid): ?array
     $st = ap_db()->prepare('SELECT * FROM bsky_chat_convos WHERE owner_user_id = ? AND peer_did = ? ORDER BY last_at DESC LIMIT 1');
     $st->execute([$ownerUserId, $peerDid]);
     $row = $st->fetch();
-    return is_array($row) ? $row : null;
+    if (!is_array($row) || ap_bsky_chat_peer_blocked($ownerUserId, $peerDid, (string) ($row['peer_handle'] ?? ''))) {
+        return null;
+    }
+    return $row;
 }
