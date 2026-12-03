@@ -12,6 +12,18 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.101.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.0) - 2026-12-03
+
+### ✨ Features
+* Widen federation: public peers, no wasted post spray, unstick key-fetch budget by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/479
+### 🐛 Fixes
+* Stop the syslog flood and prune PHP sessions and opcache files by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/481
+### ⚡ Performance
+* Self-host Phosphor icons; time each Home rebuild stage by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/478
+* Index the hottest full scans; cache statuses_count; skip no-op viewer writes by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/482
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.100.0...v0.101.0
+
 ## [0.100.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.100.0) - 2026-12-03
 
 ### ✨ Features
