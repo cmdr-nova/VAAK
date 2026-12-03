@@ -7274,7 +7274,17 @@ function ap_deliver_public_activity(array $activity, array $priorityExtra = [], 
             $prioritySet[$friendInbox] = true;
         }
     }
-    foreach (ap_delivery_targets_filtered([], ap_known_shared_inboxes(40)) as $inbox) {
+    // Busy servers with no follower of ours only get edits and deletes.
+    // Mastodon rejects a Create or Announce from an author nobody there
+    // follows unless a relay it enabled carried it (create.rb,
+    // related_to_local_activity?), so new posts and boosts reach followers,
+    // relays, Bridgy and Wafrn friends only. VAAK_KNOWN_HOSTS_POSTS=1 restores
+    // the old spray.
+    $actType = (string) ($activity['type'] ?? '');
+    $knownHosts = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true)
+        && getenv('VAAK_KNOWN_HOSTS_POSTS') !== '1'
+        ? [] : ap_known_shared_inboxes(40);
+    foreach (ap_delivery_targets_filtered([], $knownHosts) as $inbox) {
         if (isset($prioritySet[$inbox])) {
             continue;
         }
@@ -7288,7 +7298,6 @@ function ap_deliver_public_activity(array $activity, array $priorityExtra = [], 
     // Do NOT send Update/Delete/Undo to relays — remotes that already have the
     // object (e.g. someone who boosted it) would get a second copy via the relay
     // and show duplicate "edited a post you boosted" notifications.
-    $actType = (string) ($activity['type'] ?? '');
     $relayOkTypes = ['Create', 'Announce', 'Quote', 'QuotePost'];
     if (in_array($actType, $relayOkTypes, true)) {
         if (!function_exists('ap_relays_accepted_inboxes')) {

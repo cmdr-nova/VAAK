@@ -385,7 +385,12 @@ function ap_site_publish_note(
     }
     ap_masto_status_register($noteId, $createId, $published, $plain);
 
-    $targets = ap_delivery_targets_filtered(ap_followers_list(), ap_known_shared_inboxes(40));
+    // Followers only, like ap_deliver_public_activity: Mastodon rejects a
+    // Create from an author nobody on that server follows.
+    $targets = ap_delivery_targets_filtered(
+        ap_followers_list(),
+        getenv('VAAK_KNOWN_HOSTS_POSTS') === '1' ? ap_known_shared_inboxes(40) : []
+    );
 
     $delivered = 0;
     $n = 0;
