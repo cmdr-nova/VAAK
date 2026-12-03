@@ -24,17 +24,18 @@ for root in "${roots[@]}"; do
   for sysdir in "$root"/*/; do
     [[ -d "$sysdir" ]] || continue
     sysdir="${sysdir%/}"
-    while IFS= read -r -d '' bin; do
+    # find prints size and path, so the loop forks nothing per file.
+    while IFS=$'\t' read -r -d '' size bin; do
       src="${bin#"$sysdir"}"
       src="${src%.bin}"
       if [[ -e "$src" ]]; then
         kept=$((kept + 1))
         continue
       fi
-      bytes=$((bytes + $(stat -c %s "$bin")))
+      bytes=$((bytes + size))
       removed=$((removed + 1))
       (( dry )) || rm -f -- "$bin"
-    done < <(find "$sysdir" -xdev -type f -name '*.bin' -print0)
+    done < <(find "$sysdir" -xdev -type f -name '*.bin' -printf '%s\t%p\0')
     (( dry )) || find "$sysdir" -xdev -mindepth 1 -type d -empty -delete
   done
   printf '[%s]%s opcache_prune root=%s removed=%d kept=%d freed_mb=%d\n' \
