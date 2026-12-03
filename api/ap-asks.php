@@ -485,7 +485,9 @@ function ap_wafrn_sign_ask_activity(array $activity, string $creator, string $pr
     $host = strtolower((string) (parse_url($targetActor, PHP_URL_HOST) ?: ''));
     if ($host === '') return null;
     $context = 'https://' . $host . '/contexts/identity-v1.jsonld';
-    $cmd = 'python3 ' . escapeshellarg($script)
+    // The helper caps itself at 20 s; timeout(1) is the backstop so a stuck
+    // child can never hold this PHP worker.
+    $cmd = 'timeout -k 5 30 python3 ' . escapeshellarg($script)
         . ' --key ' . escapeshellarg($privPath)
         . ' --creator ' . escapeshellarg($creator)
         . ' --context ' . escapeshellarg($context);

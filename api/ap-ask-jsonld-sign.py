@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -20,6 +21,12 @@ for candidate in (os.environ.get("VAAK_JSONLD_LIB", ""), "/opt/vaak-jsonld"):
 
 MAX_REDIRECTS = 3
 MAX_CONTEXT_BYTES = 1024 * 1024
+# The context comes from the target's host, so treat it as untrusted: a few
+# distinct documents at most, each fetched once, and a hard wall-clock limit
+# on the whole run so a hostile context can't pin a CPU in normalization.
+MAX_CONTEXT_FETCHES = 6
+MAX_RUN_SECONDS = 20
+_context_cache = {}
 
 
 def _jsonld():
@@ -126,7 +133,11 @@ def fetch_context(url):
 
 
 def loader(url, options=None):
-    final_url, document = fetch_context(url)
+    if url not in _context_cache:
+        if len(_context_cache) >= MAX_CONTEXT_FETCHES:
+            raise ValueError("too many JSON-LD contexts")
+        _context_cache[url] = fetch_context(url)
+    final_url, document = _context_cache[url]
     return {"contextUrl": None, "documentUrl": final_url, "document": document}
 
 
@@ -137,7 +148,13 @@ def normalize(value):
     )
 
 
+def _out_of_time(signum, frame):
+    raise TimeoutError("JSON-LD signing took too long")
+
+
 def main():
+    signal.signal(signal.SIGALRM, _out_of_time)
+    signal.alarm(MAX_RUN_SECONDS)
     parser = argparse.ArgumentParser()
     parser.add_argument("--key", required=True)
     parser.add_argument("--creator", required=True)
