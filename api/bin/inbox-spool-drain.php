@@ -328,8 +328,8 @@ function inbox_drain_webpush_job(PDO $db, string $raw): void
             require_once dirname(__DIR__) . '/ap-masto-entities.php';
         }
         $nid = null;
-        $st = $db->prepare('SELECT id, created_at FROM mentions WHERE object_id = ? LIMIT 1');
-        $st->execute([$objectId]);
+        $st = $db->prepare('SELECT id, created_at FROM mentions WHERE owner_user_id = ? AND object_id = ? ORDER BY id DESC LIMIT 1');
+        $st->execute([$owner, $objectId]);
         $row = $st->fetch(PDO::FETCH_ASSOC);
         if (is_array($row) && function_exists('ap_masto_notification_id_for_mention')) {
             $nid = ap_masto_notification_id_for_mention((int) $row['id'], isset($row['created_at']) ? (string) $row['created_at'] : null);

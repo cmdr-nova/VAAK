@@ -52,6 +52,6 @@ $check(ap_local_observe_store_object_id('Create', 'Create', null, $remote, 'http
 
 // The inbox hook skips a second Web Push for a quote Update that hit an existing row.
 $src = (string) file_get_contents(dirname(__DIR__) . '/ap-inbox.php');
-$check(str_contains($src, "&& !\$quoteRowExisted) {"), 'quote Update on an existing row does not push again');
+$check(str_contains($src, "&& !\$mentionRowExisted) {"), 'quote Update on an existing row does not push again');
 
 echo "inbox-quote-notify-dedupe-smoke: {$n} checks passed\n";
