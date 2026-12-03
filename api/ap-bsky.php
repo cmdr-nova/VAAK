@@ -4664,7 +4664,7 @@ function ap_bsky_post_embed_compact(?array $embed): ?array
             'uri' => (string) ($ext['uri'] ?? ''),
             'title' => (string) ($ext['title'] ?? ''),
             'description' => mb_substr((string) ($ext['description'] ?? ''), 0, 500),
-            'thumb' => (string) ($ext['thumb'] ?? ''),
+            'thumb' => (is_string($ext['thumb'] ?? null) ? $ext['thumb'] : ''),
         ];
     }
     // AppView video#view puts playlist/thumbnail on the embed itself, not under `video`.
@@ -9479,7 +9479,7 @@ function ap_bsky_quote_preview(array $post): ?array
                 'url' => (string) ($ext['uri'] ?? ''),
                 'title' => (string) ($ext['title'] ?? ''),
                 'description' => (string) ($ext['description'] ?? ''),
-                'image' => (string) ($ext['thumb'] ?? ''),
+                'image' => (is_string($ext['thumb'] ?? null) ? $ext['thumb'] : ''),
                 'provider_name' => '',
             ];
             break;
@@ -9495,7 +9495,7 @@ function ap_bsky_quote_preview(array $post): ?array
                 'url' => (string) ($ext['uri'] ?? ''),
                 'title' => (string) ($ext['title'] ?? ''),
                 'description' => (string) ($ext['description'] ?? ''),
-                'image' => (string) ($ext['thumb'] ?? ''),
+                'image' => (is_string($ext['thumb'] ?? null) ? $ext['thumb'] : ''),
                 'provider_name' => '',
             ];
         }
@@ -13387,7 +13387,7 @@ function ap_bsky_post_external(array $post): ?array
     if ($uri === '' || !preg_match('#^https?://#i', $uri)) {
         return null;
     }
-    $thumb = (string) ($ext['thumb'] ?? '');
+    $thumb = (is_string($ext['thumb'] ?? null) ? $ext['thumb'] : '');
     if ($thumb !== '' && !str_starts_with($thumb, 'https://') && !str_starts_with($thumb, 'http://')) {
         $thumb = '';
     }
@@ -13413,7 +13413,7 @@ function ap_bsky_external_link_card_html(?array $ext): string
     }
     $title = trim((string) ($ext['title'] ?? ''));
     $desc = trim((string) ($ext['description'] ?? ''));
-    $thumb = (string) ($ext['thumb'] ?? '');
+    $thumb = (is_string($ext['thumb'] ?? null) ? $ext['thumb'] : '');
     $host = parse_url($uri, PHP_URL_HOST);
     $host = is_string($host) ? strtolower($host) : '';
     if ($title === '') {
@@ -16319,7 +16319,7 @@ function ap_bsky_notification_media_urls(array $notif, int $ownerUserId = 0, boo
         if (function_exists('ap_bsky_post_external')) {
             $ext = ap_bsky_post_external($post);
             if (is_array($ext)) {
-                $thumb = trim((string) ($ext['thumb'] ?? ''));
+                $thumb = trim((is_string($ext['thumb'] ?? null) ? $ext['thumb'] : ''));
                 $uri = trim((string) ($ext['uri'] ?? ''));
                 // One attachment only: animated/media URI when available, else CDN thumb.
                 // Pushing both made notifications show GIF + still of the same clip.

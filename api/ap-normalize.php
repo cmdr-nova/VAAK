@@ -422,7 +422,7 @@ function ap_normalize_from_bsky_post(array $postOrItem): ?array
                         ? trim((string) $ext['title'])
                         : (is_string($host) ? $host : $extUri),
                     'description' => mb_substr(trim((string) ($ext['description'] ?? '')), 0, 280),
-                    'image' => trim((string) ($ext['thumb'] ?? '')) !== ''
+                    'image' => trim((is_string($ext['thumb'] ?? null) ? $ext['thumb'] : '')) !== ''
                         ? trim((string) $ext['thumb'])
                         : null,
                     'type' => 'link',

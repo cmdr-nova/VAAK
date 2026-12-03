@@ -15375,7 +15375,7 @@ function ap_masto_bsky_media_attachments(array $post, string $statusId): array
         if (!$looksMedia) {
             return;
         }
-        $thumb = trim((string) ($ext['thumb'] ?? ''));
+        $thumb = trim((is_string($ext['thumb'] ?? null) ? $ext['thumb'] : ''));
         if (is_array($ext['thumb'] ?? null)) {
             $thumb = '';
         }
