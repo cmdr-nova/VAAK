@@ -7,12 +7,16 @@
 #   a PR opens without one. Change it by hand whenever the guess is wrong; this
 #   workflow never removes a label.
 #
-# pull_request_target runs with the base branch's workflow and never checks
-# out or runs PR code, so it can label PRs from forks too.
+# Runs on pull_request, not pull_request_target: since 2026-12-02 GitHub
+# blocks pull_request_target on public repositories unless an Actions policy
+# allows it, and every run here failed at startup. On pull_request the token
+# only gets these write permissions for branches in this repository, so fork
+# and Dependabot PRs are skipped (Dependabot labels its own PRs). The job never
+# checks out or runs PR code.
 name: PR labels
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
@@ -22,6 +26,7 @@ permissions:
 
 jobs:
   label:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     steps:
       - name: Area labels from changed paths
