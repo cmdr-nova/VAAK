@@ -7689,17 +7689,17 @@ function ap_bsky_reconcile_author_cache_deletes(string $authorDid, array $feed, 
     } catch (Throwable $e) {
         return 0;
     }
-    $n = 0;
+    $missing = [];
     foreach ($candidates as $uri) {
-        if ($uri === '' || isset($live[$uri])) {
-            continue;
-        }
-        // Confirm with AppView before deleting (author feed filters can omit posts).
-        if (ap_bsky_purge_missing_uris([$uri], $ownerUserId) > 0) {
-            $n++;
+        if ($uri !== '' && !isset($live[$uri])) {
+            $missing[] = $uri;
         }
     }
-    return $n;
+    // Confirm with AppView before deleting (author feed filters can omit posts:
+    // posts_and_author_threads leaves out replies to others, so a busy replier
+    // has many). One getPosts per 25 URIs, not one per URI: the per-URI calls
+    // took actor jobs past the cron's 540 s limit on 2026-12-03.
+    return $missing === [] ? 0 : ap_bsky_purge_missing_uris($missing, $ownerUserId);
 }
 
 /**
