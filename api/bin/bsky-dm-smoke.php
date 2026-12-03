@@ -345,6 +345,55 @@ $scoped = static fn (): array => ['ok' => false, 'error' => 'Bad token scope', '
 $GLOBALS['bsky_answers']['chat.bsky.convo.muteConvo'] = $scoped;
 bdm_check(str_contains((string) ap_bsky_chat_action(1, 'c-ada', 'mute')['error'], 'app password'), 'a token without DM access explains how to fix it');
 
+// ---- blocks and block lists ----
+/** Fake VAAK moderation: user blocks, VAAK block lists and server blocks by actor ref. */
+function ap_actor_is_content_blocked(?string $actorId, ?string $host = null, ?int $ownerUserId = null): bool
+{
+    return in_array((string) $actorId, $GLOBALS['vaak_blocked_refs'] ?? [], true);
+}
+$bdmFresh = static function (): void { unset($GLOBALS['ap_bsky_chat_blocked_memo']); };
+$db->exec('CREATE TABLE IF NOT EXISTS bsky_hide_dids (owner_user_id INTEGER, did TEXT, reason TEXT, list_uri TEXT DEFAULT \'\', updated_at TEXT)');
+$db->exec("UPDATE bsky_chat_convos SET unread_count = 3, muted = 0 WHERE convo_id = 'c-ada'");
+$bdmFresh();
+bdm_check(in_array('c-ada', array_column(ap_bsky_chat_conversations(1), 'convo_id'), true) && ap_bsky_chat_unread_count(1) === 3, 'unblocked: chat listed and counted');
+foreach (['block' => 'a Bluesky block', 'listblock' => 'a subscribed Bluesky block list'] as $reason => $why) {
+    $db->exec('DELETE FROM bsky_hide_dids');
+    $db->prepare('INSERT INTO bsky_hide_dids (owner_user_id, did, reason) VALUES (1, ?, ?)')->execute([$ada, $reason]);
+    $bdmFresh();
+    bdm_check(!in_array('c-ada', array_column(ap_bsky_chat_conversations(1), 'convo_id'), true), $why . ' hides the chat from the list');
+    bdm_check(ap_bsky_chat_unread_count(1) === 0 && ap_bsky_chat_unread_tip(1) === '', $why . ' drops the chat from the badge');
+    bdm_check(ap_bsky_chat_convo(1, 'c-ada') === null && ap_bsky_chat_messages(1, 'c-ada') === [], $why . ' stops the chat from opening');
+    bdm_check(ap_bsky_chat_convo_for_peer(1, $ada) === null, $why . ': the profile Message button starts nothing');
+    $GLOBALS['calls'] = [];
+    bdm_check(ap_bsky_chat_send(1, 'c-ada', '', 'hi')['ok'] === false && bdm_calls('chat.bsky.convo.sendMessage') === 0, $why . ': a reply in the old chat is not sent');
+    $refusedNew = ap_bsky_chat_send(1, '', '@ada.bsky.social', 'hi');
+    bdm_check(str_contains((string) ($refusedNew['error'] ?? ''), 'You blocked') && bdm_calls('chat.bsky.convo.getConvoForMembers') === 0 && bdm_calls('chat.bsky.convo.sendMessage') === 0, $why . ': a new message by handle is refused before Bluesky is asked');
+    bdm_check(ap_bsky_chat_send(1, '', 'bsky:' . $ada, 'hi')['ok'] === false, $why . ': a new message by DID is refused');
+    bdm_check(!in_array('bsky:' . $ada, array_column(ap_bsky_chat_people_search(1, 'ada'), 'actor_id'), true), $why . ': the people picker leaves them out');
+    bdm_check(ap_bsky_chat_action(1, 'c-ada', 'react', 'm1', '👍')['ok'] === false && ap_bsky_chat_action(1, 'c-ada', 'accept')['ok'] === false, $why . ': reactions and accepting are refused');
+}
+$db->exec("UPDATE bsky_hide_dids SET reason = 'mute'");
+$bdmFresh();
+bdm_check(ap_bsky_chat_convo(1, 'c-ada') !== null, 'a Bluesky mute does not block DMs');
+$db->exec('DELETE FROM bsky_hide_dids');
+foreach (['https://bsky.app/profile/ada.bsky.social' => 'a VAAK block on the handle profile', 'https://bsky.app/profile/' . $ada => 'a VAAK block on the DID profile', $ada => 'a VAAK block list entry by DID'] as $ref => $why) {
+    $GLOBALS['vaak_blocked_refs'] = [$ref];
+    $bdmFresh();
+    bdm_check(ap_bsky_chat_convo(1, 'c-ada') === null && !in_array('c-ada', array_column(ap_bsky_chat_conversations(1), 'convo_id'), true), $why . ' hides the chat');
+    bdm_check(ap_bsky_chat_send(1, '', '@ada.bsky.social', 'hi')['ok'] === false, $why . ' refuses a new message');
+}
+$GLOBALS['vaak_blocked_refs'] = ['https://bsky.app/profile/typed.bsky.social'];
+$bdmFresh();
+bdm_check(ap_bsky_chat_people_search(1, 'typed.bsky.social') === [], 'a blocked typed handle is not offered');
+$GLOBALS['vaak_blocked_refs'] = [$ada];
+$bdmFresh();
+$GLOBALS['calls'] = [];
+$leftBlocked = ap_bsky_chat_action(1, 'c-ada', 'leave');
+bdm_check(!empty($leftBlocked['ok']) && bdm_calls('chat.bsky.convo.leaveConvo') === 1, 'a blocked person\'s chat can still be left');
+$GLOBALS['vaak_blocked_refs'] = [];
+$bdmFresh();
+bdm_check(str_contains((string) file_get_contents($root . '/api/ap-admin.php'), '&& !ap_bsky_chat_peer_blocked('), 'the profile menu hides DM on Bluesky for blocked accounts');
+
 // ---- a different Bluesky account starts over ----
 $GLOBALS['ap_bsky_chat_now'] += 700;
 $GLOBALS['sessions'][1]['did'] = 'did:plc:other';
