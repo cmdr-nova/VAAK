@@ -7831,7 +7831,27 @@ function ap_bsky_posts_prune(string $cutoffIso, bool $dryRun = false): array
         error_log('[ap-bsky] post_links orphan prune: ' . $e->getMessage());
         $links = 0;
     }
-    return ['posts' => $posts, 'links' => $links];
+    // Orphan observation rows: every reader joins them to bsky_posts, so a row
+    // whose post is gone does nothing. Nothing else removed them, and they had
+    // grown to about 3x the post cache.
+    $observations = 0;
+    try {
+        ap_bsky_post_observations_migrate();
+        $orphanWhere = 'o.last_seen_at < ? AND NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = o.bsky_uri)';
+        if ($dryRun) {
+            $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_post_observations o WHERE ' . $orphanWhere);
+            $st->execute([$cutoffIso]);
+            $observations = (int) $st->fetchColumn();
+        } else {
+            $del = ap_db()->prepare('DELETE FROM bsky_post_observations AS o WHERE ' . $orphanWhere);
+            $del->execute([$cutoffIso]);
+            $observations = $del->rowCount();
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] post_observations orphan prune: ' . $e->getMessage());
+        $observations = 0;
+    }
+    return ['posts' => $posts, 'links' => $links, 'observations' => $observations];
 }
 
 /**

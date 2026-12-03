@@ -57,6 +57,12 @@ foreach ([
         fail('retention plan is missing ' . $required);
     }
 }
+foreach ($plan as $entry) {
+    // Succeeded receipts are deleted without a cold copy; failures stay reviewable.
+    if ($entry['archive'] !== ['failed'] || array_diff($entry['archive'], $entry['states']) !== []) {
+        fail('retention plan archives the wrong states for ' . $entry['table']);
+    }
+}
 
 $db = new PDO('sqlite::memory:', null, null, [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,

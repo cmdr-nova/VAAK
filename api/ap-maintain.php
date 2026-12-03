@@ -10,6 +10,7 @@
  *   php ap-maintain.php --events-days=30
  *   php ap-maintain.php --vacuum         # also VACUUM (weekly; locks DB briefly)
  *   php ap-maintain.php --vacuum-only    # VACUUM + ANALYZE only
+ *   php ap-maintain.php --archive-days=90 # ap_cold_archive retention (default 90)
  *
  * Cron (recommended):
  *   45 4 * * * www-data php /srv/mkultra/html/api/ap-maintain.php --events-days=30 >> /var/log/mkultra/ap-maintain.log 2>&1
@@ -41,7 +42,7 @@ $tmpMaxAgeHours = 48;
 $emojiDays = 30;
 $actorDays = 60;
 $queueDays = 7;
-$archiveDays = 365;
+$archiveDays = 90;
 
 foreach ($argv as $arg) {
     if ($arg === '--dry-run') {
@@ -141,14 +142,22 @@ SQL);
     $db->exec('CREATE INDEX IF NOT EXISTS idx_ap_cold_archive_time ON ap_cold_archive(occurred_at DESC)');
 }
 
-/** @return list<array{table:string,time:string,states:list<string>}> */
+/**
+ * Terminal queue rows deleted after --queue-days. Only `archive` states are
+ * copied to ap_cold_archive first: failed rows stay reviewable, while a
+ * succeeded delivery or cache warm is a receipt nobody reads (those copies
+ * were most of the cold tier).
+ *
+ * @return list<array{table:string,time:string,states:list<string>,archive:list<string>}>
+ */
 function ap_maintain_queue_retention_plan(): array
 {
     return [
-        ['table' => 'ap_publish_delivery_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed']],
-        ['table' => 'ap_fanout_delivery_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed']],
-        ['table' => 'ap_media_warm_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed']],
-        ['table' => 'bsky_actor_refresh_queue', 'time' => 'queued_at', 'states' => ['succeeded', 'failed']],
+        ['table' => 'ap_publish_delivery_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed'], 'archive' => ['failed']],
+        // 'resolved' rows were closed by hand; nothing ever pruned them.
+        ['table' => 'ap_fanout_delivery_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed', 'resolved'], 'archive' => ['failed']],
+        ['table' => 'ap_media_warm_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed'], 'archive' => ['failed']],
+        ['table' => 'bsky_actor_refresh_queue', 'time' => 'queued_at', 'states' => ['succeeded', 'failed'], 'archive' => ['failed']],
     ];
 }
 
@@ -290,7 +299,7 @@ try {
                         $db,
                         $queuePrune['table'],
                         $queuePrune['time'],
-                        $queuePrune['states'],
+                        $queuePrune['archive'],
                         $queueCutoff,
                         $isPostgres
                     );
@@ -447,11 +456,14 @@ try {
                 $bskyPrune = ap_bsky_posts_prune($eventsCutoff, $dryRun);
                 $stats['bsky_posts_deleted'] = (int) ($bskyPrune['posts'] ?? 0);
                 $stats['bsky_post_links_deleted'] = (int) ($bskyPrune['links'] ?? 0);
-                if ($stats['bsky_posts_deleted'] > 0 || $stats['bsky_post_links_deleted'] > 0) {
+                $stats['bsky_post_observations_deleted'] = (int) ($bskyPrune['observations'] ?? 0);
+                if ($stats['bsky_posts_deleted'] > 0 || $stats['bsky_post_links_deleted'] > 0
+                    || $stats['bsky_post_observations_deleted'] > 0) {
                     $log(
                         ($dryRun ? 'would_delete' : 'deleted')
                         . " bsky_posts older_than=$eventsCutoff count={$stats['bsky_posts_deleted']}"
                         . " orphan_links={$stats['bsky_post_links_deleted']}"
+                        . " orphan_observations={$stats['bsky_post_observations_deleted']}"
                     );
                 } else {
                     $log("bsky_posts prune: nothing older than $eventsCutoff");

@@ -5,7 +5,9 @@ set -euo pipefail
 # dump and deployment/config archive can be protected with mode 0600.
 DB_NAME="${VAAK_DB_NAME:-novalandia}"
 BACKUP_DIR="${VAAK_BACKUP_DIR:-/var/backups/mkultra/vaak}"
-RETENTION_DAYS="${VAAK_BACKUP_RETENTION_DAYS:-30}"
+# Short on-box window: the disc3 pull (vaak-disc3-backup.sh) keeps 180 days
+# off the server. 30 days of ~530 MB dumps was 16 GB of the VPS disk.
+RETENTION_DAYS="${VAAK_BACKUP_RETENTION_DAYS:-7}"
 # Admin-uploaded avatars and headers (ap_profile_media_dir()). They are not in
 # git, the deploy never writes them, and the database only holds their URLs.
 PROFILE_MEDIA_DIR="${VAAK_PROFILE_MEDIA_DIR:-/srv/mkultra/html/img/profile}"
