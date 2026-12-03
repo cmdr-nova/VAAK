@@ -76,6 +76,10 @@ function ap_masto_dispatch(string $method, string $path): void
         ap_masto_json(ap_masto_instance_v2());
         return;
     }
+    if ($path === '/api/v1/instance/peers' && ($method === 'GET' || $method === 'HEAD')) {
+        ap_masto_json(ap_masto_instance_peers());
+        return;
+    }
 
     // ----- App registration (public) -----
     if ($path === '/api/v1/apps' && $method === 'POST') {

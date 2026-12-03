@@ -90,10 +90,21 @@ $check(!in_array('https://fed.brid.gy/inbox', $allQueued(), true), 'on: second B
 $check(isset($queued[1]) && $queued[1][1] === null, 'on: the rest keeps its normal priority');
 $every = $allQueued();
 $check(count($every) === count(array_unique($every)), 'on: no inbox queued twice');
-foreach (array_merge($followers, [$replyTarget, 'https://shared.example/inbox', 'https://relay.example/inbox']) as $u) {
+foreach (array_merge($followers, [$replyTarget, 'https://relay.example/inbox']) as $u) {
     if (!in_array($u, $every, true)) { $check(false, "on: $u queued"); }
 }
+$check(!in_array('https://shared.example/inbox', $every, true), 'on: a Create skips busy servers with no follower');
 $check($r['delivered'] === 0 && $r['queued'] === count($every), 'on: counts report queued, not delivered');
+
+// Deletes still reach the busy servers, never the relays.
+$reset();
+ap_deliver_public_activity(['type' => 'Delete'] + $create, []);
+$check(in_array('https://shared.example/inbox', $allQueued(), true), 'on: a Delete still reaches busy servers');
+$check(!in_array('https://relay.example/inbox', $allQueued(), true), 'on: a Delete never goes to relays');
+putenv('VAAK_KNOWN_HOSTS_POSTS=1'); $reset();
+ap_deliver_public_activity($create, []);
+$check(in_array('https://shared.example/inbox', $allQueued(), true), 'VAAK_KNOWN_HOSTS_POSTS=1 restores the Create spray');
+putenv('VAAK_KNOWN_HOSTS_POSTS');
 
 // D3 on, skipBridgy: no Bridgy rows.
 $reset();

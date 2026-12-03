@@ -461,6 +461,11 @@ function ap_redis_set_members(string $setKey): array
 }
 
 /** Increment a short-lived counter; null means Redis is unavailable. */
+/** Shared with rust/vaak-worker/src/inbox_key_fetch.rs (RATE_INCR_LUA). */
+const AP_REDIS_RATE_INCR_LUA = "local c = redis.call('INCR', KEYS[1])\n"
+    . "if c == 1 or redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end\n"
+    . "return c";
+
 function ap_redis_rate_count(string $bucket, int $windowSeconds = 900): ?int
 {
     $redis = ap_redis_client('cache');
@@ -468,9 +473,10 @@ function ap_redis_rate_count(string $bucket, int $windowSeconds = 900): ?int
     if (!$redis || $bucket === '') return null;
     $key = 'vaak:rate:' . hash('sha256', $bucket);
     try {
-        $count = (int) $redis->incr($key);
-        if ($count === 1) $redis->expire($key, max(1, $windowSeconds));
-        return $count;
+        // INCR and EXPIRE in one atomic step. Two calls could leave a
+        // counter without a TTL (the EXPIRE never ran), and that bucket then
+        // refused forever; the TTL check also repairs any such counter.
+        return (int) $redis->eval(AP_REDIS_RATE_INCR_LUA, [$key, max(1, $windowSeconds)], 1);
     } catch (Throwable $e) {
         ap_redis_fail('cache', $e, 'rate counter');
         return null;

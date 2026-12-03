@@ -2184,6 +2184,93 @@ function ap_masto_status_media_attachments(int $statusLocalId): array
     return $out;
 }
 
+/**
+ * GET /api/v1/instance/peers: domains this server has seen, like Mastodon's
+ * public peers list (crawlers and fediverse directories read it).
+ *
+ * Union of hosts from remote_actors, inbox senders, followers and following,
+ * minus the local host and server-blocked domains (a block also hides its
+ * subdomains, as ap_is_blocked_host does). Muted domains stay listed.
+ * Cached in Redis for an hour and per process. VAAK_INSTANCE_PEERS=0 serves
+ * an empty list.
+ *
+ * @return list<string>
+ */
+function ap_masto_instance_peers(): array
+{
+    static $memo = null;
+    if (is_array($memo)) {
+        return $memo;
+    }
+    if (getenv('VAAK_INSTANCE_PEERS') === '0') {
+        return $memo = [];
+    }
+    $key = 'vaak:instance_peers:v1';
+    if (function_exists('ap_redis_json_get')) {
+        $cached = ap_redis_json_get($key);
+        if (is_array($cached) && isset($cached['peers']) && is_array($cached['peers'])) {
+            return $memo = array_values(array_filter($cached['peers'], 'is_string'));
+        }
+    }
+    $hosts = [];
+    $sources = [
+        "SELECT DISTINCT lower(COALESCE(host, '')) AS h FROM remote_actors",
+        'SELECT host AS h FROM ap_inbox_host_seen',
+        'SELECT DISTINCT host AS h FROM followers',
+        'SELECT DISTINCT host AS h FROM following',
+    ];
+    foreach ($sources as $sql) {
+        try {
+            foreach (ap_db()->query($sql)->fetchAll() as $row) {
+                $h = strtolower(trim((string) ($row['h'] ?? '')));
+                if ($h !== '') {
+                    $hosts[$h] = true;
+                }
+            }
+        } catch (Throwable $e) {
+            // A missing table on an older install only shrinks the list.
+        }
+    }
+    $blocked = [];
+    if (function_exists('ap_block_list_cached')) {
+        foreach (ap_block_list_cached() as $b) {
+            if (($b['scope'] ?? '') === 'domain' && ($b['kind'] ?? 'block') !== 'mute') {
+                $v = strtolower(trim((string) ($b['value'] ?? '')));
+                if ($v !== '') {
+                    $blocked[$v] = true;
+                }
+            }
+        }
+    }
+    $local = strtolower((string) (parse_url(function_exists('ap_local_actor_id') ? ap_local_actor_id() : '', PHP_URL_HOST) ?: 'mkultra.monster'));
+    $peers = [];
+    foreach (array_keys($hosts) as $h) {
+        if ($h === $local || !preg_match('/^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}[a-z0-9]$/', $h)) {
+            continue;
+        }
+        // The host itself or any parent domain on the block list hides it.
+        $isBlocked = false;
+        for ($d = $h; ; $d = substr($d, $dot + 1)) {
+            if (isset($blocked[$d])) {
+                $isBlocked = true;
+                break;
+            }
+            $dot = strpos($d, '.');
+            if ($dot === false) {
+                break;
+            }
+        }
+        if (!$isBlocked) {
+            $peers[] = $h;
+        }
+    }
+    sort($peers, SORT_STRING);
+    if (function_exists('ap_redis_json_set')) {
+        ap_redis_json_set($key, ['peers' => $peers], 3600);
+    }
+    return $memo = $peers;
+}
+
 function ap_masto_instance_v1(): array
 {
     if (!function_exists('ap_registration_approvals_enabled')) {

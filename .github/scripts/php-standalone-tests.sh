@@ -50,6 +50,7 @@ php_tests=(
   api/bin/follow-suggestion-exclusions-smoke.php
   api/bin/quote-url-glued-text-smoke.php
   api/bin/known-shared-inboxes-cache-smoke.php
+  api/bin/instance-peers-smoke.php
   api/bin/actor-bot-doc-smoke.php
   api/bin/queue-media-draft-ref-smoke.php
   api/bin/local-boost-resolve-smoke.php
