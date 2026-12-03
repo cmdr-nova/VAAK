@@ -1175,8 +1175,8 @@ function ap_cmdr_site_shell_start(string $title, array $meta = []): void
     echo '<link rel="stylesheet" href="/assets/modal.css">';
     echo '<link rel="stylesheet" href="/assets/ap-home-profile.css?v=20260829a">';
     echo '<link rel="stylesheet" href="/assets/link_preview.css">';
-    echo '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/regular/style.css">';
-    echo '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/fill/style.css">';
+    echo '<link rel="stylesheet" href="/api/assets/phosphor-2.1.1/regular/style.css">';
+    echo '<link rel="stylesheet" href="/api/assets/phosphor-2.1.1/fill/style.css">';
     echo '<noscript><style>.sidebar-haunted-portrait.is-loading #asuka-image{opacity:1}</style></noscript>';
     echo '<style>
       /* AP profile inside site shell — widen center a bit for the fold experiment */
