@@ -26398,6 +26398,44 @@ function admin_tl_card_identity_attrs(array $identity): string
 }
 
 /**
+ * Home live polls fall back to admin_tl_fetch_newer when the Rust warm head
+ * misses. On a busy Home that scan takes 8-18 s of a PHP worker, so it runs
+ * at most once per VAAK_HOME_NEWER_PG_GAP_SECS (default 90, 0 = every poll)
+ * per owner. Polls inside the gap report nothing new and keep the cursor, so
+ * the posts still arrive on a later poll. No Redis, or Axum polls switched
+ * off (VAAK_HOME_NEWER_AXUM=0), keeps the fallback on every poll.
+ */
+function admin_tl_newer_pg_gap_secs(): int
+{
+    $raw = getenv('VAAK_HOME_NEWER_PG_GAP_SECS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 90;
+    }
+    return max(0, min(900, (int) $raw));
+}
+
+function admin_tl_newer_pg_allowed(int $ownerUserId): bool
+{
+    $gap = admin_tl_newer_pg_gap_secs();
+    $axum = getenv('VAAK_HOME_NEWER_AXUM');
+    if ($axum !== false && in_array(strtolower(trim((string) $axum)), ['0', 'false', 'off', 'no'], true)) {
+        return true;
+    }
+    if ($gap <= 0 || $ownerUserId < 1 || !function_exists('ap_redis_client')) {
+        return true;
+    }
+    $redis = ap_redis_client('queue');
+    if (!$redis) {
+        return true;
+    }
+    try {
+        return (bool) $redis->set('vaak:home-newer-pg:' . $ownerUserId, (string) time(), ['nx', 'ex' => $gap]);
+    } catch (Throwable $e) {
+        return true;
+    }
+}
+
+/**
  * Cursor a newer=1 response may advertise. Only timestamps of posts whose
  * HTML was actually returned can move it. An empty slice stays on $sinceTs.
  *
@@ -27595,7 +27633,7 @@ if ($isPartial && in_array($view, ['home', 'feed', 'local'], true)) {
                     }
                 }
             }
-            if (!$streamAxumHit) {
+            if (!$streamAxumHit && ($view !== 'home' || admin_tl_newer_pg_allowed((int) admin_owner_user_id()))) {
                 $slice = admin_tl_fetch_newer($view, $following, $streamSince, $streamLimit);
                 if ($slice !== []) {
                     ob_start();
@@ -27750,6 +27788,20 @@ if ($isPartial && in_array($view, ['home', 'feed', 'local'], true)) {
                 echo $newerHtml;
                 exit;
             }
+        }
+        $axumMiss = function_exists('ap_masto_home_since_diag') ? ap_masto_home_since_diag() : '';
+        if ($axumMiss !== '') {
+            header('X-TL-Newer-Axum: ' . $axumMiss);
+        }
+        if (!$freshAfterPost && $view === 'home' && !admin_tl_newer_pg_allowed((int) admin_owner_user_id())) {
+            $waitMs = (string) (int) round((microtime(true) - $newerT0) * 1000);
+            header('X-New-Count: 0');
+            header('X-Newest: ' . admin_tl_newer_cursor($sinceTs, []));
+            header('X-TL-Newer-Source: axum-miss-wait');
+            header('X-TL-Newer-Fetch-Ms: ' . $waitMs);
+            header('X-TL-Newer-Render-Ms: 0');
+            header('X-TL-Newer-Total-Ms: ' . $waitMs);
+            exit;
         }
         $slice = admin_tl_fetch_newer($view, $following, $sinceTs, $newerLimit);
         $newerFetchMs = (int) round((microtime(true) - $newerT0) * 1000);

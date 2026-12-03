@@ -8162,6 +8162,21 @@ function ap_masto_timeline_home_axum_fetch(int $limit = 15, int $ownerUserId = 0
  *
  * @return array{statuses:list<array<string,mixed>>,newest:int,source:string}|null
  */
+/**
+ * Why the Home live poll's Axum calls missed this request, for the
+ * X-TL-Newer-Axum response header (e.g. "html=404/31ms; json=404/9ms hydrate miss").
+ * Pass a part to record it; call with no argument to read the joined parts.
+ */
+function ap_masto_home_since_diag(?string $part = null): string
+{
+    static $parts = [];
+    if ($part !== null) {
+        $clean = preg_replace('/[^A-Za-z0-9 ()=\/;.:_+-]+/', ' ', $part);
+        $parts[] = trim(substr(is_string($clean) ? $clean : '', 0, 120));
+    }
+    return substr(implode('; ', array_filter($parts, static fn (string $p): bool => $p !== '')), 0, 300);
+}
+
 function ap_masto_timeline_home_axum_since_fetch(int $sinceTs, int $limit = 20, int $ownerUserId = 0): ?array
 {
     $enabled = getenv('VAAK_HOME_NEWER_AXUM');
@@ -8268,6 +8283,12 @@ function ap_masto_timeline_home_axum_since_fetch(int $sinceTs, int $limit = 20, 
     // event query.  The head is ranked, so this preserves Bluesky, RSS,
     // hashtag, recommendation, and followed-content sources.
     if ($code !== 200 || !is_string($body)) {
+        $missNote = '';
+        if (is_string($body) && $body !== '') {
+            $missBody = json_decode($body, true);
+            $missNote = is_array($missBody) ? (string) ($missBody['note'] ?? '') : '';
+        }
+        ap_masto_home_since_diag('json=' . ($code > 0 ? (string) $code : 'timeout') . '/' . $ms . 'ms' . ($missNote !== '' ? ' ' . $missNote : ''));
         if (function_exists('ap_masto_timeline_home_axum_fetch')) {
             $head = ap_masto_timeline_home_axum_fetch(40, $ownerUserId);
             if (is_array($head)) {
@@ -8298,6 +8319,7 @@ function ap_masto_timeline_home_axum_since_fetch(int $sinceTs, int $limit = 20, 
         return null;
     }
     if (stripos($cacheHdr, 'axum-ranked-since') === false) {
+        ap_masto_home_since_diag('json=nocache/' . $ms . 'ms');
         return null;
     }
     $decoded = json_decode($body, true);
@@ -8379,8 +8401,11 @@ function ap_masto_timeline_home_axum_since_html_fetch(int $sinceTs, int $limit =
     $raw = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+    $errno = curl_errno($ch);
     curl_close($ch);
     if (!is_string($raw) || $code !== 200) {
+        $why = $errno === 28 ? 'timeout' : ($code > 0 ? (string) $code : 'err' . $errno);
+        ap_masto_home_since_diag('html=' . $why . '/' . (int) round((microtime(true) - $started) * 1000) . 'ms');
         return null;
     }
     $headers = substr($raw, 0, $headerSize);
@@ -8398,6 +8423,7 @@ function ap_masto_timeline_home_axum_since_html_fetch(int $sinceTs, int $limit =
         }
     }
     if (stripos($cache, 'axum-ranked-since-html') === false) {
+        ap_masto_home_since_diag('html=nocache');
         return null;
     }
     if (function_exists('ap_timing_record')) {
