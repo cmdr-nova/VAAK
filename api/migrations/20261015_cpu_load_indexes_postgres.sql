@@ -62,3 +62,12 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nostr_events_reply_to
 -- load does not. Rust has no separate schema migrator for this table.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_bsky_actor_profiles_did
     ON bsky_actor_profiles (did);
+-- Moderation identity lookup ORs did with lower(actor_ref) (hidden.rs);
+-- without an expression index the OR scans the whole table.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_bsky_actor_profiles_lower_ref
+    ON bsky_actor_profiles (lower(actor_ref));
+-- Notification lookups compare rtrim(id/note_id, '/') = ANY(...).
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_outbox_notes_rtrim_id
+    ON outbox_notes (rtrim(id, '/'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_statuses_rtrim_note
+    ON masto_statuses (rtrim(note_id, '/'));

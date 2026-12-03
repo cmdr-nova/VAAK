@@ -11794,7 +11794,11 @@ function ap_bsky_actor_viewer_cache_apply_chunk(PDO $db, int $ownerUserId, array
             }
         }
         $now = gmdate('c');
-        $up = $db->prepare('INSERT INTO bsky_actor_viewers (owner_user_id, actor_ref, following_uri, followed_by, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner_user_id, actor_ref) DO UPDATE SET following_uri = excluded.following_uri, updated_at = excluded.updated_at');
+        // Skip the write when the follow URI did not change. The follow sync
+        // re-applies every follow each run: this upsert ran ~265M times and
+        // the table took 288M row updates by 2026-12-03. Nothing reads
+        // updated_at.
+        $up = $db->prepare('INSERT INTO bsky_actor_viewers (owner_user_id, actor_ref, following_uri, followed_by, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner_user_id, actor_ref) DO UPDATE SET following_uri = excluded.following_uri, updated_at = excluded.updated_at WHERE bsky_actor_viewers.following_uri IS DISTINCT FROM excluded.following_uri');
         foreach ($refsByDid as $did => $refs) {
             $followingUri = $followingByDid[$did];
             foreach ($refs as $ref) {

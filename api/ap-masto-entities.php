@@ -374,6 +374,42 @@ function ap_masto_local_user_by_account_id(string $accountId): ?array
     }
 }
 
+
+/**
+ * statuses_count for a local account entity. Every Mastodon API account
+ * payload (timelines, notifications, verify_credentials) asked Postgres
+ * again: a COUNT over outbox_notes for cmdr_nova (~19 ms, 1.1M calls) and
+ * 200 full outbox rows for everyone else (~11 ms, 1.3M calls). Kept per
+ * request and in Redis for 60 s, so a new post shows up in the count within
+ * a minute.
+ */
+function ap_masto_local_statuses_count(string $actorKey): int
+{
+    static $memo = [];
+    $actorKey = strtolower(trim($actorKey));
+    if (isset($memo[$actorKey])) {
+        return $memo[$actorKey];
+    }
+    $cacheKey = 'vaak:masto:statuses_count:v1:' . sha1($actorKey);
+    if (function_exists('ap_redis_json_get')) {
+        $hit = ap_redis_json_get($cacheKey);
+        if (is_array($hit) && isset($hit['n']) && is_int($hit['n'])) {
+            return $memo[$actorKey] = $hit['n'];
+        }
+    }
+    if ($actorKey === 'cmdr_nova') {
+        $n = ap_public_post_count();
+    } elseif (function_exists('ap_outbox_count_capped')) {
+        $n = ap_outbox_count_capped($actorKey, 200);
+    } else {
+        $n = function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0;
+    }
+    if (function_exists('ap_redis_json_set')) {
+        ap_redis_json_set($cacheKey, ['n' => $n], 60);
+    }
+    return $memo[$actorKey] = $n;
+}
+
 function ap_masto_account(): array
 {
     // Require a bound session/token actor — never default the whole account to cmdr_nova.
@@ -438,9 +474,7 @@ function ap_masto_account(): array
     $p = ap_profile_get($actorKey);
     $followers = count(ap_followers_list($actorId));
     $following = count(ap_following_list($actorId));
-    $statuses = ($actorKey === 'cmdr_nova')
-        ? ap_public_post_count()
-        : (function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0);
+    $statuses = ap_masto_local_statuses_count($actorKey);
     $note = (string) ($p['summary'] ?? '');
     $avatar = function_exists('ap_local_avatar_url')
         ? ap_local_avatar_url($p['icon_url'] ?? null)
@@ -559,9 +593,7 @@ function ap_masto_account_from_user(array $user): array
         'header_static' => $header,
         'followers_count' => count(ap_followers_list($actorId)),
         'following_count' => count(ap_following_list($actorId)),
-        'statuses_count' => ($actorKey === 'cmdr_nova')
-            ? ap_public_post_count()
-            : (function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0),
+        'statuses_count' => ap_masto_local_statuses_count($actorKey),
         'last_status_at' => null,
         'emojis' => [],
         'fields' => $fields,
