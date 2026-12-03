@@ -57,6 +57,7 @@ php_tests=(
   api/bin/bsky-hide-set-refresh-smoke.php
   api/bin/bsky-reply-parent-pending-smoke.php
   api/bin/bsky-observations-prune-smoke.php
+  api/bin/session-prune-smoke.php
   api/bin/bsky-appview-takedown-smoke.php
   api/bin/bsky-self-thread-tip-smoke.php
   api/bin/bluemoji-facet-smoke.php

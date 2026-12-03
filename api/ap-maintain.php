@@ -39,6 +39,7 @@ $eventsDays = 30;
 $mentionGoneDays = 30;
 $oauthGoneDays = 7; // revoked / fully-expired OAuth tokens
 $tmpMaxAgeHours = 48;
+$sessionGuestDays = 2; // visitor sessions with no sign-in
 $emojiDays = 30;
 $actorDays = 60;
 $queueDays = 7;
@@ -91,6 +92,7 @@ $stats = [
     'notification_projection_deleted' => 0,
     'oauth_deleted' => 0,
     'tmp_deleted' => 0,
+    'sessions_deleted' => 0,
     'emoji_deleted' => 0,
     'emoji_meta_deleted' => 0,
     'actors_deleted' => 0,
@@ -159,6 +161,67 @@ function ap_maintain_queue_retention_plan(): array
         ['table' => 'ap_media_warm_queue', 'time' => 'updated_at', 'states' => ['succeeded', 'failed'], 'archive' => ['failed']],
         ['table' => 'bsky_actor_refresh_queue', 'time' => 'queued_at', 'states' => ['succeeded', 'failed'], 'archive' => ['failed']],
     ];
+}
+
+/**
+ * Prune PHP session files in VAAK's own save path. Debian/Ubuntu PHP leaves
+ * session.gc_probability at 0 and its sessionclean cron only sweeps the
+ * default /var/lib/php/sessions, so nothing ever cleaned this folder.
+ *  - any file untouched for longer than the session TTL is expired;
+ *  - a file untouched for $guestMaxAge seconds that holds no sign-in, account
+ *    list or pending two-factor state is a visitor/bot session and goes.
+ * A file whose lock is held (a request using it right now) is skipped.
+ *
+ * @return array{deleted:int,kept:int,busy:int}
+ */
+function ap_maintain_prune_sessions(string $dir, int $now, int $ttl, int $guestMaxAge, bool $dryRun): array
+{
+    $out = ['deleted' => 0, 'kept' => 0, 'busy' => 0];
+    if (!is_dir($dir)) {
+        return $out;
+    }
+    $signedIn = ['vaak_user_id|', 'vaak_account_ids|', 'vaak_2fa_pending_user_id|', 'vaak_oauth_2fa|', 'vaak_authorize_uri|'];
+    foreach (new DirectoryIterator($dir) as $file) {
+        $name = $file->getFilename();
+        if (!$file->isFile() || !str_starts_with($name, 'sess_')) {
+            continue;
+        }
+        $age = $now - (int) $file->getMTime();
+        if ($age <= $guestMaxAge) {
+            $out['kept']++;
+            continue;
+        }
+        $path = $file->getPathname();
+        if ($age <= $ttl) {
+            $raw = (string) @file_get_contents($path, false, null, 0, 65536);
+            $holdsLogin = false;
+            foreach ($signedIn as $key) {
+                if (str_starts_with($raw, $key) || str_contains($raw, ';' . $key) || str_contains($raw, '}' . $key)) {
+                    $holdsLogin = true;
+                    break;
+                }
+            }
+            if ($holdsLogin) {
+                $out['kept']++;
+                continue;
+            }
+        }
+        $fh = @fopen($path, 'r');
+        if ($fh === false) {
+            continue;
+        }
+        if (!flock($fh, LOCK_EX | LOCK_NB)) {
+            fclose($fh);
+            $out['busy']++;
+            continue;
+        }
+        if ($dryRun || @unlink($path)) {
+            $out['deleted']++;
+        }
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+    return $out;
 }
 
 /** @param list<string> $states */
@@ -620,6 +683,17 @@ try {
             closedir($dh);
         }
         $log("tmp cache files purged count={$stats['tmp_deleted']} max_age_h=$tmpMaxAgeHours");
+
+        // --- PHP login sessions (VAAK's own save path; PHP GC never runs) ---
+        try {
+            $sessionTtl = defined('AP_AUTH_SESSION_TTL') ? (int) AP_AUTH_SESSION_TTL : 7776000;
+            $sess = ap_maintain_prune_sessions('/var/lib/mkultra/ap/sessions', time(), $sessionTtl, $sessionGuestDays * 86400, $dryRun);
+            $stats['sessions_deleted'] = $sess['deleted'];
+            $log(($dryRun ? 'would_delete' : 'deleted') . " sessions count={$sess['deleted']} kept={$sess['kept']} busy={$sess['busy']} guest_days=$sessionGuestDays");
+        } catch (Throwable $e) {
+            $stats['errors']++;
+            $log('session prune error: ' . $e->getMessage());
+        }
 
         // --- Remote custom emoji cache (re-fetched on demand) ---
         try {

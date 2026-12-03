@@ -793,6 +793,7 @@ fn write_file_cache(
     Ok(())
 }
 
+/// One-shot CLI run: prints the full payload for whoever ran it.
 pub async fn run_once(
     cfg: &Config,
     owner_user_id: i64,
@@ -801,6 +802,17 @@ pub async fn run_once(
 ) -> Result<UnreadState> {
     let body = compute_and_cache(cfg, owner_user_id, compare, live).await?;
     println!("{}", serde_json::to_string_pretty(&body)?);
+    unread_state_from(body)
+}
+
+/// Loop run: same work, nothing on stdout. Under systemd stdout lands in
+/// journald and syslog, and the pretty payload was ~15 lines per owner every
+/// 20 s: about 4 M syslog lines (1 GB) a day.
+async fn run_quiet(cfg: &Config, owner_user_id: i64, compare: bool, live: bool) -> Result<UnreadState> {
+    unread_state_from(compute_and_cache(cfg, owner_user_id, compare, live).await?)
+}
+
+fn unread_state_from(body: serde_json::Value) -> Result<UnreadState> {
     if let Ok(state) = serde_json::from_value::<UnreadState>(body.clone()) {
         Ok(state)
     } else if let Some(shadow) = body.get("shadow") {
@@ -857,8 +869,9 @@ pub async fn run_loop(
             }
         };
         for owner in owners {
-            match run_once(cfg, owner, compare, live).await {
-                Ok(state) => tracing::info!(
+            match run_quiet(cfg, owner, compare, live).await {
+                // debug: one line per owner every 20 s; RUST_LOG=debug brings it back.
+                Ok(state) => tracing::debug!(
                     owner,
                     count = state.count,
                     latest = %state.latest_id,
