@@ -16489,6 +16489,25 @@ function ap_masto_suggestions_v2_uncached(int $limit = 40): array
 }
 
 /** Cached recommendation serving; the expensive candidate build stays off the hot path. */
+/**
+ * How long a computed suggestions list is served before it is rebuilt.
+ * Building one takes 4-5 s on prod (Caddy, 2026-12-03: ajax=who_to_follow
+ * p50 5.3 s, ajax=home_suggestions p50 3.8 s), and with a 30 s window nearly
+ * every page paid it. Anything that changes who should be suggested (follow,
+ * unfollow, dismiss, graph sync) already bumps the owner's epoch in
+ * ap_masto_suggestions_cache_clear(), which skips this cache at once; the
+ * window only delays brand-new candidates. VAAK_SUGGESTIONS_FRESH_SECS
+ * overrides it (30..3600).
+ */
+function ap_masto_suggestions_fresh_secs(): int
+{
+    $raw = getenv('VAAK_SUGGESTIONS_FRESH_SECS');
+    if (is_string($raw) && preg_match('/^\d+$/', trim($raw))) {
+        return max(30, min(3600, (int) trim($raw)));
+    }
+    return 600;
+}
+
 function ap_masto_suggestions_v2(int $limit = 40): array
 {
     $limit = max(1, min(80, $limit));
@@ -16497,11 +16516,12 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     $suggestOwner = function_exists('ap_redis_generation') ? ap_redis_generation('vaak:recommend:epoch:v1:' . $owner) : '0';
     $suggestServer = function_exists('ap_redis_generation_token') ? ap_redis_generation_token($suggestServer) : '0';
     $suggestOwner = function_exists('ap_redis_generation_token') ? ap_redis_generation_token($suggestOwner) : '0';
+    $fresh = ap_masto_suggestions_fresh_secs();
     $redisKey = 'vaak:recommend:v1:suggestions:' . $owner . ':' . $suggestServer . ':' . $suggestOwner . ':' . $limit;
     if (function_exists('ap_redis_json_get')) {
         $redisCached = ap_redis_json_get($redisKey);
         if (is_array($redisCached) && isset($redisCached['created_at'], $redisCached['items'])
-            && is_array($redisCached['items']) && time() - (int) $redisCached['created_at'] <= 30) {
+            && is_array($redisCached['items']) && time() - (int) $redisCached['created_at'] <= $fresh) {
             return $redisCached['items'];
         }
     }
@@ -16512,7 +16532,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
         $decoded = json_decode((string) @file_get_contents($path), true);
         if (is_array($decoded) && is_array($decoded['items'] ?? null)) {
             $cached = $decoded;
-            if (($now - (int) ($decoded['created_at'] ?? 0)) <= 30) {
+            if (($now - (int) ($decoded['created_at'] ?? 0)) <= $fresh) {
                 return $decoded['items'];
             }
         }
@@ -16520,7 +16540,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     try {
         $items = ap_masto_suggestions_v2_uncached($limit);
         if (function_exists('ap_redis_json_set')) {
-            ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], 300);
+            ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], max(300, $fresh));
         }
         @file_put_contents($path, json_encode(['created_at' => $now, 'items' => $items], JSON_UNESCAPED_SLASHES), LOCK_EX);
         return $items;

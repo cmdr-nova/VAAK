@@ -11164,6 +11164,22 @@ function ap_bsky_graph_sync_upsert(
 ): void {
     ap_bsky_graph_sync_migrate();
     try {
+        // The follow sync re-upserts every follow on each run. Only a new
+        // edge (or a new follow record URI) changes the follow set, so only
+        // that clears the following caches. Clearing on every re-upsert bumped
+        // the suggestions epoch each run, which kept Who to follow and Home
+        // suggestions rebuilding (4-5 s) on nearly every load.
+        $changed = true;
+        if ($kind === 'follow') {
+            $prev = ap_db()->prepare(
+                'SELECT bsky_uri FROM bsky_graph_sync WHERE owner_user_id = ? AND kind = ? AND target_did = ? LIMIT 1'
+            );
+            $prev->execute([$ownerUserId, $kind, $did]);
+            $prevRow = $prev->fetch(PDO::FETCH_NUM);
+            if (is_array($prevRow)) {
+                $changed = $bskyUri !== null && $bskyUri !== (string) ($prevRow[0] ?? '');
+            }
+        }
         $st = ap_db()->prepare(
             'INSERT INTO bsky_graph_sync (owner_user_id, kind, target_did, bsky_uri, source, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)
@@ -11173,7 +11189,7 @@ function ap_bsky_graph_sync_upsert(
                updated_at = excluded.updated_at'
         );
         $st->execute([$ownerUserId, $kind, $did, $bskyUri, $source, gmdate('c')]);
-        if ($kind === 'follow') {
+        if ($kind === 'follow' && $changed) {
             if (function_exists('ap_following_id_set_invalidate_owner')) {
                 ap_following_id_set_invalidate_owner($ownerUserId);
             } elseif (function_exists('ap_redis_delete')) {
