@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.101.2](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.2) - 2026-12-03
+
+### ⚡ Performance
+* Bluesky follow sync: only rewrite viewer rows that can change by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/485
+* Home rebuild: lighter Bluesky mirror check, time key fetch separately by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/486
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.101.1...v0.101.2
+
 ## [0.101.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.1) - 2026-12-03
 
 ### ⚡ Performance
