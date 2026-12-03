@@ -145,7 +145,7 @@ $q=ap_db()->prepare('INSERT INTO bsky_crossposts(note_id,bsky_uri,created_at) VA
 $before=count($GLOBALS['thread_calls']);
 thread_check(admin_bsky_thread_fragment($focus['uri'],'replies','home',[])===null&&count($GLOBALS['thread_calls'])===$before,'missing local root twin refuses discovery');
 ap_db()->exec('DELETE FROM bsky_crossposts');
-reference_load(dirname(__DIR__).'/ap-masto-entities.php',['ap_masto_status_from_row','ap_masto_account_for_local_url','ap_masto_local_actor_key_from_url','ap_masto_account_from_user','ap_masto_snowflake_id','ap_masto_status_media_attachments','ap_masto_poll_entity_for_status','ap_masto_quote_url_from_create_json','ap_masto_quote_entity','ap_masto_apply_interaction_flags']);
+reference_load(dirname(__DIR__).'/ap-masto-entities.php',['ap_masto_status_from_row','ap_masto_account_for_local_url','ap_masto_local_actor_key_from_url','ap_masto_account_from_user','ap_masto_local_statuses_count','ap_masto_snowflake_id','ap_masto_status_media_attachments','ap_masto_poll_entity_for_status','ap_masto_quote_url_from_create_json','ap_masto_quote_entity','ap_masto_apply_interaction_flags']);
 ap_db()->exec("UPDATE ap_users SET actor_key='other' WHERE id=2");
 ap_db()->exec('ALTER TABLE followers ADD COLUMN followed_at TEXT');ap_db()->exec('ALTER TABLE following ADD COLUMN followed_at TEXT');
 $local='https://mkultra.monster/users/other/notes/threadfixture';

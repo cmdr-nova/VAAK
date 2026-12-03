@@ -374,6 +374,42 @@ function ap_masto_local_user_by_account_id(string $accountId): ?array
     }
 }
 
+
+/**
+ * statuses_count for a local account entity. Every Mastodon API account
+ * payload (timelines, notifications, verify_credentials) asked Postgres
+ * again: a COUNT over outbox_notes for cmdr_nova (~19 ms, 1.1M calls) and
+ * 200 full outbox rows for everyone else (~11 ms, 1.3M calls). Kept per
+ * request and in Redis for 60 s, so a new post shows up in the count within
+ * a minute.
+ */
+function ap_masto_local_statuses_count(string $actorKey): int
+{
+    static $memo = [];
+    $actorKey = strtolower(trim($actorKey));
+    if (isset($memo[$actorKey])) {
+        return $memo[$actorKey];
+    }
+    $cacheKey = 'vaak:masto:statuses_count:v1:' . sha1($actorKey);
+    if (function_exists('ap_redis_json_get')) {
+        $hit = ap_redis_json_get($cacheKey);
+        if (is_array($hit) && isset($hit['n']) && is_int($hit['n'])) {
+            return $memo[$actorKey] = $hit['n'];
+        }
+    }
+    if ($actorKey === 'cmdr_nova') {
+        $n = ap_public_post_count();
+    } elseif (function_exists('ap_outbox_count_capped')) {
+        $n = ap_outbox_count_capped($actorKey, 200);
+    } else {
+        $n = function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0;
+    }
+    if (function_exists('ap_redis_json_set')) {
+        ap_redis_json_set($cacheKey, ['n' => $n], 60);
+    }
+    return $memo[$actorKey] = $n;
+}
+
 function ap_masto_account(): array
 {
     // Require a bound session/token actor — never default the whole account to cmdr_nova.
@@ -438,9 +474,7 @@ function ap_masto_account(): array
     $p = ap_profile_get($actorKey);
     $followers = count(ap_followers_list($actorId));
     $following = count(ap_following_list($actorId));
-    $statuses = ($actorKey === 'cmdr_nova')
-        ? ap_public_post_count()
-        : (function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0);
+    $statuses = ap_masto_local_statuses_count($actorKey);
     $note = (string) ($p['summary'] ?? '');
     $avatar = function_exists('ap_local_avatar_url')
         ? ap_local_avatar_url($p['icon_url'] ?? null)
@@ -559,9 +593,7 @@ function ap_masto_account_from_user(array $user): array
         'header_static' => $header,
         'followers_count' => count(ap_followers_list($actorId)),
         'following_count' => count(ap_following_list($actorId)),
-        'statuses_count' => ($actorKey === 'cmdr_nova')
-            ? ap_public_post_count()
-            : (function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0),
+        'statuses_count' => ap_masto_local_statuses_count($actorKey),
         'last_status_at' => null,
         'emojis' => [],
         'fields' => $fields,
@@ -16457,6 +16489,25 @@ function ap_masto_suggestions_v2_uncached(int $limit = 40): array
 }
 
 /** Cached recommendation serving; the expensive candidate build stays off the hot path. */
+/**
+ * How long a computed suggestions list is served before it is rebuilt.
+ * Building one takes 4-5 s on prod (Caddy, 2026-12-03: ajax=who_to_follow
+ * p50 5.3 s, ajax=home_suggestions p50 3.8 s), and with a 30 s window nearly
+ * every page paid it. Anything that changes who should be suggested (follow,
+ * unfollow, dismiss, graph sync) already bumps the owner's epoch in
+ * ap_masto_suggestions_cache_clear(), which skips this cache at once; the
+ * window only delays brand-new candidates. VAAK_SUGGESTIONS_FRESH_SECS
+ * overrides it (30..3600).
+ */
+function ap_masto_suggestions_fresh_secs(): int
+{
+    $raw = getenv('VAAK_SUGGESTIONS_FRESH_SECS');
+    if (is_string($raw) && preg_match('/^\d+$/', trim($raw))) {
+        return max(30, min(3600, (int) trim($raw)));
+    }
+    return 600;
+}
+
 function ap_masto_suggestions_v2(int $limit = 40): array
 {
     $limit = max(1, min(80, $limit));
@@ -16465,11 +16516,12 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     $suggestOwner = function_exists('ap_redis_generation') ? ap_redis_generation('vaak:recommend:epoch:v1:' . $owner) : '0';
     $suggestServer = function_exists('ap_redis_generation_token') ? ap_redis_generation_token($suggestServer) : '0';
     $suggestOwner = function_exists('ap_redis_generation_token') ? ap_redis_generation_token($suggestOwner) : '0';
+    $fresh = ap_masto_suggestions_fresh_secs();
     $redisKey = 'vaak:recommend:v1:suggestions:' . $owner . ':' . $suggestServer . ':' . $suggestOwner . ':' . $limit;
     if (function_exists('ap_redis_json_get')) {
         $redisCached = ap_redis_json_get($redisKey);
         if (is_array($redisCached) && isset($redisCached['created_at'], $redisCached['items'])
-            && is_array($redisCached['items']) && time() - (int) $redisCached['created_at'] <= 30) {
+            && is_array($redisCached['items']) && time() - (int) $redisCached['created_at'] <= $fresh) {
             return $redisCached['items'];
         }
     }
@@ -16480,7 +16532,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
         $decoded = json_decode((string) @file_get_contents($path), true);
         if (is_array($decoded) && is_array($decoded['items'] ?? null)) {
             $cached = $decoded;
-            if (($now - (int) ($decoded['created_at'] ?? 0)) <= 30) {
+            if (($now - (int) ($decoded['created_at'] ?? 0)) <= $fresh) {
                 return $decoded['items'];
             }
         }
@@ -16488,7 +16540,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     try {
         $items = ap_masto_suggestions_v2_uncached($limit);
         if (function_exists('ap_redis_json_set')) {
-            ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], 300);
+            ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], max(300, $fresh));
         }
         @file_put_contents($path, json_encode(['created_at' => $now, 'items' => $items], JSON_UNESCAPED_SLASHES), LOCK_EX);
         return $items;

@@ -9162,6 +9162,28 @@ function ap_outbox_list_public(int $limit = 20, array $excludeKinds = ['blog'], 
     return $out;
 }
 
+/**
+ * count(ap_outbox_list($cap, $actorKey)) without loading the rows: the same
+ * prefix match, capped the same way. Mastodon account entities use it for
+ * statuses_count.
+ */
+function ap_outbox_count_capped(string $actorKey, int $cap = 200): int
+{
+    $cap = max(1, min(200, $cap));
+    $actorKey = strtolower(trim($actorKey));
+    if ($actorKey === '') {
+        return 0;
+    }
+    $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
+    $stmt = ap_db()->prepare(
+        'SELECT COUNT(*) FROM (SELECT 1 FROM outbox_notes WHERE id LIKE ? LIMIT ?) t'
+    );
+    $stmt->bindValue(1, $prefix . '%');
+    $stmt->bindValue(2, $cap, PDO::PARAM_INT);
+    $stmt->execute();
+    return (int) $stmt->fetchColumn();
+}
+
 function ap_outbox_list(int $limit = 50, ?string $actorKey = null): array
 {
     $limit = max(1, min(200, $limit));

@@ -747,6 +747,15 @@ function vaak_migrate_recommendation_indexes(PDO $db, ?string $apiRoot = null): 
  * The table is created by owner provisioning, not by an additive migration,
  * so a database that does not have it yet skips this index instead of failing
  * the deploy.
+ * idx_bsky_actor_profiles_lower_ref matches the Rust moderation identity
+ * lookup `did = ANY($1) OR lower(actor_ref) = ANY($2) OR lower(actor_ref) =
+ * ANY($3)` (hidden.rs). Without it the OR forced a full scan of the table
+ * on every call: ~29 ms x 2.7M calls, the #2 query by total time
+ * (pg_stat_statements, 2026-12-03).
+ * idx_outbox_notes_rtrim_id and idx_masto_statuses_rtrim_note match the
+ * notification lookups `rtrim(id, '/') = ANY($1)` and
+ * `rtrim(note_id, '/') = ANY($1)` (notif/mod.rs, notif_page.rs,
+ * notif_entity.rs): ~16 ms full scans, 1.4M calls each.
  *
  * @return array<string, array{table: string, create: string, drop: string}>
  */
@@ -802,6 +811,21 @@ function vaak_migrate_cpu_index_specs(): array
             'table' => 'bsky_actor_profiles',
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_bsky_actor_profiles_did ON bsky_actor_profiles (did)',
             'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_bsky_actor_profiles_did',
+        ],
+        'idx_bsky_actor_profiles_lower_ref' => [
+            'table' => 'bsky_actor_profiles',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_bsky_actor_profiles_lower_ref ON bsky_actor_profiles (lower(actor_ref))',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_bsky_actor_profiles_lower_ref',
+        ],
+        'idx_outbox_notes_rtrim_id' => [
+            'table' => 'outbox_notes',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_outbox_notes_rtrim_id ON outbox_notes (rtrim(id, '/'))",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_outbox_notes_rtrim_id',
+        ],
+        'idx_masto_statuses_rtrim_note' => [
+            'table' => 'masto_statuses',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_statuses_rtrim_note ON masto_statuses (rtrim(note_id, '/'))",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_masto_statuses_rtrim_note',
         ],
     ];
 }
