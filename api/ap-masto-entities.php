@@ -8177,6 +8177,21 @@ function ap_masto_home_since_diag(?string $part = null): string
     return substr(implode('; ', array_filter($parts, static fn (string $p): bool => $p !== '')), 0, 300);
 }
 
+/**
+ * How long the Home live poll waits for Rust (ms). Prod showed the since
+ * painter often needs a bit over the old 700 ms under load, and a miss costs
+ * a 13-20 s PHP scan, so waiting up to VAAK_HOME_NEWER_AXUM_TIMEOUT_MS
+ * (default 2500, 300..8000) is far cheaper.
+ */
+function ap_masto_home_since_timeout_ms(): int
+{
+    $raw = getenv('VAAK_HOME_NEWER_AXUM_TIMEOUT_MS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 2500;
+    }
+    return max(300, min(8000, (int) $raw));
+}
+
 function ap_masto_timeline_home_axum_since_fetch(int $sinceTs, int $limit = 20, int $ownerUserId = 0): ?array
 {
     $enabled = getenv('VAAK_HOME_NEWER_AXUM');
@@ -8228,15 +8243,17 @@ function ap_masto_timeline_home_axum_since_fetch(int $sinceTs, int $limit = 20, 
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT_MS => 120,
-            CURLOPT_TIMEOUT_MS => 400,
+            CURLOPT_TIMEOUT_MS => ap_masto_home_since_timeout_ms(),
             CURLOPT_HTTPHEADER => array_merge(['Accept: application/json', 'Connection: close'], ap_shadow_http_auth_headers()),
             CURLOPT_HEADER => true,
         ]);
         $raw = curl_exec($ch);
         $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+        $errno = curl_errno($ch);
         curl_close($ch);
         if (!is_string($raw)) {
+            ap_masto_home_since_diag('json=' . ($errno === 28 ? 'timeout' : 'err' . $errno) . '/' . (int) round((microtime(true) - $started) * 1000) . 'ms');
             return null;
         }
         $rawHeaders = substr($raw, 0, $headerSize);
@@ -8252,7 +8269,7 @@ function ap_masto_timeline_home_axum_since_fetch(int $sinceTs, int $limit = 20, 
         $ctx = stream_context_create([
             'http' => [
                 'method' => 'GET',
-                'timeout' => 0.4,
+                'timeout' => ap_masto_home_since_timeout_ms() / 1000,
                 'header' => "Accept: application/json\r\nConnection: close\r\n" . ap_shadow_http_auth_header_text(),
                 'ignore_errors' => true,
             ],
@@ -8395,7 +8412,7 @@ function ap_masto_timeline_home_axum_since_html_fetch(int $sinceTs, int $limit =
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
         CURLOPT_CONNECTTIMEOUT_MS => 120,
-        CURLOPT_TIMEOUT_MS => 700,
+        CURLOPT_TIMEOUT_MS => ap_masto_home_since_timeout_ms(),
         CURLOPT_HTTPHEADER => array_merge(['Accept: text/html', 'Connection: close'], ap_shadow_http_auth_headers()),
     ]);
     $raw = curl_exec($ch);
