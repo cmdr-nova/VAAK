@@ -12,6 +12,16 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.98.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.98.1) - 2026-12-03
+
+### 🐛 Fixes
+* Bluesky: fix posts showing unavailable until reload; DMs honor blocks by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/475
+### 🧹 Maintenance
+* Bump the cargo-minor-patch group in /rust with 3 updates by @dependabot[bot] in https://github.com/cmdr-nova/VAAK/pull/474
+* Fix PR labels workflow blocked by GitHub's pull_request_target policy by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/476
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.98.0...v0.98.1
+
 ## [0.98.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.98.0) - 2026-12-02
 
 ### ✨ Features
