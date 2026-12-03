@@ -8,7 +8,7 @@ declare(strict_types=1);
  */
 require __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-admin.php', ['admin_tl_newer_pg_gap_secs', 'admin_tl_newer_pg_allowed']);
-reference_load(dirname(__DIR__) . '/ap-masto-entities.php', ['ap_masto_home_since_diag']);
+reference_load(dirname(__DIR__) . '/ap-masto-entities.php', ['ap_masto_home_since_diag', 'ap_masto_home_since_timeout_ms']);
 
 final class GapRedisStub
 {
@@ -34,7 +34,7 @@ function ap_redis_client(string $role): ?GapRedisStub { return $GLOBALS['redis']
 $fail = [];
 putenv('VAAK_HOME_NEWER_PG_GAP_SECS');
 putenv('VAAK_HOME_NEWER_AXUM');
-if (admin_tl_newer_pg_gap_secs() !== 90) $fail[] = 'default gap';
+if (admin_tl_newer_pg_gap_secs() !== 300) $fail[] = 'default gap';
 if (!admin_tl_newer_pg_allowed(1)) $fail[] = 'first miss runs PG';
 if (admin_tl_newer_pg_allowed(1)) $fail[] = 'second miss in gap waits';
 if (!admin_tl_newer_pg_allowed(12)) $fail[] = 'other owner has own gap';
@@ -53,6 +53,11 @@ if (!admin_tl_newer_pg_allowed(3)) $fail[] = 'redis error runs PG';
 $GLOBALS['redis'] = null;
 if (!admin_tl_newer_pg_allowed(3) || !admin_tl_newer_pg_allowed(3)) $fail[] = 'no redis runs PG';
 
+putenv('VAAK_HOME_NEWER_AXUM_TIMEOUT_MS');
+if (ap_masto_home_since_timeout_ms() !== 2500) $fail[] = 'default timeout';
+putenv('VAAK_HOME_NEWER_AXUM_TIMEOUT_MS=50');
+if (ap_masto_home_since_timeout_ms() !== 300) $fail[] = 'timeout floor';
+putenv('VAAK_HOME_NEWER_AXUM_TIMEOUT_MS');
 if (ap_masto_home_since_diag() !== '') $fail[] = 'diag starts empty';
 ap_masto_home_since_diag('html=404/31ms');
 ap_masto_home_since_diag("json=404/9ms hydrate miss (ranked ok; PHP may PG-fallback)\r\nX-Evil: 1");

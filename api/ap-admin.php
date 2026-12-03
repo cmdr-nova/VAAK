@@ -26400,7 +26400,8 @@ function admin_tl_card_identity_attrs(array $identity): string
 /**
  * Home live polls fall back to admin_tl_fetch_newer when the Rust warm head
  * misses. On a busy Home that scan takes 8-18 s of a PHP worker, so it runs
- * at most once per VAAK_HOME_NEWER_PG_GAP_SECS (default 90, 0 = every poll)
+ * at most once per VAAK_HOME_NEWER_PG_GAP_SECS (default 300, 0 = every poll;
+ * the browser polls about every 2 min)
  * per owner. Polls inside the gap report nothing new and keep the cursor, so
  * the posts still arrive on a later poll. No Redis, or Axum polls switched
  * off (VAAK_HOME_NEWER_AXUM=0), keeps the fallback on every poll.
@@ -26409,7 +26410,7 @@ function admin_tl_newer_pg_gap_secs(): int
 {
     $raw = getenv('VAAK_HOME_NEWER_PG_GAP_SECS');
     if ($raw === false || trim((string) $raw) === '') {
-        return 90;
+        return 300;
     }
     return max(0, min(900, (int) $raw));
 }
