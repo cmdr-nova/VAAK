@@ -17,6 +17,9 @@ async fn load(db:&Client,keys:&[String],posts:&mut HashMap<String,Value>)->Resul
     for chunk in keys.chunks(200) {let keys=chunk.to_vec();for row in db.query("SELECT jsonb_build_object('bsky_uri',p.bsky_uri,'author_did',p.author_did,'reply_root',p.reply_root,'reply_parent',p.reply_parent,'raw_json',CASE WHEN strpos(p.raw_json,'fediverseId')>0 THEN p.raw_json END,'note_id',c.note_id,'owner_user_id',c.owner_user_id::bigint,'fediverse_id',l.fediverse_id,'ap_object_id',l.ap_object_id) FROM bsky_posts p LEFT JOIN bsky_crossposts c ON c.bsky_uri=p.bsky_uri LEFT JOIN bsky_post_links l ON l.bsky_uri=p.bsky_uri WHERE p.bsky_uri=ANY($1)",&[&keys]).await? {let value:Value=row.get(0);posts.insert(text(&value,"bsky_uri").to_owned(),value);}}
     Ok(())
 }
+/// Keys not loaded yet. load() reads the same row for a key every time, so
+/// re-reading one already in `posts` only repeats work.
+fn missing(keys:&[String],posts:&HashMap<String,Value>)->Vec<String> { keys.iter().filter(|k|!posts.contains_key(k.as_str())).cloned().collect() }
 /// Results apply to Home only; independent linked-account Bluesky posts remain.
 pub async fn flags(db:&Client,uris:&[String])->Result<HashMap<String,Mirror>> {
     let keys:Vec<String>=uris.iter().map(|s|clean(s)).filter(|s|did(s).is_some()).collect::<HashSet<_>>().into_iter().collect();
@@ -25,8 +28,9 @@ pub async fn flags(db:&Client,uris:&[String])->Result<HashMap<String,Mirror>> {
     let mut roots:Vec<String>=posts.iter().map(|(uri,p)| {let root=clean(text(p,"reply_root"));if root.is_empty(){uri.clone()}else{root}}).collect::<HashSet<_>>().into_iter().collect();
     roots.sort();
     let mut budget=256i64;
-    for chunk in roots.chunks(200) {if budget==0{break}let chunk=chunk.to_vec();let rows=db.query("SELECT p.bsky_uri FROM bsky_posts p WHERE (p.reply_root=ANY($1) OR p.bsky_uri=ANY($1)) AND EXISTS(SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri=p.bsky_uri) ORDER BY p.bsky_uri LIMIT $2",&[&chunk,&budget]).await?;let tips:Vec<String>=rows.iter().map(|r|r.get(0)).collect();budget-=tips.len()as i64;load(db,&tips,&mut posts).await?;}
-    load(db,&roots,&mut posts).await?;
+    for chunk in roots.chunks(200) {if budget==0{break}let chunk=chunk.to_vec();let rows=db.query("SELECT p.bsky_uri FROM bsky_posts p WHERE (p.reply_root=ANY($1) OR p.bsky_uri=ANY($1)) AND EXISTS(SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri=p.bsky_uri) ORDER BY p.bsky_uri LIMIT $2",&[&chunk,&budget]).await?;let tips:Vec<String>=rows.iter().map(|r|r.get(0)).collect();budget-=tips.len()as i64;let tips=missing(&tips,&posts);load(db,&tips,&mut posts).await?;}
+    // A top-level post is its own root, so most roots are already loaded.
+    let roots=missing(&roots,&posts);load(db,&roots,&mut posts).await?;
     let mut claims=Vec::new();let mut notes=HashSet::new();
     for (uri,p)in &posts {let Some(author)=did(uri)else{continue};if text(p,"author_did")!=author{continue}let record=record(p);for(field,owner)in [("note_id",p.get("owner_user_id").and_then(Value::as_i64).unwrap_or(0)),("fediverse_id",0),("ap_object_id",0),("record",0)] {let note=clean(if field=="record"{text(&record,"fediverseId")}else{text(p,field)});if note.starts_with("https://mkultra.monster/users/")&&note.contains("/notes/"){notes.insert(note.clone());claims.push((uri.clone(),note,author.to_owned(),owner));}}}
     if claims.is_empty(){return Ok(out)}
@@ -70,6 +74,13 @@ pub async fn filter_statuses(db:&Client,owner:i64,statuses:&mut Vec<Value>)->Res
 mod tests {
     use super::*;
     fn sql(v:&Value)->String {if v.is_null(){"NULL".into()}else if let Some(n)=v.as_i64(){n.to_string()}else{format!("'{}'",v.as_str().unwrap().replace('\'',"''"))}}
+    #[test]
+    fn missing_skips_loaded_keys() {
+        let mut posts=HashMap::new();posts.insert("at://did:plc:a/app.bsky.feed.post/1".to_owned(),Value::Null);
+        let keys=vec!["at://did:plc:a/app.bsky.feed.post/1".to_owned(),"at://did:plc:a/app.bsky.feed.post/2".to_owned()];
+        assert_eq!(missing(&keys,&posts),vec!["at://did:plc:a/app.bsky.feed.post/2".to_owned()]);
+        assert!(missing(&[],&posts).is_empty());
+    }
     #[tokio::test]
     #[ignore = "owned actual PostgreSQL/Redis fixture, PHP PDO captured oracle"]
     async fn actual_php_sql_and_redis_mirror_admission() {
