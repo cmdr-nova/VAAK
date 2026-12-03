@@ -3561,6 +3561,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             }
         }
     }
+    stages.mark("bsky_keys");
     let uris: Vec<String> = bsky.iter().map(|row| row.uri.clone()).collect();
     let mirrors = crate::home_bsky_mirrors::flags(&db, &uris).await?;
     bsky.retain(|row| !mirrors.get(&row.uri).map(|flag| flag.mirror || flag.note_id.is_some()).unwrap_or(false));
