@@ -6,7 +6,7 @@ declare(strict_types=1);
  */
 require __DIR__.(getenv('PROFILE_HEADER_REDIS_FIXTURE')==='1'?'/local-profile-header-redis-setup.php':'/local-profile-genuine-setup.php');
 require_once dirname(__DIR__).'/ap-profile-html.php';
-if(getenv('PROFILE_HEADER_BSKY_FIXTURE')==='1')reference_load(dirname(__DIR__).'/ap-bsky.php',['ap_bsky_session_row','ap_bsky_graph_sync_migrate','ap_bsky_graph_sync_profile_counts','ap_bsky_actor_refresh_migrate','ap_bsky_follow_sync_enqueue','ap_bsky_follow_sync_worker']);
+if(getenv('PROFILE_HEADER_BSKY_FIXTURE')==='1')reference_load(dirname(__DIR__).'/ap-bsky.php',['ap_bsky_session_row','ap_bsky_graph_sync_migrate','ap_bsky_graph_sync_profile_counts','ap_bsky_actor_refresh_migrate','ap_bsky_follow_sync_enqueue','ap_bsky_follow_sync_worker','ap_bsky_follow_sync_viewer_targets']);
 
 $input=json_decode((string)file_get_contents(getenv('PROFILE_HEADER_INPUT')?:'/tmp/vaak-local-profile-raw-card-cold-production-media-reference.json'),true,512,JSON_THROW_ON_ERROR);
 $admin=(string)file_get_contents(dirname(__DIR__).'/ap-admin.php');

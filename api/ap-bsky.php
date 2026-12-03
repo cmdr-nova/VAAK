@@ -11865,6 +11865,56 @@ function ap_bsky_follow_sync_enqueue(int $ownerUserId, ?PDO $db = null, bool $fo
     }
 }
 
+/**
+ * Cached-profile DIDs whose viewer rows the follow sync must (re)write, with
+ * the follow URI to store (null = not followed). Same result as applying
+ * every DID in bsky_actor_profiles, minus DIDs whose rows already match:
+ *  - DIDs followed now, or followed at the last sync (unfollows),
+ *  - DIDs any viewer row of this owner still marks as followed,
+ *  - DIDs with no viewer row yet for the DID or one of its profile refs.
+ *
+ * @param array<string,?string> $follows DID => follow record URI
+ * @param list<string> $previousFollowDids
+ * @return array<string,?string>
+ */
+function ap_bsky_follow_sync_viewer_targets(PDO $db, int $ownerUserId, array $follows, array $previousFollowDids): array
+{
+    $candidates = [];
+    foreach (array_keys($follows) as $did) $candidates[(string) $did] = true;
+    foreach ($previousFollowDids as $did) $candidates[(string) $did] = true;
+    $stale = $db->prepare("SELECT v.actor_ref, p.did FROM bsky_actor_viewers v LEFT JOIN bsky_actor_profiles p ON p.actor_ref = v.actor_ref WHERE v.owner_user_id = ? AND v.following_uri IS NOT NULL AND v.following_uri <> ''");
+    $stale->execute([$ownerUserId]);
+    $prefix = 'https://bsky.app/profile/';
+    foreach ($stale->fetchAll() ?: [] as $row) {
+        if (!is_array($row)) continue;
+        $ref = (string) ($row['actor_ref'] ?? '');
+        $did = (string) ($row['did'] ?? '');
+        if ($did === '' && str_starts_with($ref, 'did:')) $did = $ref;
+        if ($did === '' && str_starts_with($ref, $prefix)) $did = rawurldecode(substr($ref, strlen($prefix)));
+        if ($did !== '') $candidates[$did] = true;
+    }
+    $out = [];
+    $candidates = array_values(array_filter(array_keys($candidates), static fn (string $d): bool => str_starts_with($d, 'did:')));
+    foreach (array_chunk($candidates, 500) as $chunk) {
+        [$op, $params] = ap_bsky_sql_text_in($db, $chunk);
+        $known = $db->prepare('SELECT DISTINCT did FROM bsky_actor_profiles WHERE did ' . $op);
+        $known->execute($params);
+        foreach ($known->fetchAll(PDO::FETCH_COLUMN) ?: [] as $did) {
+            if (is_string($did) && str_starts_with($did, 'did:')) $out[$did] = $follows[$did] ?? null;
+        }
+    }
+    // LEFT JOINs (not OR'd NOT EXISTS) so Postgres can hash-join both sides.
+    $missing = $db->prepare("SELECT DISTINCT p.did FROM bsky_actor_profiles p
+        LEFT JOIN bsky_actor_viewers a ON a.owner_user_id = ? AND a.actor_ref = p.did
+        LEFT JOIN bsky_actor_viewers b ON b.owner_user_id = ? AND b.actor_ref = p.actor_ref
+        WHERE p.did IS NOT NULL AND p.did <> '' AND (a.actor_ref IS NULL OR b.actor_ref IS NULL)");
+    $missing->execute([$ownerUserId, $ownerUserId]);
+    foreach ($missing->fetchAll(PDO::FETCH_COLUMN) ?: [] as $did) {
+        if (is_string($did) && str_starts_with($did, 'did:')) $out[$did] = $follows[$did] ?? null;
+    }
+    return $out;
+}
+
 function ap_bsky_follow_sync_worker(int $ownerUserId): array
 {
     $session = ap_bsky_session_row($ownerUserId);
@@ -12059,14 +12109,9 @@ function ap_bsky_follow_sync_worker(int $ownerUserId): array
             'pull'
         );
 
-        $profiles = $db->prepare('SELECT DISTINCT did FROM bsky_actor_profiles WHERE did IS NOT NULL AND did <> ?');
-        $profiles->execute(['']);
-        $followingByDid = [];
-        foreach ($profiles->fetchAll(PDO::FETCH_COLUMN) ?: [] as $did) {
-            if (is_string($did) && str_starts_with($did, 'did:')) {
-                $followingByDid[$did] = $follows[$did] ?? null;
-            }
-        }
+        // Only DIDs whose viewer rows can change: see the helper. Walking every
+        // cached profile here cost 4-14 s of CPU per run on 2026-12-03.
+        $followingByDid = ap_bsky_follow_sync_viewer_targets($db, $ownerUserId, $follows, $existingDids);
         // Chunks commit on their own. One generation bump covers every DID.
         ap_bsky_actor_viewer_cache_update_many($ownerUserId, $followingByDid, true);
 
@@ -12384,6 +12429,10 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
             if ($feedActor === '') {
                 $feedActor = $actorRef;
             }
+            // Bank the profile half so the log tells profile and feed CPU apart.
+            $stats['cpu_ms']['actor'] = (int) (($stats['cpu_ms']['actor'] ?? 0) + round($cpuNow() - $jobCpu));
+            $jobCpu = $cpuNow();
+            $jobKind = 'actor_feed';
             $feedRes = ap_bsky_get_author_feed($owner, 40, null, $feedActor);
             if (empty($feedRes['ok'])) {
                 // Profile succeeded; feed refresh is best-effort (private/blocked authors).
