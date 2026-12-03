@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.101.3](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.3) - 2026-12-03
+
+### 🐛 Fixes
+* Bluesky link cards: no "Array" thumbnail from blob-form embeds by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/487
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.101.2...v0.101.3
+
 ## [0.101.2](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.2) - 2026-12-03
 
 ### ⚡ Performance
