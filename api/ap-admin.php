@@ -30758,8 +30758,9 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
   <link rel="icon" href="/vaak/favicon-32x32.png?v=20260907" type="image/png" sizes="32x32">
   <link rel="icon" href="/vaak/favicon-16x16.png?v=20260907" type="image/png" sizes="16x16">
   <link rel="apple-touch-icon" href="/vaak/apple-touch-icon.png?v=20260907">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/regular/style.css">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/fill/style.css">
+  <link rel="preload" href="/api/assets/phosphor-2.1.1/regular/Phosphor.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="<?= h(admin_static_asset_url('phosphor-2.1.1/regular/style.css')) ?>">
+  <link rel="stylesheet" href="<?= h(admin_static_asset_url('phosphor-2.1.1/fill/style.css')) ?>">
   <?php /* Full page loads (admin, settings and the other views outside soft
      nav) used to show a blank window while the center column was still being
      built. Hold the first paint until the shell is parsed (marker below,

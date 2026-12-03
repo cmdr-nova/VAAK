@@ -3383,9 +3383,34 @@ fn apply_bsky_burst_spread(keys: &mut [BskyKey], own_did: Option<&str>) {
     }
 }
 
+/// Wall-clock split of one rebuild for the log line, as `inputs:12,fedi:340,...`
+/// (ms since the previous mark), so a slow Home rebuild shows which stage
+/// the time went to.
+struct Stages {
+    last: Instant,
+    parts: Vec<(&'static str, u128)>,
+}
+
+impl Stages {
+    fn new() -> Self {
+        Self { last: Instant::now(), parts: Vec::new() }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.parts.push((name, now.duration_since(self.last).as_millis()));
+        self.last = now;
+    }
+
+    fn summary(&self) -> String {
+        self.parts.iter().map(|(name, ms)| format!("{name}:{ms}")).collect::<Vec<_>>().join(",")
+    }
+}
+
 /// Native Home ranked rebuild (no PHP).
 pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String> {
     let started = Instant::now();
+    let mut stages = Stages::new();
     let db = crate::db::connect(&cfg.database_url).await?;
     let (actor_id, actor_key) = load_owner(&db, owner_user_id).await?;
     let algorithm_on = load_algorithm_enabled(&db, &actor_key).await?;
@@ -3395,6 +3420,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let hidden = hidden::load_timeline_hidden_sets(&db, owner_user_id).await?;
     let ap_following = ap_following_for_events(&following);
     let followed_tags = load_followed_tags(&db, owner_user_id).await;
+    stages.mark("inputs");
 
     let mut timeline = fetch_home_events(&db, &ap_following, &actor_id, &hidden).await?;
     timeline.extend(fetch_followed_tag_events(&db, &followed_tags, &hidden).await?);
@@ -3416,6 +3442,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             }
         }
     }
+    stages.mark("fedi");
     let deprioritized = load_deprioritized_actors(&db, owner_user_id).await;
     apply_deprioritized_rank(&mut timeline, &deprioritized);
 
@@ -3440,6 +3467,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             *entry = (*entry + weight).min(64.0);
         }
         tag_weights = load_favourite_tag_weights(&db, owner_user_id).await;
+        stages.mark("weights");
         if let Err(e) = apply_cached_recommendations(
             &db,
             owner_user_id,
@@ -3458,6 +3486,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
                 "native home recommendations skipped"
             );
         }
+        stages.mark("recs");
         if downranking_on {
             if let Err(e) = apply_toxicity_downrank(&db, owner_user_id, &mut timeline).await {
                 tracing::warn!(
@@ -3494,6 +3523,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
         }
     }
     let mut ranked = rank_from_timeline_capped(timeline, None);
+    stages.mark("rank");
 
     let own_did = load_own_did(&db, owner_user_id).await?;
     let mut bsky = fetch_bsky_keys(&db, owner_user_id, own_did.as_deref()).await?;
@@ -3515,6 +3545,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let uris: Vec<String> = bsky.iter().map(|row| row.uri.clone()).collect();
     let mirrors = crate::home_bsky_mirrors::flags(&db, &uris).await?;
     bsky.retain(|row| !mirrors.get(&row.uri).map(|flag| flag.mirror || flag.note_id.is_some()).unwrap_or(false));
+    stages.mark("bsky");
     // Algorithm-off leaves both maps empty, so this keeps indexed_at order.
     stamp_bsky_sort(&mut bsky, &actor_weights, &tag_weights);
     // Bluesky gets the same treatment as fediverse posts above: Deprioritize,
@@ -3568,6 +3599,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             }
         }
     }
+    stages.mark("bsky_recs");
     if algorithm_on && burst_spread_enabled() {
         apply_bsky_burst_spread(&mut bsky, own_did.as_deref());
     }
@@ -3594,6 +3626,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
         }
     }
     ranked = merge_bsky_ranked(ranked, &bsky, &hidden);
+    stages.mark("bsky_merge");
     // Opt-in Nostr follows (Settings > Profile npub link). Read-only notes,
     // placed by post time like unweighted Bluesky posts.
     let muted_phrases = load_muted_phrases(&db, owner_user_id).await;
@@ -3627,6 +3660,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             "native home nostr merge skipped"
         ),
     }
+    stages.mark("nostr");
     // VAAK boosts and quotes of Nostr notes by accounts the owner follows
     // (and the owner's own), like RSS boosts but on Home too.
     match crate::nostr::share::home_boost_keys(&db, owner_user_id, true, i64::MAX, 120).await {
@@ -3645,6 +3679,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
         );
     }
 
+    stages.mark("twins");
     ranked = cap_deprioritized(ranked, &deprioritized_ids);
 
     if algorithm_on {
@@ -3661,6 +3696,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
         ranked.truncate(HOME_MAX_TIMELINE);
     }
 
+    stages.mark("rss");
     let mut redis = redis_util::connect(&cfg.redis_url).await?;
     if let Err(e) = write_home_rank_weights(
         &mut redis,
@@ -3699,15 +3735,17 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     )
     .await?;
 
+    stages.mark("write");
     let hydrate = maybe_spawn_home_hydrate_warm(&mut redis, cfg, owner_user_id).await;
 
     let ms = started.elapsed().as_millis();
     let counts = source_counts(&ranked);
     Ok(format!(
-        "owner={owner_user_id} view=home key={logical} ranked={} ms={ms} source=vaak-worker-native algo={} downrank={} counts={counts} {hydrate}",
+        "owner={owner_user_id} view=home key={logical} ranked={} ms={ms} source=vaak-worker-native algo={} downrank={} counts={counts} {hydrate} stages={}",
         ranked.len(),
         if algorithm_on { "on" } else { "off" },
         if downranking_on { "on" } else { "off" },
+        stages.summary(),
     ))
 }
 
