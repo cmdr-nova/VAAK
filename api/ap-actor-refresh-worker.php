@@ -27,10 +27,15 @@ try {
     require_once __DIR__ . '/ap-r2.php';
     require_once __DIR__ . '/ap-bsky.php';
     $stats = ap_bsky_actor_refresh_worker_run($limit);
+    $cpu = [];
+    foreach ((array) ($stats['cpu_ms'] ?? []) as $kind => $ms) {
+        $cpu[] = $kind . ':' . (int) $ms;
+    }
     fwrite(STDOUT, sprintf(
-        "[%s] actor_refresh claimed=%d succeeded=%d retried=%d failed=%d%s\n",
+        "[%s] actor_refresh claimed=%d succeeded=%d retried=%d failed=%d%s%s\n",
         gmdate('c'), $stats['claimed'], $stats['succeeded'], $stats['retried'], $stats['failed'],
-        !empty($stats['busy']) ? ' busy=1' : ''
+        !empty($stats['busy']) ? ' busy=1' : '',
+        $cpu !== [] ? ' cpu_ms=' . implode(',', $cpu) : ''
     ));
 } catch (Throwable $e) {
     error_log('[ap-actor-refresh-worker] ' . $e->getMessage());

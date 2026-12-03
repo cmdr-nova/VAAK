@@ -2157,6 +2157,16 @@ fn strip_hashtags_for_downrank(text: &str) -> String {
 }
 
 fn phrase_matches_text(text: &str, phrase: &str) -> bool {
+    phrase_matches_chars(&downrank_search_chars(text), phrase)
+}
+
+/// The text side of [`phrase_matches_text`]: tags and whole hashtags
+/// removed, as chars. Built once per post, not once per term.
+fn downrank_search_chars(text: &str) -> Vec<char> {
+    strip_hashtags_for_downrank(&strip_tags_keep_case(text)).chars().collect()
+}
+
+fn phrase_matches_chars(search_chars: &[char], phrase: &str) -> bool {
     let phrase = {
         let p = strip_tags_keep_case(phrase);
         p.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2168,9 +2178,6 @@ fn phrase_matches_text(text: &str, phrase: &str) -> bool {
     // `contains`, which treated a listed word as a hit inside a longer word.
     // Scan for the whole phrase with token boundaries instead.
     let phrase_chars: Vec<char> = phrase.chars().collect();
-    let search_chars: Vec<char> = strip_hashtags_for_downrank(&strip_tags_keep_case(text))
-        .chars()
-        .collect();
     let n = phrase_chars.len();
     if n == 0 || n > search_chars.len() {
         return false;
@@ -2194,33 +2201,45 @@ fn phrase_matches_text(text: &str, phrase: &str) -> bool {
     false
 }
 
+/// Built-in toxicity patterns, compiled once per process. Compiling them on
+/// every call cost three regex builds per Home candidate.
+fn builtin_toxicity_patterns() -> &'static [(&'static str, regex::Regex)] {
+    static PATTERNS: std::sync::OnceLock<Vec<(&'static str, regex::Regex)>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            (
+                "direct_abuse",
+                r"(?i)\b(?:fuck\s+you|suck\s+my\s+dick|go\s+fuck\s+yourself)\b",
+            ),
+            ("ai_slogan", r"(?i)\b(?:slop|ai\s+trash|clanker)\b"),
+            (
+                "misogyny",
+                r"(?i)\b(?:women\s+belong\s+in\s+the\s+kitchen|women\s+are\s+property|go\s+back\s+to\s+the\s+kitchen)\b",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(cat, pat)| regex::Regex::new(pat).ok().map(|re| (cat, re)))
+        .collect()
+    })
+}
+
 pub(crate) fn toxicity_categories(text: &str, admin_terms: &[(String, String)]) -> Vec<String> {
     let lower = strip_tags_lower(text);
     if lower.trim().is_empty() {
         return Vec::new();
     }
     let mut matches = Vec::new();
-    let builtins: &[(&str, &str)] = &[
-        (
-            "direct_abuse",
-            r"(?i)\b(?:fuck\s+you|suck\s+my\s+dick|go\s+fuck\s+yourself)\b",
-        ),
-        ("ai_slogan", r"(?i)\b(?:slop|ai\s+trash|clanker)\b"),
-        (
-            "misogyny",
-            r"(?i)\b(?:women\s+belong\s+in\s+the\s+kitchen|women\s+are\s+property|go\s+back\s+to\s+the\s+kitchen)\b",
-        ),
-    ];
-    for (cat, pat) in builtins {
-        if let Ok(re) = regex::Regex::new(pat) {
-            if re.is_match(&lower) {
-                matches.push((*cat).to_string());
-            }
+    for (cat, re) in builtin_toxicity_patterns() {
+        if re.is_match(&lower) {
+            matches.push((*cat).to_string());
         }
     }
-    for (phrase, category) in admin_terms {
-        if phrase_matches_text(&lower, phrase) {
-            matches.push(category.clone());
+    if !admin_terms.is_empty() {
+        let search_chars = downrank_search_chars(&lower);
+        for (phrase, category) in admin_terms {
+            if phrase_matches_chars(&search_chars, phrase) {
+                matches.push(category.clone());
+            }
         }
     }
     matches.sort();

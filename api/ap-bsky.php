@@ -12216,7 +12216,16 @@ function ap_bsky_actor_refresh_enqueue(int $ownerUserId, string $actorRef, bool 
 function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
 {
     if (!ap_bsky_actor_refresh_migrate()) return ['claimed' => 0, 'succeeded' => 0, 'retried' => 0, 'failed' => 0];
-    $stats = ['claimed' => 0, 'succeeded' => 0, 'retried' => 0, 'failed' => 0];
+    $stats = ['claimed' => 0, 'succeeded' => 0, 'retried' => 0, 'failed' => 0, 'cpu_ms' => []];
+    // CPU (user+sys) per job kind, for the cron log line: this worker used
+    // about a quarter of a core on prod (2026-12-03) and the queue alone
+    // did not show which jobs cost it.
+    $cpuNow = static function (): float {
+        $u = getrusage();
+        return ($u['ru_utime.tv_sec'] + $u['ru_stime.tv_sec']) * 1000.0
+            + ($u['ru_utime.tv_usec'] + $u['ru_stime.tv_usec']) / 1000.0;
+    };
+    $cpuMark = $cpuNow();
     $db = ap_db();
     $limit = max(1, min(15, $limit));
     $pending = (int) $db->query("SELECT COUNT(*) FROM bsky_actor_refresh_queue WHERE status = 'pending'")->fetchColumn();
@@ -12258,6 +12267,7 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
     // Hard wall clock so one stuck Bluesky sync cannot burn a CPU core for
     // 15+ minutes and starve interactive VAAK PHP-FPM workers.
     $refreshDeadline = microtime(true) + 45.0;
+    $stats['cpu_ms']['setup'] = (int) round($cpuNow() - $cpuMark);
     foreach ($st->fetchAll() ?: [] as $job) {
         if (microtime(true) >= $refreshDeadline) {
             $stats['busy'] = 1;
@@ -12269,6 +12279,10 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
         $claim->execute([gmdate('c'), $owner, $actorRef]);
         if ($claim->rowCount() !== 1) continue;
         $stats['claimed']++;
+        $jobKind = str_starts_with($actorRef, '__vaak_')
+            ? preg_replace('/[^a-z_:]/', '', implode(':', array_slice(explode(':', $actorRef), 0, 2))) ?: 'vaak'
+            : 'actor';
+        $jobCpu = $cpuNow();
         try {
             if (str_starts_with($actorRef, '__vaak_profile_counts__:')) {
                 $handle = substr($actorRef, strlen('__vaak_profile_counts__:'));
@@ -12386,6 +12400,8 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
             $db->prepare('UPDATE bsky_actor_refresh_queue SET status = ?, attempts = ?, next_attempt_at = ?, locked_at = NULL, last_error = ? WHERE owner_user_id = ? AND actor_ref = ?')
                 ->execute([$failed ? 'failed' : 'pending', $attempt, gmdate('c', time() + $delay), substr($e->getMessage(), 0, 300), $owner, $actorRef]);
             $stats[$failed ? 'failed' : 'retried']++;
+        } finally {
+            $stats['cpu_ms'][$jobKind] = (int) (($stats['cpu_ms'][$jobKind] ?? 0) + round($cpuNow() - $jobCpu));
         }
     }
     return $stats;
