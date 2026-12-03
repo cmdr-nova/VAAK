@@ -28269,6 +28269,10 @@ if ($isPartial && $view === 'mentions') {
         unset($GLOBALS['admin_notif_inline_cards'], $GLOBALS['ap_visibility_audience_memo']);
     }
     $notifRenderMs = (int) round((microtime(true) - $notifRenderT0) * 1000);
+    $mentionsAxumMiss = admin_mentions_html_axum_miss();
+    if ($mentionsAxumMiss !== '') {
+        header('X-VAAK-Mentions-Axum: ' . $mentionsAxumMiss);
+    }
     header('X-TL-Notif-Fetch-Ms: ' . (string) $notifFetchMs);
     header('X-TL-Notif-Prefetch-Ms: ' . (string) $notifPrefetchMs);
     header('X-TL-Notif-Render-Ms: ' . (string) $notifRenderMs);
@@ -29948,6 +29952,31 @@ function ap_timeline_public_hydrate_warm_async(int $ownerUserId, string $view, s
  * @param list<string> $types
  * @return array{html:string,has_more:bool,next_max_id:string,tip_id:string,source:string,ms:int}|null
  */
+/**
+ * How long the Mentions fill waits for the Rust painter (ms). On prod a
+ * miss sent the page to the PHP renderer, which took 12-15 s for 11 nested
+ * cards, so waiting up to VAAK_MENTIONS_HTML_AXUM_TIMEOUT_MS (default 4000,
+ * 300..10000) is far cheaper than the old 1500 ms cut-off.
+ */
+function admin_mentions_html_axum_timeout_ms(): int
+{
+    $raw = getenv('VAAK_MENTIONS_HTML_AXUM_TIMEOUT_MS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 4000;
+    }
+    return max(300, min(10000, (int) $raw));
+}
+
+/** Why the Rust Mentions painter missed, e.g. "404/12ms" or "timeout/4001ms" (for X-VAAK-Mentions-Axum). */
+function admin_mentions_html_axum_miss(?string $set = null): string
+{
+    static $why = '';
+    if ($set !== null) {
+        $why = substr((string) preg_replace('/[^A-Za-z0-9\/_.-]+/', '', $set), 0, 40);
+    }
+    return $why;
+}
+
 function admin_mentions_html_axum_fetch(int $limit, ?string $maxId, array $types = []): ?array
 {
     $enabled = getenv('VAAK_MENTIONS_HTML_AXUM');
@@ -30004,18 +30033,20 @@ function admin_mentions_html_axum_fetch(int $limit, ?string $maxId, array $types
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
         CURLOPT_CONNECTTIMEOUT_MS => 120,
-        CURLOPT_TIMEOUT_MS => 1500,
+        CURLOPT_TIMEOUT_MS => admin_mentions_html_axum_timeout_ms(),
         CURLOPT_HTTPHEADER => array_merge(['Accept: text/html'], ap_shadow_http_auth_headers()),
     ]);
     $raw = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+    $errno = curl_errno($ch);
     curl_close($ch);
     $ms = (int) round((microtime(true) - $started) * 1000);
     if (function_exists('ap_timing_record')) {
         ap_timing_record('notif.mentions_html.axum_fetch', (float) $ms);
     }
     if ($code !== 200 || !is_string($raw)) {
+        admin_mentions_html_axum_miss(($errno === 28 ? 'timeout' : ($code > 0 ? (string) $code : 'err' . $errno)) . '/' . $ms . 'ms');
         return null;
     }
     $rawHeaders = substr($raw, 0, $headerSize);
