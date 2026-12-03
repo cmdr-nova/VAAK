@@ -25663,9 +25663,15 @@ function admin_bsky_thread_fragment(string $object, string $part, string $from, 
         ap_bsky_posts_migrate();ap_bsky_crossposts_migrate();ap_bsky_post_links_migrate();
         $policy = admin_bsky_thread_policy_snapshot($owner);
         $at = admin_bsky_thread_target_uri($object);
-        if (!is_string($at) || !admin_bsky_thread_at_uri_ok($at)) return null;
+        if (!is_string($at) || !admin_bsky_thread_at_uri_ok($at)) {
+            admin_bsky_thread_log($object, $part, 'post address not resolved');
+            return null;
+        }
         $focus = admin_bsky_thread_focus_item($at, $owner, $part === 'focus');
-        if (!is_array($focus) || ($focus['post']['uri'] ?? '') !== $at) return null;
+        if (!is_array($focus) || ($focus['post']['uri'] ?? '') !== $at) {
+            admin_bsky_thread_log($at, $part, 'focus post not cached and AppView had no copy');
+            return null;
+        }
         // A muted word only in the opened post's quote: the post stays closed,
         // but its thread still loads (each post there is word-checked as usual).
         $focusMuted = false;
@@ -25673,7 +25679,10 @@ function admin_bsky_thread_fragment(string $object, string $part, string $from, 
             if (!admin_bsky_thread_focus_allowed($focus, $owner, true)) return null;
             $focusMuted = true;
         }
-        if ($policy !== admin_bsky_thread_policy_snapshot($owner)) return null;
+        if ($policy !== admin_bsky_thread_policy_snapshot($owner)) {
+            admin_bsky_thread_log($at, $part, 'policy changed during focus read');
+            return null;
+        }
         $rootTwin = admin_bsky_thread_local_twin($at);
         $rootTwins = $rootTwin !== null ? [$rootTwin] : [];
         $rootSource = admin_bsky_thread_source_snapshot([$at], $rootTwins);
@@ -25790,6 +25799,12 @@ function admin_bsky_thread_focus_item(string $at, int $owner, bool $repairFocus)
         && ap_bsky_post_labels_stale($cached['post']);
     if(is_array($cached) && !$thin && !$stale)return $cached;
     $got=ap_bsky_xrpc(AP_BSKY_PUBLIC_API,'app.bsky.feed.getPosts','GET',['uris'=>$at],null,null,$thin?6:4);
+    // Nothing to paint without this read: one more try after a timeout or 5xx,
+    // as the thread read does, instead of showing the post as unavailable.
+    $status=(int)($got['status']??0);
+    if(!is_array($cached)&&empty($got['ok'])&&($status===0||$status>=500)){
+        $got=ap_bsky_xrpc(AP_BSKY_PUBLIC_API,'app.bsky.feed.getPosts','GET',['uris'=>$at],null,null,6);
+    }
     if(empty($got['ok'])||!is_array($got['json']??null)){
         if($thin&&function_exists('ap_bsky_post_preview_warm_enqueue'))ap_bsky_post_preview_warm_enqueue($at,$owner);
         return ($thin||$stale)?$cached:null;
@@ -25886,6 +25901,18 @@ function admin_bsky_thread_target_uri(string $object, bool $allowNetwork = true)
         }
         $matches=$q->fetchAll(PDO::FETCH_COLUMN);
         if(count($matches)===1)return admin_bsky_thread_extract_at((string)$matches[0]);
+        // Notification Open links use the handle URL; the notification row
+        // keeps the post's at:// URI, so no handle lookup is needed.
+        $owner=function_exists('admin_owner_user_id')?(int)admin_owner_user_id():0;
+        if($owner>0){
+            try{
+                $q=ap_db()->prepare("SELECT activity_id FROM mentions WHERE owner_user_id=? AND object_id=? AND activity_id LIKE 'at://%' LIMIT 2");
+                $q->execute([$owner,$object]);
+                $found=$q->fetchAll(PDO::FETCH_COLUMN);
+                $at=count($found)===1?admin_bsky_thread_extract_at((string)$found[0]):null;
+                if(is_string($at)&&str_ends_with($at,'/app.bsky.feed.post/'.$rkey))return $at;
+            }catch(Throwable $e){}
+        }
         if(!$allowNetwork)return null;
         $r=ap_bsky_xrpc(AP_BSKY_PUBLIC_API,'com.atproto.identity.resolveHandle','GET',['handle'=>$actor],null,null,4);
         $did=!empty($r['ok'])?($r['json']['did']??null):null;
@@ -25999,15 +26026,36 @@ function admin_bsky_thread_snapshot_row(string $table, array $row): array
     ];
 }
 
+/**
+ * The part of a policy row that decides what a thread may show. Background
+ * jobs rewrite bookkeeping on these rows all the time: the Bluesky
+ * notification poller stamps bsky_sessions (cursor, seen/polled times) every
+ * minute, token refreshes rewrite the JWTs, and the 15-minute hide-set
+ * refresh re-stamps every bsky_hide_dids row. Comparing whole rows made an
+ * opened post refuse ("This post is unavailable") whenever one of those
+ * landed during the AppView read, then open fine on reload.
+ */
+function admin_bsky_thread_policy_row(string $table, array $row): array
+{
+    if ($table === 'bsky_sessions') {
+        // Identity of the connected account only; never tokens or poll state.
+        return array_intersect_key($row, array_flip(['owner_user_id', 'did', 'pds_host', 'connected_at']));
+    }
+    unset($row['updated_at']);
+    return $row;
+}
+
 function admin_bsky_thread_policy_snapshot(int $owner): array
 {
     $rows = [];
     foreach (['ap_users'=>'id', 'bsky_sessions'=>'owner_user_id', 'bsky_hide_dids'=>'owner_user_id',
         'ap_user_blocks'=>'owner_user_id', 'ap_mutes'=>'owner_user_id', 'ap_muted_words'=>'owner_user_id'] as $table=>$column) {
         $q=ap_db()->prepare('SELECT * FROM '.$table.' WHERE '.$column.' = ?');$q->execute([$owner]);
-        $values=$q->fetchAll(PDO::FETCH_ASSOC);usort($values,static fn($a,$b)=>strcmp(serialize($a),serialize($b)));$rows[$table]=$values;
+        $values=array_map(static fn(array $row)=>admin_bsky_thread_policy_row($table,$row),$q->fetchAll(PDO::FETCH_ASSOC));
+        usort($values,static fn($a,$b)=>strcmp(serialize($a),serialize($b)));$rows[$table]=$values;
     }
-    $q=ap_db()->prepare('SELECT p.* FROM actor_profile p JOIN ap_users u ON u.actor_key=p.actor_key WHERE u.id=?');$q->execute([$owner]);$rows['profile']=$q->fetchAll(PDO::FETCH_ASSOC);
+    $q=ap_db()->prepare('SELECT p.* FROM actor_profile p JOIN ap_users u ON u.actor_key=p.actor_key WHERE u.id=?');$q->execute([$owner]);
+    $rows['profile']=array_map(static fn(array $row)=>admin_bsky_thread_policy_row('actor_profile',$row),$q->fetchAll(PDO::FETCH_ASSOC));
     if($owner>0 && (count($rows['ap_users'])!==1 || !empty($rows['ap_users'][0]['disabled_at'])
         || (session_status()===PHP_SESSION_ACTIVE && (int)($_SESSION['vaak_user_id']??0)!==$owner)))throw new RuntimeException('thread owner withdrawn');
     $rows['server']=ap_db()->query('SELECT * FROM ap_blocks')->fetchAll(PDO::FETCH_ASSOC);

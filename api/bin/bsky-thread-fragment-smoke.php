@@ -7,6 +7,7 @@ function ap_bsky_xrpc(string $base,string $nsid,string $method,array $query=[],m
  $GLOBALS['thread_calls'][]=compact('base','nsid','method','query','bearer','timeout');
  if(is_callable($GLOBALS['thread_mutation']??null))($GLOBALS['thread_mutation'])();
  if($nsid==='app.bsky.feed.getPostThread')return !empty($GLOBALS['thread_reply_queue'])?array_shift($GLOBALS['thread_reply_queue']):$GLOBALS['thread_reply'];
+ if($nsid==='app.bsky.feed.getPosts'&&!empty($GLOBALS['thread_posts_queue']))return array_shift($GLOBALS['thread_posts_queue']);
  if($nsid==='app.bsky.feed.getPosts'&&!empty($GLOBALS['thread_posts_fault']))return ['ok'=>false];
  if($nsid==='app.bsky.feed.getPosts'&&isset($GLOBALS['thread_posts_body']))return $GLOBALS['thread_posts_body'];
  if($nsid==='app.bsky.feed.getPosts')return ['ok'=>true,'json'=>['posts'=>[$GLOBALS['thread_focus']]]];
@@ -35,6 +36,26 @@ $GLOBALS['thread_mutation']=static function(){ap_db()->exec("DELETE FROM bsky_po
 // Busy threads: counts, seen_at, avatar or repost reason rewritten while the AppView read runs must not refuse.
 $GLOBALS['thread_mutation']=static function(){ap_db()->exec("UPDATE bsky_posts SET like_count=COALESCE(like_count,0)+7,reply_count=3,seen_at='2099-01-01T00:00:00Z',updated_at='2099-01-01T00:00:00Z',author_avatar='https://cdn.example/new.jpg',reason_json='{\"x\":1}' WHERE bsky_uri='at://did:plc:fixture/app.bsky.feed.post/focus'");$GLOBALS['thread_mutation']=null;};
 thread_check(is_string(admin_bsky_thread_fragment($focus['uri'],'replies','home',[])),'volatile focus row columns do not refuse');
+// Background bookkeeping on policy rows (notification poller stamps, token
+// refresh, the 15-minute hide-set re-stamp) during the AppView read must not refuse.
+foreach(['notif_cursor','notif_seen_at','notif_polled_at','access_jwt_enc','refresh_jwt_enc','updated_at'] as $col)ap_db()->exec('ALTER TABLE bsky_sessions ADD COLUMN '.$col.' TEXT');
+ap_db()->exec('ALTER TABLE bsky_hide_dids ADD COLUMN updated_at TEXT');
+ap_db()->exec("DELETE FROM bsky_sessions WHERE owner_user_id=1");ap_db()->exec("INSERT INTO bsky_sessions(owner_user_id,did,notif_polled_at,access_jwt_enc,updated_at) VALUES(1,'did:plc:owner','2026-01-01T00:00:00Z','old','2026-01-01T00:00:00Z')");
+ap_db()->exec("INSERT INTO bsky_hide_dids(owner_user_id,did,updated_at) VALUES(1,'did:plc:hidden-someone','2026-01-01T00:00:00Z')");
+foreach(['focus','replies','ancestors'] as $volPart){
+ $GLOBALS['thread_mutation']=static function(){ap_db()->exec("UPDATE bsky_sessions SET notif_cursor='c2',notif_seen_at='2099-01-01T00:00:00Z',notif_polled_at='2099-01-01T00:00:00Z',access_jwt_enc='new',refresh_jwt_enc='new',updated_at='2099-01-01T00:00:00Z' WHERE owner_user_id=1");ap_db()->exec("UPDATE bsky_hide_dids SET updated_at='2099-01-01T00:00:00Z' WHERE owner_user_id=1");$GLOBALS['thread_mutation']=null;};
+ if($volPart==='focus')ap_db()->prepare('DELETE FROM bsky_posts WHERE bsky_uri=?')->execute([$focus['uri']]);
+ thread_check(is_string(admin_bsky_thread_fragment($focus['uri'],$volPart,'home',[])),'poller/token/hide-set stamps do not refuse '.$volPart);
+ $GLOBALS['thread_mutation']=null;
+}
+// A real change still refuses: Bluesky account swapped, or a new hidden DID.
+$GLOBALS['thread_mutation']=static function(){ap_db()->exec("UPDATE bsky_sessions SET did='did:plc:other-account' WHERE owner_user_id=1");$GLOBALS['thread_mutation']=null;};
+thread_check(admin_bsky_thread_fragment($focus['uri'],'replies','home',[])===null,'reconnected Bluesky account during transport refuses');
+ap_db()->exec("UPDATE bsky_sessions SET did='did:plc:owner' WHERE owner_user_id=1");
+$GLOBALS['thread_mutation']=static function(){ap_db()->exec("INSERT INTO bsky_hide_dids(owner_user_id,did,updated_at) VALUES(1,'did:plc:new-hidden','2099-01-01T00:00:00Z')");$GLOBALS['thread_mutation']=null;};
+thread_check(admin_bsky_thread_fragment($focus['uri'],'replies','home',[])===null,'new hidden DID during transport refuses');
+ap_db()->exec("DELETE FROM bsky_hide_dids WHERE owner_user_id=1");ap_db()->exec("DELETE FROM bsky_sessions WHERE owner_user_id=1");
+ap_bsky_post_upsert_from_feed_item(['post'=>$focus],1);
 // A new moderation label on the focus still refuses.
 $GLOBALS['thread_mutation']=static function()use($focus){$p=$focus;$p['labels']=[['val'=>'porn','src'=>'did:plc:mod']];ap_db()->prepare("UPDATE bsky_posts SET raw_json=? WHERE bsky_uri=?")->execute([json_encode($p),$focus['uri']]);$GLOBALS['thread_mutation']=null;};
 thread_check(admin_bsky_thread_fragment($focus['uri'],'replies','home',[])===null,'label change during transport refuses');ap_bsky_post_upsert_from_feed_item(['post'=>$focus],1);
@@ -149,6 +170,20 @@ thread_check(admin_bsky_thread_fragment($focus['uri'],'focus','home',[])===null,
 $q=ap_db()->prepare('SELECT COUNT(*) FROM bsky_posts WHERE bsky_uri=?');$q->execute([$focus['uri']]);thread_check((int)$q->fetchColumn()===0,'wrong getPosts cannot forge focus cache authority');
 $GLOBALS['thread_focus']=$focus;
 thread_check(is_string(admin_bsky_thread_fragment($focus['uri'],'focus','home',[])),'genuine cold focus transport/cache path succeeds');
+// Cold focus: one AppView timeout/5xx is retried once instead of "unavailable"; a 4xx is not.
+foreach([['ok'=>false,'status'=>0,'error'=>'timeout'],['ok'=>false,'status'=>502]] as $fault){
+ ap_db()->prepare('DELETE FROM bsky_posts WHERE bsky_uri=?')->execute([$focus['uri']]);
+ $GLOBALS['thread_posts_queue']=[$fault];$before=count($GLOBALS['thread_calls']);
+ thread_check(is_string(admin_bsky_thread_fragment($focus['uri'],'focus','home',[])),'cold focus transient fault then success renders '.$fault['status']);
+ $postCalls=array_values(array_filter(array_slice($GLOBALS['thread_calls'],$before),static fn($c)=>$c['nsid']==='app.bsky.feed.getPosts'));
+ thread_check(count($postCalls)===2&&$postCalls[1]['timeout']===6&&$postCalls[1]['bearer']===null,'one longer public getPosts retry '.$fault['status']);
+}
+ap_db()->prepare('DELETE FROM bsky_posts WHERE bsky_uri=?')->execute([$focus['uri']]);
+$GLOBALS['thread_posts_queue']=[['ok'=>false,'status'=>400]];$before=count($GLOBALS['thread_calls']);
+thread_check(admin_bsky_thread_fragment($focus['uri'],'focus','home',[])===null,'cold focus 4xx refuses');
+thread_check(count(array_filter(array_slice($GLOBALS['thread_calls'],$before),static fn($c)=>$c['nsid']==='app.bsky.feed.getPosts'))===1,'4xx is not retried');
+$GLOBALS['thread_posts_queue']=[];
+thread_check(is_string(admin_bsky_thread_fragment($focus['uri'],'focus','home',[])),'cold focus recovers after retry tests');
 // Execute the genuine original repair as the oracle: returned paint and durable cache differ.
 $thin=$focus;$thin['record']['text']='Cached repair text';$thin['embed']=['$type'=>'app.bsky.embed.images#view'];$thin['likeCount']=1;
 $live=$focus;$live['record']['text']='Live repair text';$live['author']['displayName']='Live repair author';$live['likeCount']=19;
@@ -282,4 +317,15 @@ thread_check(!admin_direct_status_allowed($nestedLocal,1),'nested local note sti
 $nestedFedi=$nestedLocal;$nestedFedi['quote']=['quoted_status'=>['uri'=>'https://remote.test/users/alice/statuses/99','visibility'=>'public','source'=>'bluesky']];
 thread_check(!admin_direct_status_allowed($nestedFedi,1),'nested fediverse quote still needs a stored row');
 thread_check($outboxBefore===(int)ap_db()->query('SELECT COUNT(*) FROM outbox_notes')->fetchColumn(),'opening bluesky quotes does not write the outbox');
+// Notification Open links name the post by handle URL; the notification row
+// carries its at:// URI, so a cold open needs no handle lookup.
+ap_db()->exec('CREATE TABLE IF NOT EXISTS mentions (id INTEGER PRIMARY KEY, owner_user_id INTEGER, activity_id TEXT, object_id TEXT)');
+foreach(['owner_user_id INTEGER','activity_id TEXT','object_id TEXT'] as $col){try{ap_db()->exec('ALTER TABLE mentions ADD COLUMN '.$col);}catch(Throwable $e){}}
+$handleUrl='https://bsky.app/profile/not-cached.example/post/focus';
+ap_db()->prepare('INSERT INTO mentions (owner_user_id, activity_id, object_id) VALUES (?,?,?)')->execute([admin_owner_user_id(),$focus['uri'],$handleUrl]);
+$before=count($GLOBALS['thread_calls']);
+thread_check(admin_bsky_thread_target_uri($handleUrl)===$focus['uri'],'notification row resolves handle URL');
+thread_check(count(array_filter(array_slice($GLOBALS['thread_calls'],$before),static fn($c)=>$c['nsid']==='com.atproto.identity.resolveHandle'))===0,'no handle lookup for a notified post');
+thread_check(admin_bsky_thread_target_uri('https://bsky.app/profile/not-cached.example/post/other')===null,'notification row never answers for another rkey');
+ap_db()->exec('DELETE FROM mentions');
 echo "bsky-thread-fragment-smoke PASS $checks actual helper/controller checks; declaration fixture only\n";
