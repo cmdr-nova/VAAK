@@ -1,0 +1,65 @@
+<?php
+declare(strict_types=1);
+/**
+ * Suggestions: a fresh Redis list is served as is; a stale one (inside the
+ * stale window) is served at once and rebuilt after the response, once per
+ * request; an expired one or a new invalidation generation rebuilds inline.
+ * No Redis or database: both are stubbed.
+ */
+require __DIR__ . '/migration-reference-functions.php';
+reference_load(dirname(__DIR__) . '/ap-masto-entities.php', ['ap_masto_suggestions_v2', 'ap_masto_suggestions_v2_store', 'ap_masto_suggestions_fresh_secs', 'ap_masto_suggestions_stale_secs']);
+function ap_masto_suggestions_can_defer(): bool { return true; }
+function ap_db_masto_owner_user_id(): int { return 1; }
+$GLOBALS['gen'] = '1';
+function ap_redis_generation(string $k): string { return str_ends_with($k, ':1') ? $GLOBALS['gen'] : '0'; }
+function ap_redis_generation_token(string $g): string { return $g; }
+$GLOBALS['redis'] = [];
+function ap_redis_json_get(string $k): ?array { return $GLOBALS['redis'][$k] ?? null; }
+function ap_redis_json_set(string $k, array $v, int $ttl): bool { $GLOBALS['redis'][$k] = $v; $GLOBALS['ttl'] = $ttl; return true; }
+function ap_redis_lock(string $k, int $t): bool { $GLOBALS['locks'][] = $k; return true; }
+function ap_redis_unlock(string $k): void {}
+$tmp = sys_get_temp_dir() . '/sugg-smoke-' . getmypid();
+@mkdir($tmp);
+function ap_masto_suggestions_cache_path(int $o, int $l): string { return $GLOBALS['tmpdir'] . "/s-$o-$l.json"; }
+$GLOBALS['tmpdir'] = $tmp;
+$GLOBALS['builds'] = 0;
+function ap_masto_suggestions_v2_uncached(int $limit): array { $GLOBALS['builds']++; return [['account' => ['id' => 'build' . $GLOBALS['builds']]]]; }
+putenv('VAAK_SUGGESTIONS_FRESH_SECS=600');
+putenv('VAAK_SUGGESTIONS_STALE_SECS=3600');
+$key = 'vaak:recommend:v1:suggestions:1:0:1:12';
+$fail = [];
+$id = static fn (array $items): string => (string) ($items[0]['account']['id'] ?? '');
+
+// 1. Nothing cached: inline build.
+if ($id(ap_masto_suggestions_v2(12)) !== 'build1' || $GLOBALS['builds'] !== 1) $fail[] = 'cold build';
+if (($GLOBALS['ttl'] ?? 0) !== 4200) $fail[] = 'ttl ' . ($GLOBALS['ttl'] ?? 0);
+// 2. Fresh: served, no build.
+if ($id(ap_masto_suggestions_v2(12)) !== 'build1' || $GLOBALS['builds'] !== 1) $fail[] = 'fresh hit';
+// 3. Stale (20 min old, file also old): stale served now, rebuild deferred.
+$GLOBALS['redis'][$key]['created_at'] = time() - 1200;
+file_put_contents(ap_masto_suggestions_cache_path(1, 12), json_encode(['created_at' => time() - 1200, 'items' => []]));
+if ($id(ap_masto_suggestions_v2(12)) !== 'build1' || $GLOBALS['builds'] !== 1) $fail[] = 'stale not served';
+ap_masto_suggestions_v2(12); // same request: only one deferred rebuild
+// 4. New invalidation generation: stale copy unreachable, inline build.
+$GLOBALS['gen'] = '2';
+if ($id(ap_masto_suggestions_v2(12)) !== 'build2' || $GLOBALS['builds'] !== 2) $fail[] = 'generation bump must rebuild inline';
+$GLOBALS['gen'] = '1';
+// 5. Past fresh + stale (generation 2 list, 5000 s old): inline build.
+$GLOBALS['gen'] = '2';
+$GLOBALS['redis']['vaak:recommend:v1:suggestions:1:0:2:12']['created_at'] = time() - 5000;
+@unlink(ap_masto_suggestions_cache_path(1, 12));
+if ($id(ap_masto_suggestions_v2(12)) !== 'build3' || $GLOBALS['builds'] !== 3) $fail[] = 'expired must rebuild inline';
+
+register_shutdown_function(static function () use (&$fail, $tmp): void {
+    // The one deferred rebuild (generation 1, step 3) runs after the response.
+    if ($GLOBALS['builds'] !== 4) $fail[] = 'deferred rebuild count ' . $GLOBALS['builds'];
+    if (count($GLOBALS['locks'] ?? []) !== 1) $fail[] = 'locks ' . count($GLOBALS['locks'] ?? []);
+    if (($GLOBALS['redis']['vaak:recommend:v1:suggestions:1:0:1:12']['items'][0]['account']['id'] ?? '') !== 'build4') $fail[] = 'deferred rebuild not stored';
+    array_map('unlink', glob($tmp . '/*') ?: []);
+    @rmdir($tmp);
+    if ($fail !== []) {
+        fwrite(STDERR, implode("\n", $fail) . "\n");
+        exit(1);
+    }
+    echo "suggestions-stale-refresh-smoke: ok\n";
+});

@@ -16595,6 +16595,39 @@ function ap_masto_suggestions_fresh_secs(): int
     return 600;
 }
 
+/**
+ * How long a suggestions list may be served stale while one request rebuilds
+ * it after the response (VAAK_SUGGESTIONS_STALE_SECS, 0 = always rebuild
+ * inline). Who to follow loads were ~10 min apart, so with only the fresh
+ * window nearly every load paid the ~5 s rebuild.
+ */
+function ap_masto_suggestions_stale_secs(): int
+{
+    $raw = getenv('VAAK_SUGGESTIONS_STALE_SECS');
+    if (is_string($raw) && preg_match('/^\d+$/', trim($raw))) {
+        return max(0, min(86400, (int) trim($raw)));
+    }
+    return 21600;
+}
+
+/** Rebuilds can run after the response only under PHP-FPM; CLI rebuilds inline. */
+function ap_masto_suggestions_can_defer(): bool
+{
+    return PHP_SAPI !== 'cli';
+}
+
+/** Rebuild one suggestions list and store it in Redis and the file cache. */
+function ap_masto_suggestions_v2_store(int $limit, string $redisKey, string $path, int $keepSecs): array
+{
+    $now = time();
+    $items = ap_masto_suggestions_v2_uncached($limit);
+    if (function_exists('ap_redis_json_set')) {
+        ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], max(300, $keepSecs));
+    }
+    @file_put_contents($path, json_encode(['created_at' => $now, 'items' => $items], JSON_UNESCAPED_SLASHES), LOCK_EX);
+    return $items;
+}
+
 function ap_masto_suggestions_v2(int $limit = 40): array
 {
     $limit = max(1, min(80, $limit));
@@ -16604,16 +16637,26 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     $suggestServer = function_exists('ap_redis_generation_token') ? ap_redis_generation_token($suggestServer) : '0';
     $suggestOwner = function_exists('ap_redis_generation_token') ? ap_redis_generation_token($suggestOwner) : '0';
     $fresh = ap_masto_suggestions_fresh_secs();
+    $staleSecs = ap_masto_suggestions_stale_secs();
     $redisKey = 'vaak:recommend:v1:suggestions:' . $owner . ':' . $suggestServer . ':' . $suggestOwner . ':' . $limit;
+    $path = ap_masto_suggestions_cache_path($owner, $limit);
+    $now = time();
+    // Only the Redis copy may be served stale: its key carries the
+    // invalidation generations, so a follow/unfollow never reads it.
+    $staleItems = null;
     if (function_exists('ap_redis_json_get')) {
         $redisCached = ap_redis_json_get($redisKey);
         if (is_array($redisCached) && isset($redisCached['created_at'], $redisCached['items'])
-            && is_array($redisCached['items']) && time() - (int) $redisCached['created_at'] <= $fresh) {
-            return $redisCached['items'];
+            && is_array($redisCached['items'])) {
+            $age = $now - (int) $redisCached['created_at'];
+            if ($age <= $fresh) {
+                return $redisCached['items'];
+            }
+            if ($age <= $fresh + $staleSecs) {
+                $staleItems = $redisCached['items'];
+            }
         }
     }
-    $path = ap_masto_suggestions_cache_path($owner, $limit);
-    $now = time();
     $cached = null;
     if (is_file($path)) {
         $decoded = json_decode((string) @file_get_contents($path), true);
@@ -16624,13 +16667,34 @@ function ap_masto_suggestions_v2(int $limit = 40): array
             }
         }
     }
-    try {
-        $items = ap_masto_suggestions_v2_uncached($limit);
-        if (function_exists('ap_redis_json_set')) {
-            ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], max(300, $fresh));
+    if ($staleItems !== null && ap_masto_suggestions_can_defer()) {
+        static $scheduled = [];
+        if (!isset($scheduled[$redisKey])) {
+            $scheduled[$redisKey] = true;
+            $keep = $fresh + $staleSecs;
+            register_shutdown_function(static function () use ($limit, $redisKey, $path, $keep): void {
+                if (function_exists('fastcgi_finish_request')) {
+                    @fastcgi_finish_request();
+                }
+                $lock = 'suggestions-refresh:' . sha1($redisKey);
+                if (function_exists('ap_redis_lock') && !ap_redis_lock($lock, 120)) {
+                    return; // another request is already rebuilding this list
+                }
+                try {
+                    ap_masto_suggestions_v2_store($limit, $redisKey, $path, $keep);
+                } catch (Throwable $e) {
+                    error_log('[ap-masto] deferred suggestions refresh: ' . $e->getMessage());
+                } finally {
+                    if (function_exists('ap_redis_unlock')) {
+                        ap_redis_unlock($lock);
+                    }
+                }
+            });
         }
-        @file_put_contents($path, json_encode(['created_at' => $now, 'items' => $items], JSON_UNESCAPED_SLASHES), LOCK_EX);
-        return $items;
+        return $staleItems;
+    }
+    try {
+        return ap_masto_suggestions_v2_store($limit, $redisKey, $path, $fresh + $staleSecs);
     } catch (Throwable $e) {
         if (is_array($cached) && is_array($cached['items'] ?? null)
             && ($now - (int) ($cached['created_at'] ?? 0)) <= 300) {
