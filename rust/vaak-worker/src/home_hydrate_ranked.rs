@@ -558,10 +558,12 @@ fn base_status(
 
 /// Mastodon `/original/*.mp4` → `/small/*.png` still (Ice Cubes + lean poster).
 fn guess_masto_video_preview(url: &str) -> Option<String> {
-    let re = regex::Regex::new(
-        r"(?i)^(https://.+)/original/([^/?#]+)\.(mp4|m4v|mov|webm)([?#].*)?$",
-    )
-    .ok()?;
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let re = RE
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)^(https://.+)/original/([^/?#]+)\.(mp4|m4v|mov|webm)([?#].*)?$").ok()
+        })
+        .as_ref()?;
     let c = re.captures(url)?;
     Some(format!("{}/small/{}.png", &c[1], &c[2]))
 }
@@ -787,8 +789,10 @@ fn bsky_media_and_card(embed_json: &str, status_id: &str) -> (Vec<Value>, Option
             if !uri.starts_with("http") {
                 continue;
             }
-            let looks_media = regex::Regex::new(r"(?i)\.(gif|png|jpe?g|webp|mp4|webm)(\?|#|$)")
-                .ok()
+            static MEDIA_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+            let looks_media = MEDIA_RE
+                .get_or_init(|| regex::Regex::new(r"(?i)\.(gif|png|jpe?g|webp|mp4|webm)(\?|#|$)").ok())
+                .as_ref()
                 .map(|re| re.is_match(uri))
                 .unwrap_or(false)
                 || uri.contains("tenor.com/")
@@ -1850,10 +1854,13 @@ fn split_quote_summary(summary: &str) -> (String, Option<Value>) {
     if raw.is_empty() {
         return (String::new(), None);
     }
-    let re = regex::Regex::new(
-        r"(?is)^(.*?)(?:\n\s*\n|\n)(?:↪|➡|→)\s*QT(?:Create|Announce|Update|Note|QuotePost)?\b\s*(?:@([^\s:]+)\s*)?:\s*(.*?)\s*$",
-    )
-    .ok();
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?is)^(.*?)(?:\n\s*\n|\n)(?:↪|➡|→)\s*QT(?:Create|Announce|Update|Note|QuotePost)?\b\s*(?:@([^\s:]+)\s*)?:\s*(.*?)\s*$",
+        )
+        .ok()
+    });
     let captures = re.as_ref().and_then(|r| r.captures(raw));
     let (commentary, acct, quoted) = if let Some(c) = captures {
         (
