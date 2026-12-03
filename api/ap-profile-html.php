@@ -186,7 +186,7 @@ if (!function_exists('ap_profile_quote_card_html')) {
                         'url' => (string) ($ext['uri'] ?? ''),
                         'title' => (string) ($ext['title'] ?? ''),
                         'description' => (string) ($ext['description'] ?? ''),
-                        'image' => (string) ($ext['thumb'] ?? ''),
+                        'image' => (is_string($ext['thumb'] ?? null) ? $ext['thumb'] : ''),
                         'status' => 'ok',
                     ], $allowNestedLinks);
                 }
