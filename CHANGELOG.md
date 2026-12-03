@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.101.5](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.5) - 2026-12-03
+
+### ⚡ Performance
+* Who to follow: serve cached suggestions at once, rebuild after the response by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/489
+* Home live poll: run the slow PHP fallback at most once per 90 s by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/490
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.101.4...v0.101.5
+
 ## [0.101.4](https://github.com/cmdr-nova/VAAK/releases/tag/v0.101.4) - 2026-12-03
 
 ### ⚡ Performance
