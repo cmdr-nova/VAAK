@@ -182,16 +182,17 @@ pub(crate) async fn public_addrs(host: &str) -> Option<Vec<IpAddr>> {
     Some(ips)
 }
 
+/// `AP_REDIS_RATE_INCR_LUA` in api/ap-redis.php: INCR and EXPIRE in one
+/// atomic step, re-arming a counter that lost its TTL (it refused forever).
+const RATE_INCR_LUA: &str = "local c = redis.call('INCR', KEYS[1])\nif c == 1 or redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end\nreturn c";
+
 /// Spend one unit of each budget; false once any is spent.
 async fn budget_take(redis: &mut redis::aio::ConnectionManager, key_id: &str) -> Result<bool> {
     let base = key_base(key_id);
     let host = crate::inbox_accept::host_of(base).unwrap_or_default();
     for (bucket, max) in [(format!("inbox-fetch:key:{base}"), MAX_PER_KEY), (format!("inbox-fetch:keyhost:{host}"), MAX_PER_HOST)] {
         let key = rate_key(&bucket);
-        let count: i64 = redis::cmd("INCR").arg(&key).query_async(redis).await?;
-        if count == 1 {
-            let _: () = redis::cmd("EXPIRE").arg(&key).arg(BUDGET_WINDOW).query_async(redis).await?;
-        }
+        let count: i64 = redis::cmd("EVAL").arg(RATE_INCR_LUA).arg(1).arg(&key).arg(BUDGET_WINDOW).query_async(redis).await?;
         if count > max {
             return Ok(false);
         }
