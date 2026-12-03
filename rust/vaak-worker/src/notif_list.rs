@@ -1563,7 +1563,8 @@ pub async fn run_loop(cfg: &Config, owner_user_id: i64, interval_secs: u64, limi
                         })
                         .or_else(|| body.lines().last())
                         .unwrap_or("ok");
-                    tracing::info!(owner, %summary, "notif-list warm ok");
+                    // debug: one line per owner every loop; failures stay at error.
+                    tracing::debug!(owner, %summary, "notif-list warm ok");
                 }
                 Err(e) => tracing::error!(owner, error = %e, "notif-list warm failed"),
             }
