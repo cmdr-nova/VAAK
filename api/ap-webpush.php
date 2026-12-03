@@ -425,6 +425,20 @@ function ap_webpush_dispatch(array $event): void
 }
 
 /**
+ * Post HTML or stored plain text → one line of plain text for a push body.
+ * Entities are decoded once (stored rows and Create content both carry
+ * htmlspecialchars output such as "&#039;" and "&amp;").
+ */
+function ap_webpush_plain_body(string $body): string
+{
+    $text = preg_replace('#<br\s*/?>|</(?:p|div|blockquote|li|h[1-6])>#i', ' ', $body) ?? $body;
+    $text = strip_tags($text);
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $text = preg_replace('/\s+/u', ' ', $text) ?? $text;
+    return trim($text);
+}
+
+/**
  * Fire push after a notifiable mention/follow is stored.
  * Safe to call from inbox; never throws to caller.
  *
@@ -513,7 +527,9 @@ function ap_webpush_notify_event(
             'dm' => 'sent you a DM',
             default => $type,
         };
-        $bodyText = $body !== null ? trim(strip_tags($body)) : '';
+        // Push bodies are plain text: phones show "&#039;" literally, so
+        // decode entities after dropping tags, and keep line breaks as spaces.
+        $bodyText = $body !== null ? ap_webpush_plain_body($body) : '';
         if (function_exists('mb_substr') && mb_strlen($bodyText) > 140) {
             $bodyText = mb_substr($bodyText, 0, 137) . '…';
         } elseif (strlen($bodyText) > 140) {

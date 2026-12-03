@@ -6679,6 +6679,34 @@ function ap_masto_notifications_unread_invalidate(?int $ownerUserId = null): voi
     }
 }
 
+/**
+ * True when this owner already has a live mentions row for the object (or for
+ * the same activity id, which ap_mention_store folds onto the existing row).
+ * Callers check this BEFORE ap_mention_store so a second copy of one action
+ * (a local reply's loopback delivery to our own shared inbox, a remote retry)
+ * updates the row without buzzing the phone again.
+ */
+function ap_mention_row_live(int $ownerUserId, string $objectId, string $activityId = ''): bool
+{
+    if ($ownerUserId < 1 || $objectId === '') {
+        return false;
+    }
+    try {
+        $st = ap_db()->prepare(
+            'SELECT 1 FROM mentions
+             WHERE owner_user_id = ? AND deleted_at IS NULL
+               AND (object_id = ? OR object_id = ? OR (? <> \'\' AND activity_id = ?))
+             LIMIT 1'
+        );
+        $bare = rtrim($objectId, '/');
+        $activityId = trim($activityId);
+        $st->execute([$ownerUserId, $bare, $bare . '/', $activityId, $activityId]);
+        return (bool) $st->fetchColumn();
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
 function ap_mention_store(array $row): void
 {
     // Text + optional remote media URLs (https only). Never stores media bytes.
