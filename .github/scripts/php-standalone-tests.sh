@@ -39,6 +39,7 @@ php_tests=(
   api/bin/bsky-author-reconcile-batch-smoke.php
   api/bin/suggestions-stale-refresh-smoke.php
   api/bin/home-newer-pg-gap-smoke.php
+  api/bin/mentions-axum-timeout-smoke.php
   api/bin/bsky-block-follow-smoke.php
   api/bin/masto-timeline-paging-smoke.php
   api/bin/account-acct-key-error-smoke.php
