@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.102.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.102.1) - 2026-12-04
+
+### ⚡ Performance
+* Speed: Home mirror flags skip reloads; Home poll waits longer for Rust by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/492
+* Mentions: wait up to 4 s for the Rust painter, say why it missed by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/493
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.102.0...v0.102.1
+
 ## [0.102.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.102.0) - 2026-12-03
 
 ### ✨ Features
