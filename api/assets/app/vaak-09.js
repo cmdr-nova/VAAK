@@ -153,6 +153,24 @@
     sync();
   }
 
+  // Phones scroll the window; .feed is overflow:visible there. An observer
+  // rooted on a .feed that does not scroll sees the sentinel inside its box
+  // forever, so it fired once (while the first page was still loading) and
+  // never again: Notifications stopped after page one. Root on the viewport
+  // unless .feed is the real scroll container (desktop).
+  function scrollRootFor(feed) {
+    if (!feed) return null;
+    const oy = window.getComputedStyle(feed).overflowY;
+    return (oy === 'auto' || oy === 'scroll') ? feed : null;
+  }
+
+  // An observer only reports crossings. When a page lands and the sentinel
+  // is still in range, nothing fires; observing again reports where it is now.
+  function recheckSentinel(io, sentinel) {
+    if (!io || !sentinel || !sentinel.isConnected) return;
+    try { io.unobserve(sentinel); io.observe(sentinel); } catch (e) {}
+  }
+
   function bindNotifScroll(main, prefetch) {
     const items = document.getElementById('timeline-items');
     const sentinel = document.getElementById('timeline-sentinel');
@@ -171,6 +189,7 @@
     const filter = items.dataset.filter || 'all';
     const limit = parseInt(items.dataset.limit || '30', 10) || 30;
     let aborted = false;
+    let io = null;
     let fetchAbort = prefetch && prefetch.abort ? prefetch.abort : null;
     const stillOnMentions = () => {
       const live = document.getElementById('timeline-items');
@@ -180,7 +199,7 @@
       aborted = true;
       try { if (fetchAbort) fetchAbort.abort(); } catch (e) {}
       fetchAbort = null;
-      try { io.disconnect(); } catch (e) {}
+      try { if (io) io.disconnect(); } catch (e) {}
     };
     async function loadInitial() {
       if (!initialPending || loading || aborted) {
@@ -242,10 +261,11 @@
         fetchAbort = null;
         if (skeleton && skeleton.parentNode) skeleton.parentNode.removeChild(skeleton);
         loading = false;
+        if (hasMore && stillOnMentions()) recheckSentinel(io, sentinel);
       }
     }
     loadInitial();
-    const io = new IntersectionObserver(async (entries) => {
+    io = new IntersectionObserver(async (entries) => {
       if (!stillOnMentions()) return;
       if (!entries.some((e) => e.isIntersecting) || loading || !hasMore || !maxId) return;
       loading = true;
@@ -287,8 +307,9 @@
         fetchAbort = null;
         if (skeleton && skeleton.parentNode) skeleton.parentNode.removeChild(skeleton);
         loading = false;
+        if (hasMore && stillOnMentions()) recheckSentinel(io, sentinel);
       }
-    }, { root: feed || null, rootMargin: '400px 0px', threshold: 0 });
+    }, { root: scrollRootFor(feed), rootMargin: '400px 0px', threshold: 0 });
     io.observe(sentinel);
   }
   window.bindNotifScroll = bindNotifScroll;
@@ -347,7 +368,7 @@
         if (skeleton && skeleton.parentNode) skeleton.parentNode.removeChild(skeleton);
         loading = false;
       }
-    }, { root: feed || null, rootMargin: '400px 0px', threshold: 0 });
+    }, { root: scrollRootFor(feed), rootMargin: '400px 0px', threshold: 0 });
     io.observe(sentinel);
   }
 
