@@ -519,6 +519,10 @@
     });
   }
 
+  function timelineDetached() {
+    return !items || !items.isConnected;
+  }
+
   function nearTop() {
     return sc.top() < AT_TOP_PX;
   }
@@ -550,6 +554,8 @@
     return spacer;
   }
   function updateNewBtn() {
+    // Held posts belong to the parked column; never show them on another page.
+    if (timelineDetached()) return;
     let liveBtn = document.getElementById('feed-new-btn');
     if ((!liveBtn || !liveBtn.isConnected) && pendingCount > 0) ensureNewPostsBtn();
     liveBtn = document.getElementById('feed-new-btn');
@@ -1120,6 +1126,9 @@
 
   let lastScrollY = 0;
   function updateTopBtn() {
+    // Phones scroll the window, and that listener outlives a soft-nav away
+    // from Home. The page on screen owns ↑ and the pill then, not this closure.
+    if (timelineDetached()) return;
     const y = sc.top();
     if (topBtn) {
       if (y > 280) topBtn.classList.add('show');
@@ -1164,7 +1173,7 @@
     });
   }
   function ensureNewPostsBtn() {
-    if (!timelineHeadPollView()) return;
+    if (timelineDetached() || !timelineHeadPollView()) return;
     let live = document.getElementById('feed-new-btn');
     if (!live || !live.isConnected) {
       live = document.createElement('button');
@@ -1719,7 +1728,10 @@
     }
   });
   function syncTimelineStreamVisibility() {
-    if (document.hidden || !nearTop()) {
+    // A parked Home column (soft-nav to Notifications) is detached. On phones
+    // the window scroll listener stays bound, so scrolling Notifications used
+    // to open Home's live stream here and paint "N new posts" over the list.
+    if (document.hidden || timelineDetached() || !nearTop()) {
       stopTimelineStream();
       return;
     }
