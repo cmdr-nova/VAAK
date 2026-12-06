@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.103.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.103.0) - 2026-12-06
+
+### ✨ Features
+* Notifications on phones: scroll past page one, no stray new-posts pill by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/494
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.102.1...v0.103.0
+
 ## [0.102.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.102.1) - 2026-12-04
 
 ### ⚡ Performance
