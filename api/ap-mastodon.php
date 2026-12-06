@@ -94,6 +94,9 @@ function ap_masto_dispatch(string $method, string $path): void
             'name' => $app['client_name'] ?? 'app',
             'website' => $app['website'] ?? null,
             'vapid_key' => ap_webpush_vapid_public_key(),
+            // Mastodon 4.3+: what this token may actually do, so a client
+            // can see a missing write scope before a post is refused.
+            'scopes' => array_values(array_filter(preg_split('/\s+/', trim((string) ($token['scopes'] ?? ''))) ?: [], 'strlen')),
         ]);
         return;
     }
@@ -1673,7 +1676,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/accounts/(\d+)$#', $path, $m) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:accounts');
         $acct = ap_masto_account_by_id($m[1]);
         if (!$acct) {
             ap_masto_json(['error' => 'Record not found'], 404);
@@ -1684,7 +1687,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Profile Followers / Following tabs (was catch-all [] → "No accounts found")
     if (preg_match('#^/api/v1/accounts/(\d+)/(followers|following)$#', $path, $fm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:accounts');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         $localUser = function_exists('ap_masto_local_user_by_account_id')
             ? ap_masto_local_user_by_account_id($fm[1])
@@ -1704,7 +1707,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/accounts/relationships' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:follows');
         $ids = ap_masto_parse_id_list_param();
         $out = [];
         foreach (array_unique($ids) as $id) {
@@ -1900,7 +1903,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/preferences' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:accounts');
         ap_masto_json([
             'posting:default:visibility' => 'public',
             'posting:default:sensitive' => false,
@@ -1913,12 +1916,12 @@ function ap_masto_api(string $method, string $path): void
 
     if ($path === '/api/v1/markers') {
         if ($method === 'GET') {
-            ap_masto_require_token('read');
+            ap_masto_require_token('read', 'read:statuses');
             ap_masto_json(ap_masto_markers_get());
             return;
         }
         if ($method === 'POST') {
-            ap_masto_require_token('write');
+            ap_masto_require_token('write', 'write:statuses');
             $in = ap_masto_input();
             // Merge form-style nested keys from $_POST
             $in = array_merge($in, $_POST);
@@ -1929,13 +1932,13 @@ function ap_masto_api(string $method, string $path): void
 
     // Ice Cubes badge / unread count
     if ($path === '/api/v1/notifications/unread_count' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         ap_masto_json(['count' => ap_masto_notifications_unread_count(80)]);
         return;
     }
 
     if ($path === '/api/v1/notifications' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         $maxId = isset($_GET['max_id']) ? (string) $_GET['max_id'] : null;
         $sinceId = isset($_GET['since_id']) ? (string) $_GET['since_id'] : null;
@@ -1970,7 +1973,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/notifications/(\d+)$#', $path, $nm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         $n = ap_masto_notification_by_id($nm[1]);
         $clean = is_array($n) ? ap_masto_api_notification($n) : null;
         if ($clean === null) {
@@ -1981,7 +1984,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/notifications/clear' && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:notifications');
         // Soft-clear mention-backed notifications for this account + mark read
         $ownerUserId = function_exists('ap_db_default_owner_user_id') ? ap_db_default_owner_user_id() : 0;
         if ($ownerUserId > 0) {
@@ -2001,7 +2004,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/notifications/(\d+)/dismiss$#', $path, $nm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:notifications');
         if (function_exists('ap_masto_notification_dismiss')) {
             ap_masto_notification_dismiss((string) $nm[1]);
         }
@@ -2013,12 +2016,12 @@ function ap_masto_api(string $method, string $path): void
     // Without it the Notifications tab shows a generic error/retry loop.
     if ($path === '/api/v2/notifications/policy' || $path === '/api/v1/notifications/policy') {
         if ($method === 'GET') {
-            ap_masto_require_token('read');
+            ap_masto_require_token('read', 'read:notifications');
             ap_masto_json(ap_masto_notification_policy());
             return;
         }
         if ($method === 'PUT' || $method === 'PATCH' || $method === 'POST') {
-            ap_masto_require_token('write');
+            ap_masto_require_token('write', 'write:follows');
             // Accept updates but we don't persist filters yet — always return accept-all.
             ap_masto_json(ap_masto_notification_policy());
             return;
@@ -2027,7 +2030,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Filtered notification requests inbox (empty — we accept everything).
     if ($path === '/api/v1/notifications/requests' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         ap_masto_json([]);
         return;
     }
@@ -2035,7 +2038,7 @@ function ap_masto_api(string $method, string $path): void
     // Grouped notifications (Mastodon 4.3+ / Ice Cubes) — real payload, not an empty stub.
     // Instance advertises api_versions.mastodon=7 so clients prefer this over v1.
     if ($path === '/api/v2/notifications' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         $maxId = isset($_GET['max_id']) ? (string) $_GET['max_id'] : null;
         $sinceId = isset($_GET['since_id']) ? (string) $_GET['since_id'] : null;
@@ -2049,7 +2052,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v2/notifications/unread_count' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         $markers = ap_masto_markers_get();
         $lastRead = '0';
         $nMark = $markers->notifications ?? null;
@@ -2072,7 +2075,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Single grouped notification — only ungrouped-{id} / numeric ids (not "policy").
     if (preg_match('#^/api/v2/notifications/([A-Za-z0-9_-]+)$#', $path, $gm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:notifications');
         $key = $gm[1];
         $nid = null;
         if (preg_match('/^ungrouped-(\d+)$/', $key, $um)) {
@@ -2101,7 +2104,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/timelines/home' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         // iPhanpy 1.5.x currently repeats the head request without following
         // rel="next". Give that client one normal Mastodon-sized page extra
@@ -2145,7 +2148,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/timelines/direct' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         $maxId = isset($_GET['max_id']) ? (string) $_GET['max_id'] : null;
         ap_masto_json(ap_masto_direct_timeline($limit, $maxId));
@@ -2153,14 +2156,14 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/conversations' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         ap_masto_json(ap_masto_conversations_list($limit));
         return;
     }
 
     if (preg_match('#^/api/v1/conversations/(\d+)$#', $path, $cm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $peer = ap_dm_peer_from_conversation_id($cm[1]);
         if ($peer === null) {
             ap_masto_json(['error' => 'Record not found'], 404);
@@ -2190,7 +2193,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/conversations/(\d+)/read$#', $path, $cm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:conversations');
         $peer = ap_dm_peer_from_conversation_id($cm[1]);
         if ($peer === null) {
             ap_masto_json(['error' => 'Record not found'], 404);
@@ -2212,7 +2215,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Hashtag timeline (Ice Cubes tag page) — must be a status array, not the catch-all []
     if (preg_match('#^/api/v1/timelines/tag/([^/]+)$#', $path, $tm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $tag = rawurldecode($tm[1]);
         $limit = max(1, min(40, isset($_GET['limit']) ? (int) $_GET['limit'] : 20));
         $maxId = isset($_GET['max_id']) ? (string) $_GET['max_id'] : null;
@@ -2230,7 +2233,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Tag metadata — Ice Cubes expects a Tag *object* (catch-all [] caused blank/retry)
     if (preg_match('#^/api/v1/tags/([^/]+)$#', $path, $tm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:follows');
         $tag = rawurldecode($tm[1]);
         $name = ap_masto_normalize_tag_name($tag);
         if ($name === '') {
@@ -2240,7 +2243,7 @@ function ap_masto_api(string $method, string $path): void
         return;
     }
     if (preg_match('#^/api/v1/tags/([^/]+)/follow$#', $path, $tm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:follows');
         $res = ap_masto_tag_follow(rawurldecode($tm[1]));
         if (empty($res['ok'])) {
             ap_masto_json(['error' => $res['error'] ?? 'Could not follow tag'], 422);
@@ -2249,7 +2252,7 @@ function ap_masto_api(string $method, string $path): void
         return;
     }
     if (preg_match('#^/api/v1/tags/([^/]+)/unfollow$#', $path, $tm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:follows');
         $res = ap_masto_tag_unfollow(rawurldecode($tm[1]));
         if (empty($res['ok'])) {
             ap_masto_json(['error' => $res['error'] ?? 'Could not unfollow tag'], 422);
@@ -2258,7 +2261,7 @@ function ap_masto_api(string $method, string $path): void
         return;
     }
     if ($path === '/api/v1/followed_tags' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:follows');
         // Default: return all (no artificial small cap). Client may still pass limit=.
         $limit = array_key_exists('limit', $_GET) ? (int) $_GET['limit'] : 0;
         ap_masto_json(ap_masto_followed_tags($limit));
@@ -2267,7 +2270,7 @@ function ap_masto_api(string $method, string $path): void
 
     if ($path === '/api/v1/timelines/public' && $method === 'GET') {
         // Single-user shim: require auth even for "public" timelines (Ice Cubes always sends a token).
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         if (str_contains(strtolower((string) ($_SERVER['HTTP_USER_AGENT'] ?? '')), 'iphanpy')) {
             $limit = max($limit, 40);
@@ -2382,7 +2385,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/accounts/(\d+)/statuses$#', $path, $am) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         // Ice Cubes loads ?pinned=true first for every profile. Anything returned
         // here is shown as pinned — so only real pins (local) or [] (remote).
         $wantPinned = isset($_GET['pinned']) && ($_GET['pinned'] === '1' || $_GET['pinned'] === 'true');
@@ -2532,7 +2535,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/statuses/(\d+)/context$#', $path, $cm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         // Must be an object — Ice Cubes crashes/retries on []
         ap_masto_json(ap_masto_status_context((int) $cm[1]));
         return;
@@ -2540,7 +2543,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Ice Cubes uses /api/v2/media; treat v1 + v2 the same (sync process, return URL).
     if (($path === '/api/v1/media' || $path === '/api/v2/media') && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:media');
         if (empty($_FILES['file'])) {
             // Distinguish PHP size rejects from missing field
             if (!empty($_SERVER['CONTENT_LENGTH']) && (int) $_SERVER['CONTENT_LENGTH'] > 0 && empty($_POST) && empty($_FILES)) {
@@ -2563,7 +2566,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v[12]/media/(\d+)$#', $path, $mm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'write:media');
         $row = ap_media_by_local_id((int) $mm[1]);
         if (!$row) {
             ap_masto_json(['error' => 'Record not found'], 404);
@@ -2573,7 +2576,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/media/(\d+)$#', $path, $mm) && ($method === 'PUT' || $method === 'POST')) {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:media');
         $row = ap_media_by_local_id((int) $mm[1]);
         if (!$row) {
             ap_masto_json(['error' => 'Record not found'], 404);
@@ -2591,7 +2594,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Blog posts for token apps (ap_blog_api in api/ap-blog.php).
     if (preg_match('#^/api/v1/vaak/blog(?:/([A-Za-z0-9-]{1,120}))?$#', $path, $bm) && in_array($method, ['GET', 'POST', 'DELETE'], true)) {
-        ap_masto_require_token($method === 'GET' ? 'read' : 'write');
+        ap_masto_require_token(...($method === 'GET' ? ['read', 'read:statuses'] : ['write', 'write:statuses']));
         require_once __DIR__ . '/ap-blog.php';
         $reply = ap_blog_api($method, (string) ($bm[1] ?? ''), (array) ($GLOBALS['vaak_user'] ?? []), $method === 'POST' ? ap_masto_input() : []);
         ap_masto_json($reply['body'], $reply['status']);
@@ -2600,14 +2603,14 @@ function ap_masto_api(string $method, string $path): void
     // Nostr crosspost for token apps that sign on their own machine
     // (ap_nostr_api_action in api/ap-nostr.php).
     if (preg_match('#^/api/v1/vaak/nostr/(prepare|publish)$#', $path, $nm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:statuses');
         require_once __DIR__ . '/ap-nostr.php';
         $reply = ap_nostr_api_action($nm[1], (array) ($GLOBALS['vaak_user'] ?? []), ap_masto_input());
         ap_masto_json($reply['body'], $reply['status']);
         return;
     }
     if ($path === '/api/v1/statuses' && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:statuses');
         $in = ap_masto_input();
         $status = trim((string) ($in['status'] ?? ''));
         $visibility = strtolower(trim((string) ($in['visibility'] ?? 'public')));
@@ -2759,7 +2762,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Edit status (Ice Cubes / Mastodon)
     if (preg_match('#^/api/v1/statuses/(\d+)$#', $path, $em) && ($method === 'PUT' || $method === 'PATCH')) {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:statuses');
         $sid = (int) $em[1];
         $row = ap_masto_local_row_from_public_id($sid) ?? (($sid < 2000000) ? ap_masto_status_by_local_id($sid) : null);
         if (!$row) {
@@ -2801,7 +2804,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Edit history (Ice Cubes). We keep current snapshot only for now.
     if (preg_match('#^/api/v1/statuses/(\d+)/history$#', $path, $hm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $sid = (int) $hm[1];
         $row = ap_masto_local_row_from_public_id($sid) ?? (($sid < 2000000) ? ap_masto_status_by_local_id($sid) : null);
         $status = $row ? ap_masto_status_from_row($row) : null;
@@ -2824,7 +2827,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Poll vote
     if (preg_match('#^/api/v1/polls/(\d+)/votes$#', $path, $pm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:statuses');
         $in = ap_masto_input();
         $choices = $in['choices'] ?? [];
         if (!is_array($choices) && isset($_POST['choices']) && is_array($_POST['choices'])) {
@@ -2868,7 +2871,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/polls/(\d+)$#', $path, $pm) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         if (ap_remote_poll_row_id((int) $pm[1]) > 0) {
             $row = ap_remote_poll_find((int) $pm[1]);
             $entity = is_array($row)
@@ -2891,7 +2894,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if (preg_match('#^/api/v1/statuses/(\d+)$#', $path, $m) && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses');
         $sid = (int) $m[1];
         $ownerId = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
         $hideBlockedStatus = static function (?array $status) use ($ownerId): bool {
@@ -3028,7 +3031,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Boost / unboost (Ice Cubes + admin)
     if (preg_match('#^/api/v1/statuses/(\d+)/(reblog|unreblog)$#', $path, $rm) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:statuses');
         $sid = (int) $rm[1];
         $undo = $rm[2] === 'unreblog';
         $resolved = ap_masto_resolve_status_interaction($sid);
@@ -3052,7 +3055,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Favourites / bookmarks (Ice Cubes + admin)
     if (preg_match('#^/api/v1/statuses/(\d+)/(favourite|unfavourite|bookmark|unbookmark)$#', $path, $im) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', str_contains($im[2], 'bookmark') ? 'write:bookmarks' : 'write:favourites');
         $sid = (int) $im[1];
         $action = $im[2];
         $resolved = ap_masto_resolve_status_interaction($sid);
@@ -3142,13 +3145,13 @@ function ap_masto_api(string $method, string $path): void
     }
 
     if ($path === '/api/v1/favourites' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:favourites');
         $libraryPage = ap_masto_library_list_request($_GET);
         ap_masto_json_timeline(ap_masto_favourites_list($libraryPage['limit'], $libraryPage['max_id']), '/api/v1/favourites', $libraryPage['limit']);
         return;
     }
     if ($path === '/api/v1/bookmarks' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:bookmarks');
         $libraryPage = ap_masto_library_list_request($_GET);
         ap_masto_json_timeline(ap_masto_bookmarks_list($libraryPage['limit'], $libraryPage['max_id']), '/api/v1/bookmarks', $libraryPage['limit']);
         return;
@@ -3156,7 +3159,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Pin / unpin own public statuses (Ice Cubes profile pins)
     if (preg_match('#^/api/v1/statuses/(\d+)/pin$#', $path, $m) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:accounts');
         $sid = (int) $m[1];
         $row = ap_masto_local_row_from_public_id($sid) ?? (($sid < 2000000) ? ap_masto_status_by_local_id($sid) : null);
         if (!$row) {
@@ -3177,7 +3180,7 @@ function ap_masto_api(string $method, string $path): void
         return;
     }
     if (preg_match('#^/api/v1/statuses/(\d+)/unpin$#', $path, $m) && $method === 'POST') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:accounts');
         $sid = (int) $m[1];
         $row = ap_masto_local_row_from_public_id($sid) ?? (($sid < 2000000) ? ap_masto_status_by_local_id($sid) : null);
         if (!$row) {
@@ -3197,7 +3200,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Ice Cubes delete: DELETE /api/v1/statuses/:id
     if (preg_match('#^/api/v1/statuses/(\d+)$#', $path, $m) && $method === 'DELETE') {
-        ap_masto_require_token('write');
+        ap_masto_require_token('write', 'write:statuses');
         $sid = (int) $m[1];
 
         // Own local compose/public posts (legacy small ids or snowflake)
@@ -3242,7 +3245,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Streaming — not implemented; return empty SSE so clients don't spin hard
     if (str_starts_with($path, '/api/v1/streaming')) {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses', 'read:notifications');
         header('Content-Type: text/event-stream');
         header('Cache-Control: no-cache');
         echo ": ok\n\n";
@@ -3256,7 +3259,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Ice Cubes / clients: account autocomplete
     if ($path === '/api/v1/accounts/search' && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:accounts');
         $q = (string) ($_GET['q'] ?? '');
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 20;
         $resolve = isset($_GET['resolve']) && ($_GET['resolve'] === '1' || $_GET['resolve'] === 'true');
@@ -3284,7 +3287,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Ice Cubes Explore / search: accounts + hashtags (+ light local statuses)
     if (($path === '/api/v2/search' || $path === '/api/v1/search') && $method === 'GET') {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:search');
         $q = (string) ($_GET['q'] ?? '');
         $type = isset($_GET['type']) ? (string) $_GET['type'] : null;
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 20;
@@ -3372,7 +3375,7 @@ function ap_masto_api(string $method, string $path): void
 
     // Catch-all empty arrays for many read endpoints Ice Cubes probes
     if ($method === 'GET' && preg_match('#^/api/v1/#', $path)) {
-        ap_masto_require_token('read');
+        ap_masto_require_token('read', 'read:statuses', 'read:accounts', 'read:notifications');
         ap_masto_json([]);
         return;
     }
