@@ -34,6 +34,7 @@ fi
 
 php_tests=(
   api/bin/blog-service-smoke.php
+  api/bin/oauth-granular-scopes-smoke.php
   api/bin/bsky-muted-words-smoke.php
   api/bin/bsky-follow-sync-viewer-targets-smoke.php
   api/bin/bsky-author-reconcile-batch-smoke.php
