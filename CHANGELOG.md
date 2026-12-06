@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.104.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.104.0) - 2026-12-06
+
+### ✨ Features
+* Accept Mastodon granular OAuth scopes (write:statuses etc.) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/495
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.103.0...v0.104.0
+
 ## [0.103.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.103.0) - 2026-12-06
 
 ### ✨ Features
