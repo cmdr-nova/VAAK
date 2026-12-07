@@ -88,6 +88,8 @@ $check($kept['alsoKnownAs'] === ['https://example.com/users/other', 'at://did:pl
 $check(!isset($kept['blueskyDid']), 'keeping the alias does not invent blueskyDid');
 $check(ap_public_doc_is_pleroma_fetcher('Pleroma 2.6.0; https://example.test <a@example.test>'), 'a Pleroma fetcher is recognized');
 $check(ap_public_doc_is_pleroma_fetcher('Akkoma 3.13.2; https://example.test'), 'an Akkoma fetcher is recognized');
+$check(ap_public_doc_is_pleroma_fetcher('facebookexternalua'), 'the Threads fetcher gets the http(s)-only copy');
+$check(!ap_public_doc_is_pleroma_fetcher('facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)'), 'Facebook link previews still receive the at:// alias');
 $check(!ap_public_doc_is_pleroma_fetcher('Wafrn/1.0'), 'Wafrn still receives the at:// alias');
 $check(!ap_public_doc_is_pleroma_fetcher('Bridgy Fed (https://fed.brid.gy/)'), 'Bridgy Fed still receives the at:// alias');
 $check(!ap_public_doc_is_pleroma_fetcher('Mastodon/4.3.0'), 'Mastodon still receives the at:// alias');
@@ -268,7 +270,10 @@ $check(
         && substr_count($entities, 'AND (target_actor = ? OR target_actor = ?)') >= 2,
     'Bluesky follow notification lookups still filter on the target actor'
 );
-$check(str_contains($inbox, 'ap_as2_pleroma_document($activity, false)'), 'delivery keeps at:// aliases while still fixing note urls');
+$check(str_contains($inbox, 'ap_as2_pleroma_document($activity, ap_as2_delivery_strips_actor_aliases($host))'), 'delivery keeps at:// aliases (except Threads) while still fixing note urls');
+$check(!ap_as2_delivery_strips_actor_aliases('fed.brid.gy'), 'Bridgy deliveries keep the at:// alias');
+$check(!ap_as2_delivery_strips_actor_aliases('app.wafrn.net'), 'Wafrn deliveries keep the at:// alias');
+$check(ap_as2_delivery_strips_actor_aliases('threads.net') && ap_as2_delivery_strips_actor_aliases('www.threads.com'), 'Threads deliveries drop the at:// alias');
 $userFront = (string) file_get_contents($api . '/ap-user.php');
 $cmdrFront = (string) file_get_contents($api . '/ap-cmdr-nova.php');
 $webfinger = (string) file_get_contents($api . '/ap-webfinger.php');

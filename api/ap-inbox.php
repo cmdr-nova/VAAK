@@ -5581,7 +5581,7 @@ function ap_follow_remote_actor(string $actorId, bool $respectRateLimit = true, 
         $host = strtolower((string) (parse_url($targetId, PHP_URL_HOST) ?: ''));
         $hint = 'Delivery to remote inbox failed (tried personal'
             . ($sharedInbox && $sharedInbox !== $personalInbox ? ' + shared' : '') . ')';
-        if ($host === 'threads.net' || $host === 'www.threads.net' || str_ends_with($host, '.threads.net')) {
+        if (ap_as2_is_threads_host($host) || str_ends_with($host, '.threads.net') || str_ends_with($host, '.threads.com')) {
             $hint .= ' — Threads returned an error after fetching our actor. Check /var/log/mkultra/ap-inbox.log (deliver_fail).';
         }
         return ['ok' => false, 'error' => $hint];
@@ -6881,8 +6881,9 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
     }
 
     if (function_exists('ap_as2_pleroma_document')) {
-        // Keep at:// on alsoKnownAs for Wafrn and Bridgy. Pleroma GETs strip it.
-        $activity = ap_as2_pleroma_document($activity, false);
+        // Keep at:// on alsoKnownAs for Wafrn and Bridgy. Pleroma GETs strip it,
+        // and so do deliveries to Threads (see ap_as2_delivery_strips_actor_aliases).
+        $activity = ap_as2_pleroma_document($activity, ap_as2_delivery_strips_actor_aliases($host));
     }
     $body = json_encode($activity, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if (!is_string($body)) {

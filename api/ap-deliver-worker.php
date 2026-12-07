@@ -74,7 +74,7 @@ foreach ($inboxes as $inbox) {
         continue;
     }
     $inboxTimeout = $timeout;
-    if ($host === 'threads.net' || str_ends_with($host, '.threads.net')) {
+    if (ap_as2_is_threads_host($host) || str_ends_with($host, '.threads.net') || str_ends_with($host, '.threads.com')) {
         $inboxTimeout = min($inboxTimeout, 2.0);
     }
     if (ap_deliver_signed_json($inbox, $activity, $keyId, $priv, $inboxTimeout)) {

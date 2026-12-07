@@ -731,7 +731,10 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
         return fail("Inbox host is unavailable or not public", "host_unavailable");
     };
     let v4: Vec<SocketAddr> = addrs.iter().filter(|ip| matches!(ip, IpAddr::V4(_))).map(|ip| SocketAddr::new(*ip, 443)).collect();
-    let doc = crate::ap_public_doc::pleroma_document_with(activity, false);
+    let doc = crate::ap_public_doc::pleroma_document_with(
+        activity,
+        crate::ap_public_doc::delivery_strips_actor_aliases(&host),
+    );
     let Ok(body) = serde_json::to_vec(&doc) else {
         return fail("Activity JSON encoding failed", "encode_failed");
     };

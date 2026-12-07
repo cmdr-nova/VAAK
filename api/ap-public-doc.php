@@ -35,7 +35,26 @@ function ap_public_doc_is_pleroma_fetcher(?string $userAgent = null): bool
         return false;
     }
     // Product token only. Akkoma kept the same http(s)-only alsoKnownAs cast.
-    return (bool) preg_match('/(?:^|[^a-z])(?:pleroma|akkoma)(?:[^a-z]|$)/', $userAgent);
+    // Threads fetches actors as `facebookexternalua` and answers every POST
+    // with a bare 500 while our actor carries an at:// alias, so it gets the
+    // same http(s)-only copy.
+    return (bool) preg_match('/(?:^|[^a-z])(?:pleroma|akkoma|facebookexternalua)(?:[^a-z]|$)/', $userAgent);
+}
+
+/** Threads hosts, old and new domain. */
+function ap_as2_is_threads_host(string $host): bool
+{
+    $host = strtolower(trim($host));
+    return in_array($host, ['threads.net', 'www.threads.net', 'threads.com', 'www.threads.com'], true);
+}
+
+/**
+ * Inbox hosts that get actor aliases stripped (http(s) only) on delivery.
+ * Wafrn and Bridgy read the at:// alias, so everyone else keeps it.
+ */
+function ap_as2_delivery_strips_actor_aliases(string $host): bool
+{
+    return ap_as2_is_threads_host($host);
 }
 
 function ap_public_doc_cache_key(string $id, ?bool $pleroma = null): string

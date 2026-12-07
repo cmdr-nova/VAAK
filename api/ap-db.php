@@ -5258,8 +5258,10 @@ function ap_known_shared_inboxes(int $limit = 40): array
             }
             continue;
         }
-        // Threads: https://threads.net/inbox → 301 to www; real sharedInbox is /ap/inbox/
-        if ($host === 'threads.net' || $host === 'www.threads.net') {
+        // Threads: https://threads.net/inbox → 301 to www; real sharedInbox is /ap/inbox/.
+        // threads.com hosts redirect too, so they share the same inbox. Inline list:
+        // reference harnesses load this function without ap-public-doc.php.
+        if (in_array($host, ['threads.net', 'www.threads.net', 'threads.com', 'www.threads.com'], true)) {
             $inboxes['https://threads.net/ap/inbox/'] = true;
             continue;
         }

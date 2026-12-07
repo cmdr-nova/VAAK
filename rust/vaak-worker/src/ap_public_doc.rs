@@ -20,8 +20,17 @@ pub(crate) fn pleroma_document(value: &Value) -> Value {
     pleroma_document_with(value, true)
 }
 
+/// `ap_as2_delivery_strips_actor_aliases`: only Threads gets http(s)-only
+/// actor aliases on delivery. Wafrn and Bridgy read the at:// alias.
+pub(crate) fn delivery_strips_actor_aliases(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "threads.net" | "www.threads.net" | "threads.com" | "www.threads.com"
+    )
+}
+
 /// `ap_as2_pleroma_document($doc, $stripActorAliases)`. Deliveries pass
-/// false: Wafrn and Bridgy read the at:// alias on alsoKnownAs.
+/// `delivery_strips_actor_aliases(host)`.
 pub(crate) fn pleroma_document_with(value: &Value, strip_actor_aliases: bool) -> Value {
     match value {
         Value::Object(map) => Value::Object(normalize_object(map, strip_actor_aliases)),
@@ -370,5 +379,15 @@ mod tests {
         assert_eq!(out["type"], "Update");
         assert_eq!(out["object"]["alsoKnownAs"], json!(["https://example.com/users/other"]));
         assert_eq!(out["object"]["blueskyDid"], "at://did:plc:example");
+    }
+
+    #[test]
+    fn only_threads_deliveries_strip_actor_aliases() {
+        for host in ["threads.net", "www.threads.net", "threads.com", "WWW.Threads.com"] {
+            assert!(delivery_strips_actor_aliases(host), "{host}");
+        }
+        for host in ["fed.brid.gy", "bsky.brid.gy", "app.wafrn.net", "mastodon.social", "evilthreads.net"] {
+            assert!(!delivery_strips_actor_aliases(host), "{host}");
+        }
     }
 }
