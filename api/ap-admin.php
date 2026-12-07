@@ -5448,6 +5448,33 @@ $vaakAdminOnlyActions = [
         } else {
             $error = 'Could not revoke that token (already revoked, missing, or not yours).';
         }
+    } elseif ($action === 'create_api_key') {
+        // Personal API key for a script/agent. Never-expiring bearer power,
+        // so it needs the current password, behind the same counter as
+        // password changes.
+        $view = 'security';
+        $keyBucket = 'pwchange:u' . $vaakOwnerId;
+        $keyScopes = $_POST['scopes'] ?? [];
+        if (ap_auth_rate_fails($keyBucket) >= AP_AUTH_PASSWORD_CHANGE_MAX) {
+            $error = 'Too many attempts. Try again in a few minutes.';
+        } elseif (ap_auth_verify_credentials($vaakUsername, (string) ($_POST['current_password'] ?? '')) === null) {
+            ap_auth_rate_fail($keyBucket);
+            $error = 'Current password is incorrect.';
+        } else {
+            ap_auth_rate_clear($keyBucket);
+            $made = ap_oauth_api_key_create(
+                (int) $vaakOwnerId,
+                (string) ($_POST['key_name'] ?? ''),
+                is_array($keyScopes) ? array_values($keyScopes) : [],
+                (int) ($_POST['expires_days'] ?? -1)
+            );
+            if (!empty($made['ok'])) {
+                $apiKeyMade = $made;
+                $notice = 'API key created. Copy it now: VAAK only keeps a hash and can never show it again.';
+            } else {
+                $error = (string) ($made['error'] ?? 'Could not create the key.');
+            }
+        }
     } elseif ($action === 'purge_oauth_tokens') {
         $view = 'security';
         if (!$vaakIsAdmin || $vaakActorKey !== 'cmdr_nova') {
@@ -33521,6 +33548,68 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           </div>
         </form>
         <?php endif; ?>
+
+        <?php
+          $apiKeyOrigin = (static function (): string {
+              $p = parse_url(vaak_actor_id());
+              return (is_array($p) && !empty($p['host'])) ? (($p['scheme'] ?? 'https') . '://' . $p['host']) : '';
+          })();
+          $apiKeyMadeView = isset($apiKeyMade) && is_array($apiKeyMade) ? $apiKeyMade : null;
+          $apiKeyTicked = array_flip(ap_oauth_api_key_default_scopes());
+        ?>
+        <div class="tweet" id="vaak-api-keys" style="margin-top:.5rem">
+          <div class="who">API keys</div>
+          <div class="body meta" style="margin-top:.5rem">
+            A key lets a script or agent use the Mastodon API as you, with only the scopes you tick.
+            Send it as <code>Authorization: Bearer &lt;key&gt;</code>. It is shown once and stored hashed;
+            it appears in the token list below, where you can revoke it.
+          </div>
+        </div>
+        <?php if ($apiKeyMadeView !== null): ?>
+          <div class="composer" style="margin-bottom:1rem;border:1px solid var(--accent, #9b5cff)">
+            <div class="who" style="margin-bottom:.4rem">Your new key (copy it now)</div>
+            <input type="text" readonly value="<?= h((string) $apiKeyMadeView['token']) ?>" style="width:100%;font-family:monospace" aria-label="New API key">
+            <div class="meta" style="margin-top:.5rem">
+              scopes <code><?= h((string) $apiKeyMadeView['scopes']) ?></code>
+              · expires <?= h((string) ($apiKeyMadeView['expires_at'] ?? 'never')) ?>
+            </div>
+            <?php if ($apiKeyOrigin !== ''): ?>
+            <pre class="meta" style="white-space:pre-wrap;word-break:break-all;margin:.6rem 0 0">curl -X POST <?= h($apiKeyOrigin) ?>/api/v1/statuses \
+  -H "Authorization: Bearer <?= h((string) $apiKeyMadeView['token']) ?>" \
+  --form-string "status=Hello from my agent" \
+  --form-string "visibility=public"</pre>
+            <?php endif; ?>
+          </div>
+        <?php endif; ?>
+        <form class="composer" method="post" action="?view=security#vaak-api-keys" style="margin-bottom:1.25rem">
+          <input type="hidden" name="action" value="create_api_key">
+          <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+          <input type="text" name="key_name" required maxlength="60" placeholder="Key name (e.g. posting agent)" autocomplete="off">
+          <fieldset style="border:0;padding:0;margin:.5rem 0">
+            <legend class="meta" style="margin-bottom:.35rem">Scopes</legend>
+            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:.25rem .75rem">
+              <?php foreach (ap_oauth_api_key_scope_choices() as $scopeKey => $scopeLabel): ?>
+                <label class="meta" style="display:flex;gap:.4rem;align-items:flex-start;min-height:1.75rem">
+                  <input type="checkbox" name="scopes[]" value="<?= h($scopeKey) ?>"<?= isset($apiKeyTicked[$scopeKey]) ? ' checked' : '' ?>>
+                  <span><?= h($scopeLabel) ?></span>
+                </label>
+              <?php endforeach; ?>
+            </div>
+          </fieldset>
+          <label class="meta" style="display:block;margin:.25rem 0 .5rem">Expires
+            <select name="expires_days">
+              <option value="30">in 30 days</option>
+              <option value="90">in 90 days</option>
+              <option value="365" selected>in 1 year</option>
+              <option value="0">never</option>
+            </select>
+          </label>
+          <input type="password" name="current_password" required autocomplete="current-password" placeholder="Current password">
+          <div class="composer-actions">
+            <span class="meta">Shown once · revoke any time below</span>
+            <button class="btn btn-primary" type="submit">Create API key</button>
+          </div>
+        </form>
 
         <?php if (($settingsNativeTokens = ap_settings_native_body('settings_tokens', !empty($vaakIsAdmin))) !== null): ?><?= $settingsNativeTokens ?><?php else: ?>
         <?php

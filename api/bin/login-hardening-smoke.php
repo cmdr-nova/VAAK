@@ -259,7 +259,8 @@ check(str_starts_with((string) ap_auth_change_password(1, 'right-alice', 'anothe
 
 // The settings forms ask for the current password.
 $admin = (string) file_get_contents($api . '/ap-admin.php');
-check(substr_count($admin, 'name="current_password"') === 3, 'all password forms ask for the current password');
+check(substr_count($admin, 'name="current_password"') === 4, 'all password forms (incl. API key) ask for the current password');
+check(str_contains($admin, 'ap_auth_rate_fail($keyBucket);'), 'create_api_key checks current password');
 check(!str_contains($admin, 'ap_auth_user_set_password('), 'settings never set a password without the current one');
 check(str_contains($admin, "ap_auth_change_password(\$vaakOwnerId, (string) (\$_POST['current_password'] ?? ''), \$pass)"), 'change_password checks current password');
 

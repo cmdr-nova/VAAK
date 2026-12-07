@@ -15470,6 +15470,129 @@ function ap_oauth_token_create(string $clientId, string $scopes, ?int $userId = 
 }
 
 /**
+ * Scopes a personal API key (Settings > Security, for scripts and agents
+ * that post as the account without an OAuth dance) may be given: the
+ * Mastodon scopes VAAK's API routes check. Keys are the scope, values
+ * the label. Grouped read, write, then other.
+ *
+ * @return array<string,string>
+ */
+function ap_oauth_api_key_scope_choices(): array
+{
+    return [
+        'read' => 'read (everything below)',
+        'read:accounts' => 'read:accounts (who am I, profiles)',
+        'read:statuses' => 'read:statuses (timelines, posts)',
+        'read:notifications' => 'read:notifications',
+        'read:follows' => 'read:follows',
+        'read:lists' => 'read:lists',
+        'read:search' => 'read:search',
+        'read:bookmarks' => 'read:bookmarks',
+        'read:favourites' => 'read:favourites',
+        'read:blocks' => 'read:blocks',
+        'read:mutes' => 'read:mutes',
+        'read:filters' => 'read:filters',
+        'write' => 'write (everything below)',
+        'write:statuses' => 'write:statuses (post, edit, delete, boost)',
+        'write:media' => 'write:media (upload images and video)',
+        'write:favourites' => 'write:favourites',
+        'write:bookmarks' => 'write:bookmarks',
+        'write:follows' => 'write:follows',
+        'write:lists' => 'write:lists',
+        'write:accounts' => 'write:accounts (edit profile)',
+        'write:conversations' => 'write:conversations',
+        'write:notifications' => 'write:notifications',
+        'write:blocks' => 'write:blocks',
+        'write:mutes' => 'write:mutes',
+        'write:filters' => 'write:filters',
+        'profile' => 'profile (identity only)',
+    ];
+}
+
+/** Scopes ticked by default on the new-key form: enough for an agent to post. */
+function ap_oauth_api_key_default_scopes(): array
+{
+    return ['read:accounts', 'write:statuses', 'write:media'];
+}
+
+/**
+ * Mint a personal API key: its own oauth_apps row (out-of-band redirect,
+ * secret never shown) plus one bearer token bound to $userId with no
+ * refresh token. $ttlDays 0 = never expires (revoke it on Security).
+ * Only scopes from ap_oauth_api_key_scope_choices() are kept.
+ * The plaintext key is returned once; only its sha256 is stored.
+ *
+ * @param list<string> $wantScopes
+ * @return array{ok:bool,error?:string,token?:string,id?:int,scopes?:string,expires_at?:?string}
+ */
+function ap_oauth_api_key_create(int $userId, string $name, array $wantScopes, int $ttlDays): array
+{
+    if ($userId < 1) {
+        return ['ok' => false, 'error' => 'Not signed in.'];
+    }
+    $choices = ap_oauth_api_key_scope_choices();
+    $picked = [];
+    foreach ($wantScopes as $sc) {
+        $sc = is_string($sc) ? strtolower(trim($sc)) : '';
+        if ($sc !== '' && isset($choices[$sc])) {
+            $picked[$sc] = true;
+        }
+    }
+    // Drop children a ticked parent already covers ("write" + "write:media" = "write").
+    foreach (array_keys($picked) as $sc) {
+        if (str_contains($sc, ':') && isset($picked[explode(':', $sc, 2)[0]])) {
+            unset($picked[$sc]);
+        }
+    }
+    if (!$picked) {
+        return ['ok' => false, 'error' => 'Tick at least one scope.'];
+    }
+    if (!in_array($ttlDays, [0, 30, 90, 365], true)) {
+        return ['ok' => false, 'error' => 'Pick when the key expires.'];
+    }
+    $name = trim(preg_replace('/[\x00-\x1f\x7f]+/u', ' ', ap_fix_utf8($name)) ?? '');
+    $name = mb_substr($name, 0, 60);
+    if ($name === '') {
+        return ['ok' => false, 'error' => 'Give the key a name, such as the agent that will use it.'];
+    }
+    $scopes = implode(' ', array_keys($picked));
+    $token = 'vaak_' . bin2hex(random_bytes(32));
+    $now = time();
+    $expiresAt = $ttlDays > 0 ? gmdate('c', $now + $ttlDays * 86400) : null;
+    $db = ap_db();
+    $db->beginTransaction();
+    try {
+        $clientId = bin2hex(random_bytes(16));
+        $db->prepare(
+            'INSERT INTO oauth_apps (client_name, client_id, client_secret_hash, redirect_uris, scopes, website, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )->execute([
+            'API key: ' . $name,
+            $clientId,
+            password_hash(bin2hex(random_bytes(32)), PASSWORD_DEFAULT),
+            'urn:ietf:wg:oauth:2.0:oob',
+            $scopes,
+            null,
+            gmdate('c', $now),
+        ]);
+        $db->prepare(
+            'INSERT INTO oauth_tokens
+             (access_token_hash, client_id, scopes, created_at, expires_at, refresh_token_hash, refresh_expires_at, user_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )->execute([hash('sha256', $token), $clientId, $scopes, gmdate('c', $now), $expiresAt, null, null, $userId]);
+        $id = ap_db_last_insert_id('oauth_tokens');
+        $db->commit();
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        error_log('ap_oauth_api_key_create: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Could not create the key.'];
+    }
+    return ['ok' => true, 'token' => $token, 'id' => (int) $id, 'scopes' => $scopes, 'expires_at' => $expiresAt];
+}
+
+/**
  * Exchange a refresh_token for a new access_token (+ rotated refresh_token).
  *
  * @return array{access_token:string,token_type:string,scope:string,created_at:int,expires_in:int,refresh_token:string}|null
