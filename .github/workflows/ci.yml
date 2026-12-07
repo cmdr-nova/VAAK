@@ -193,6 +193,8 @@ jobs:
           name: php-rust-parity-report
           path: parity-report/
           if-no-files-found: warn
+          # Only needed to debug a failing run; keep Actions storage small.
+          retention-days: 3
 
   php-db:
     name: PHP database smokes
