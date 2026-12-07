@@ -5704,8 +5704,10 @@ function ap_html_to_plain_text(string $html): string
             "\n\n",
             $html
         ) ?? $html;
-        // Block / break tags → newlines so strip_tags won't fuse "@user" + "Hello"
-        $html = preg_replace('#<\s*br\s*/?\s*>#i', "\n", $html) ?? $html;
+        // Block / break tags → newlines so strip_tags won't fuse "@user" + "Hello".
+        // Mastodon writes "<br>\n": eat that source newline too, or every soft
+        // break paints as a blank line in pre-wrap cards.
+        $html = preg_replace('#<\s*br\s*/?\s*>[ \t]*(?:\r?\n)?#i', "\n", $html) ?? $html;
         // Paragraph / block end → blank line (one visual gap in pre-wrap timelines)
         $html = preg_replace('#<\s*/\s*(p|div|li|tr|h[1-6]|blockquote)\s*>#i', "\n\n", $html) ?? $html;
         $html = preg_replace('#<\s*(p|div|li|h[1-6]|blockquote)\b[^>]*>#i', '', $html) ?? $html;

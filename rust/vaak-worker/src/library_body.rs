@@ -158,7 +158,9 @@ pub(crate) fn html_to_plain(input:&str)->String {
             if inner.is_empty(){href}else{inner}
         }).into_owned();
         html=static_regex!(r#"(?i)<span\b[^>]*class="[^"]*\bquote-inline\b[^"]*"[^>]*>"#).replace_all(&html,"\n\n").into_owned();
-        html=static_regex!(r"(?i)<\s*br\s*/?\s*>").replace_all(&html,"\n").into_owned();
+        // Mastodon writes "<br>\n": eat that source newline too, or every soft
+        // break paints as a blank line in pre-wrap cards (matches ap-db.php).
+        html=static_regex!(r"(?i)<\s*br\s*/?\s*>[ \t]*(?:\r?\n)?").replace_all(&html,"\n").into_owned();
         html=static_regex!(r"(?i)<\s*/\s*(?:p|div|li|tr|h[1-6]|blockquote)\s*>").replace_all(&html,"\n\n").into_owned();
         html=strip_tags(&html);
     }

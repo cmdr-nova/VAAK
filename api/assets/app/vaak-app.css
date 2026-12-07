@@ -2209,10 +2209,13 @@
       border-radius: 4px;
       background: rgba(255,255,255,.06);
     }
-    /* Axum lean HTML bodies already carry <p>/<br> — avoid pre-wrap double-spacing (0.7.14). */
+    /* Axum lean HTML bodies already carry <p>/<br> — avoid pre-wrap double-spacing (0.7.14).
+       Keep this after the base .body/.feed-body rule and keep no second plain
+       .feed-body rule below it: a later one put pre-wrap back, so every
+       "<br>\n" and "</p>\n<p>" painted an extra blank line. */
     .feed-body--html {
       white-space: normal;
-      line-height: 1.55;
+      line-height: 1.45;
     }
     /* Paragraph-break gap is 0.45em for local and remote posts.
        Lean paint also stamps margin-top:0.45em on later <p> tags.
@@ -2633,10 +2636,6 @@
     }
     .wide { max-width: 920px; }
 
-    .feed-body {
-      white-space: pre-wrap;
-      line-height: 1.45;
-    }
     /* Let the browser skip layout/paint work for cards far outside the viewport
        while retaining their DOM, controls, and scroll position. */
     article.tweet { content-visibility: auto; contain-intrinsic-size: 420px; }
