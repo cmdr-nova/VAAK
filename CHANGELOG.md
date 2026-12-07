@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.106.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.106.0) - 2026-12-07
+
+### ✨ Features
+* Threads: serve and deliver http(s)-only actor aliases by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/499
+### 🧹 Maintenance
+* ci: keep parity report artifacts for 3 days by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/498
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.105.1...v0.106.0
+
 ## [0.105.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.105.1) - 2026-12-07
 
 ### 🐛 Fixes
