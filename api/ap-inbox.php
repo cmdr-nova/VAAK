@@ -7303,10 +7303,25 @@ function ap_deliver_public_activity(array $activity, array $priorityExtra = [], 
     // related_to_local_activity?), so new posts and boosts reach followers,
     // relays, Bridgy and Wafrn friends only. VAAK_KNOWN_HOSTS_POSTS=1 restores
     // the old spray.
+    // Edits, deletes and undos go where the object already is: hosts that
+    // liked, boosted, replied to or quoted it (ap_object_reach_hosts), as
+    // Mastodon's StatusReachFinder does, instead of the 40 busiest hosts.
+    // A profile Update (object = actor) has no reach rows and keeps the busy
+    // hosts so stale caches still refresh. VAAK_KNOWN_HOSTS_EDITS=1 restores
+    // the busy-host spray for edits and deletes too.
     $actType = (string) ($activity['type'] ?? '');
-    $knownHosts = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true)
-        && getenv('VAAK_KNOWN_HOSTS_POSTS') !== '1'
-        ? [] : ap_known_shared_inboxes(40);
+    $isPostActivity = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true);
+    $targetObject = $isPostActivity ? '' : ap_activity_target_object_id($activity);
+    // Profile Updates and Moves are about the actor itself.
+    $isPostObject = $targetObject !== '' && $targetObject !== $actorUrl
+        && !preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+$#', $targetObject);
+    if ($isPostActivity) {
+        $knownHosts = getenv('VAAK_KNOWN_HOSTS_POSTS') === '1' ? ap_known_shared_inboxes(40) : [];
+    } elseif ($isPostObject && getenv('VAAK_KNOWN_HOSTS_EDITS') !== '1') {
+        $knownHosts = ap_known_shared_inboxes(80, ap_object_reach_hosts($targetObject));
+    } else {
+        $knownHosts = ap_known_shared_inboxes(40);
+    }
     foreach (ap_delivery_targets_filtered([], $knownHosts) as $inbox) {
         if (isset($prioritySet[$inbox])) {
             continue;

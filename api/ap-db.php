@@ -5231,10 +5231,13 @@ function ap_known_federating_hosts(): array
  *
  * @return list<string>
  */
-function ap_known_shared_inboxes(int $limit = 40): array
+function ap_known_shared_inboxes(int $limit = 40, ?array $onlyHosts = null): array
 {
     $limit = max(1, min(80, $limit));
-    $rows = ap_known_federating_hosts();
+    // $onlyHosts: map these hosts instead of the busiest federating ones.
+    $rows = $onlyHosts !== null
+        ? array_map(static fn ($h): array => ['host' => (string) $h], $onlyHosts)
+        : ap_known_federating_hosts();
     $inboxes = [];
     // Wafrn friend servers are delivered via ap_wafrn_friend_inboxes() (correct shared inbox path);
     // guessing https://HOST/inbox for them only produces HTTP 405.
@@ -5280,6 +5283,58 @@ function ap_known_shared_inboxes(int $limit = 40): array
         }
     }
     return array_keys($inboxes);
+}
+
+/**
+ * Hosts that already hold an object: everyone who liked, boosted, reacted to,
+ * replied to or quoted it. An edit or delete goes to these (plus followers)
+ * instead of the 40 busiest hosts, which mostly never saw the post, as
+ * Mastodon's StatusReachFinder does.
+ *
+ * @return list<string>
+ */
+function ap_object_reach_hosts(string $objectId, int $limit = 80): array
+{
+    $objectId = rtrim(trim($objectId), '/');
+    if ($objectId === '' || !str_starts_with($objectId, 'https://')) {
+        return [];
+    }
+    $hosts = [];
+    $queries = [
+        "SELECT DISTINCT host FROM events WHERE (object_id = ? OR object_id = ?) AND host IS NOT NULL AND host != ''",
+        "SELECT DISTINCT host FROM events WHERE (in_reply_to = ? OR in_reply_to = ?) AND host IS NOT NULL AND host != ''",
+        "SELECT DISTINCT host FROM events WHERE (quote_object = ? OR quote_object = ?) AND host IS NOT NULL AND host != ''",
+    ];
+    foreach ($queries as $sql) {
+        try {
+            $st = ap_db()->prepare($sql . ' LIMIT ' . max(1, $limit));
+            $st->execute([$objectId, $objectId . '/']);
+            foreach ($st->fetchAll() as $row) {
+                $h = strtolower(trim((string) ($row['host'] ?? '')));
+                if ($h !== '') {
+                    $hosts[$h] = true;
+                }
+            }
+        } catch (Throwable $e) {
+            // events.quote_object / in_reply_to are absent on very old databases.
+        }
+    }
+    return array_slice(array_keys($hosts), 0, $limit);
+}
+
+/**
+ * The object an Update, Delete or Undo is about (Undo: the undone activity's object).
+ */
+function ap_activity_target_object_id(array $activity): string
+{
+    $obj = $activity['object'] ?? null;
+    if (($activity['type'] ?? '') === 'Undo' && is_array($obj)) {
+        $obj = $obj['object'] ?? null;
+    }
+    if (is_array($obj)) {
+        $obj = $obj['id'] ?? null;
+    }
+    return is_string($obj) ? rtrim($obj, '/') : '';
 }
 
 /**
