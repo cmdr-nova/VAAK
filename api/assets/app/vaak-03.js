@@ -32,8 +32,12 @@
   };
   // Soft-nav from pretty /users/{key} must not keep that pathname in history —
   // refresh would boot remote_profile again (ignoring ?view=home).
+  // Remote and Bluesky profiles live at /vaak/@user@host and /vaak/@handle
+  // (one segment; /vaak/@key/id is a post).
   window.vaakIsPrettyProfilePath = function (pathname) {
-    return /^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(String(pathname || ''));
+    const path = String(pathname || '');
+    return /^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(path)
+      || /^\/vaak\/@[A-Za-z0-9_.:@%-]+\/?$/.test(path);
   };
   window.vaakAppHistoryUrl = function (mutate) {
     const original = new URL(window.location.href);
@@ -175,7 +179,7 @@
         var view = (sp.get('view') || '').replace(/[^a-z_]/g, '');
         if (view && view !== 'home') next = '&next=' + encodeURIComponent(view);
         var path = window.location.pathname || '';
-        if (/^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(path)) {
+        if (/^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(path) || /^\/vaak\/@[A-Za-z0-9_.:@%-]+\/?$/.test(path)) {
           nextPath = '&next_path=' + encodeURIComponent(path);
         } else if (/^\/vaak\/@[A-Za-z0-9_]+\/[A-Za-z0-9_-]+\/?$/.test(path)) {
           nextPath = '&next_path=' + encodeURIComponent(path + (window.location.search || ''));

@@ -309,6 +309,16 @@ if (!empty($GLOBALS['vaak_guest_profile'])) {
     $view = !empty($GLOBALS['vaak_guest_status']) ? 'status' : 'remote_profile';
     $_GET['view'] = $view;
 }
+// /vaak/@user@host names an acct. Find its actor id (cache, remote_actors,
+// then WebFinger) before anything reads ?actor=.
+if ($view === 'remote_profile' && trim((string) ($_GET['actor'] ?? '')) === ''
+    && is_string($_GET['vaak_profile_acct'] ?? null) && function_exists('ap_vaak_remote_profile_actor_for_acct')) {
+    $prettyAcctActor = ap_vaak_remote_profile_actor_for_acct((string) $_GET['vaak_profile_acct'], true);
+    if ($prettyAcctActor !== null) {
+        $_GET['actor'] = $prettyAcctActor;
+    }
+}
+unset($_GET['vaak_profile_acct']);
 // Canonicalize local on-VAAK profile URLs before any HTML is emitted.
 // vaak.monster → /users/{key}; mkultra.monster → /vaak/users/{key}.
 if (
@@ -365,6 +375,24 @@ if (
         ) {
             header('Location: ' . $earlyCanon, true, 302);
             exit;
+        }
+    } elseif ($earlyActor !== '' && function_exists('ap_vaak_remote_profile_pretty_path')) {
+        // Remote and Bluesky profiles: /vaak/@user@host or /vaak/@handle.
+        $earlyReqPath = rtrim((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''), '/') ?: '/';
+        if ($earlyReqPath === '/vaak' || str_starts_with($earlyReqPath, '/vaak/index')) {
+            $earlyRemoteQ = [];
+            foreach (['tab', 'post', 'from', 'refresh', 'compose', 'edit_note', 'reply_to', 'quote_object', 'draft_id', 'mention', 'cw', 'sensitive', 'to'] as $earlyCanonKey) {
+                $earlyCanonVal = trim((string) ($_GET[$earlyCanonKey] ?? ''));
+                if ($earlyCanonVal !== '') {
+                    $earlyRemoteQ[$earlyCanonKey] = $earlyCanonVal;
+                }
+            }
+            $earlyRemoteCanon = ap_vaak_remote_profile_pretty_path($earlyActor, $earlyRemoteQ);
+            if ($earlyRemoteCanon !== null) {
+                header('Cache-Control: private, no-store');
+                header('Location: ' . $earlyRemoteCanon, true, 302);
+                exit;
+            }
         }
     }
 }
@@ -31272,6 +31300,27 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
         header('Content-Type: text/html; charset=utf-8');
         header('Cache-Control: no-store');
         header('X-VAAK-View: ' . (!empty($GLOBALS['vaak_status_shell']) ? 'status' : 'remote_profile'));
+        if (empty($GLOBALS['vaak_status_shell'])) {
+            // Soft-nav pushes this into the address bar instead of the
+            // ?view=remote_profile&actor=… link that was tapped.
+            $shellActor = rtrim(trim((string) ($_GET['actor'] ?? '')), '/');
+            $shellQ = [];
+            foreach (['tab', 'post', 'from'] as $shellKey) {
+                $shellVal = trim((string) ($_GET[$shellKey] ?? ''));
+                if ($shellVal !== '') {
+                    $shellQ[$shellKey] = $shellVal;
+                }
+            }
+            $shellHref = null;
+            if ($shellActor !== '' && admin_local_actor_key_from_id($shellActor) !== null) {
+                $shellHref = admin_profile_app_href($shellActor, (string) ($shellQ['from'] ?? 'home'), array_diff_key($shellQ, ['from' => 1]));
+            } elseif ($shellActor !== '' && function_exists('ap_vaak_remote_profile_pretty_path')) {
+                $shellHref = ap_vaak_remote_profile_pretty_path($shellActor, $shellQ);
+            }
+            if (is_string($shellHref) && str_starts_with($shellHref, '/vaak/')) {
+                header('X-VAAK-Profile-Href: ' . $shellHref);
+            }
+        }
     }
     // Keep the center column buffered until canonical cards finish. Their
     // action bars can reopen the session for CSRF after the early write-close.

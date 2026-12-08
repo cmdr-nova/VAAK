@@ -316,6 +316,17 @@ PHP reads the path from the request URI, so a front server that already sends un
 rewrite @vaak_local_status /vaak/index.php?vaak_status_key={re.vaakstatus.1}&vaak_status_id={re.vaakstatus.2}&{http.request.uri.query}
 ```
 
+## Remote profile paths
+
+Remote and Bluesky profiles show in the address bar as `/vaak/@{user}@{host}` (ActivityPub) and `/vaak/@{handle}` or `/vaak/@did:plc:…` (Bluesky), for example `/vaak/@meeeeeoooaaawawawa@app.wafrn.net`. The app still uses `?view=remote_profile&actor=…` inside: a hard load of that form 302s to the short path when the account is known, and soft-nav pushes the path the profile shell names in `X-VAAK-Profile-Href`. `/vaak/@{key}` and `/vaak/@{key}@mkultra.monster` 302 to `/vaak/users/{key}`. An acct that is not cached yet is resolved with WebFinger for signed-in viewers only.
+
+Production Caddy needs this next to the local status rewrite, or a reload of one of these paths is a 404:
+
+```
+@vaak_profile_ref path_regexp vaakprofile ^/vaak/@([A-Za-z0-9_.:@-]+)/?$
+rewrite @vaak_profile_ref /vaak/index.php?vaak_profile_ref={re.vaakprofile.1}&{http.request.uri.query}
+```
+
 There is no nginx config in this repository. `NovaLandia/update_site.sh` is not in this repository. On the blog host it must exclude `api` and `vaak` without a trailing slash, and it must never delete those directories.
 
 ## Local checks

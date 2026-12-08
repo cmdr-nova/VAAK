@@ -261,6 +261,11 @@ function vaak_login_text_html(string $text): string
 if (function_exists('ap_vaak_apply_short_status_request')) {
     ap_vaak_apply_short_status_request();
 }
+// Pretty profiles for everyone else: /vaak/@user@host, /vaak/@handle.tld
+// (and Caddy ?vaak_profile_ref= rewrites). Local refs 302 to /vaak/users/{key}.
+if (function_exists('ap_vaak_apply_remote_profile_request')) {
+    ap_vaak_apply_remote_profile_request();
+}
 
 // A tiny JSON endpoint used only by the logged-out background preview.
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && ($_GET['mode'] ?? '') === 'public-feed') {
