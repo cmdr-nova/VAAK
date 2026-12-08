@@ -102,13 +102,8 @@ $check($allSql === "SELECTCOUNT(*)FROMoutbox_notesWHEREidLIKE?", 'Your Posts sti
 $check(!str_contains($php, 'ap_outbox_note_is_reply_or_mention'), 'mention classifier is gone');
 $check(!str_contains($php, 'reply-count:v1'), 'reply cache key moved to v2');
 
-$user = (string) file_get_contents($root . '/api/ap-user.php');
-$cmdr = (string) file_get_contents($root . '/api/ap-cmdr-nova.php');
 $admin = (string) file_get_contents($root . '/api/ap-admin.php');
 $header = (string) file_get_contents($root . '/api/bin/local-profile-header-reference.php');
-$check(str_contains($user, 'ap_outbox_note_is_reply') && !str_contains($user, 'ap_outbox_note_is_reply_or_mention'), 'HTML profile tabs use real replies');
-$check(str_contains($user, "is_array(\$post['record']['reply'] ?? null)"), 'Bluesky reply split stays on record.reply');
-$check(str_contains($cmdr, 'ap_outbox_note_is_reply') && str_contains($cmdr, 'standalone public answer'), 'cmdr profile keeps ask answers on Posts');
 $check(str_contains($admin, 'ap_outbox_count_all_for_actor') && str_contains($admin, '$rpOutboxTotal - $rpOutboxRepliesTotal'), 'header posts are public total minus replies; Your Posts keeps every note');
 $check(str_contains($header, 'vaak:profile:reply-count:v2:fixture') && str_contains($header, 'vaak:profile:outbox-count:v2:fixture'), 'header fixture seeds the v2 count keys');
 $check(!str_contains($header, 'reply-count:v1') && !str_contains($header, 'outbox-count:v1'), 'header fixture does not seed the old count keys');

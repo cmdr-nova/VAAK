@@ -106,9 +106,6 @@ $check(str_contains($rustHtml, 'PROFILE_POSTS_REPLY_SQL') && str_contains($rustH
 $check(!str_contains($rustSource, 'btrim(in_reply_to)'), 'Rust profile source does not keep a second reply rule');
 
 $user = (string) file_get_contents($root . '/api/ap-user.php');
-$check(str_contains($user, 'ap_outbox_posts_list_page'), 'HTML Posts tab pages the filtered posts query');
-$check(!str_contains($user, 'FROM outbox_notes WHERE actor_key'), 'profile ETag does not query a missing actor_key column');
-$check(str_contains($user, 'SELECT MAX(published) FROM outbox_notes WHERE id LIKE ?'), 'profile ETag tracks the newest note by id prefix');
 $storeStart = strpos($php, 'function ap_outbox_store');
 $storeEnd = strpos($php, 'function ap_blog_slug');
 $store = ($storeStart !== false && $storeEnd !== false) ? substr($php, $storeStart, $storeEnd - $storeStart) : '';
@@ -427,8 +424,6 @@ $check($mediaSeen === $mediaExpected, 'walking media returns every public attach
 $check($mediaClassic === $mediaExpected, 'walking the classic media list returns the same attachments');
 $check(ap_outbox_media_count($mediaActor) === count($mediaExpected), 'media count matches the walked public attachments');
 $check(substr_count($php, "COALESCE(visibility, \\'public\\') = \\'public\\' AND raw_create_json LIKE \\'%\"attachment\"%\\'") === 2, 'media count and list share the public attachment predicate');
-$check(str_contains($user, "\$tab !== 'media' && function_exists('ap_outbox_note_is_reply')"), 'classic media does not drop replies after the page is fetched');
-$check(str_contains($user, 'ap_user_post_preview_html($actorKey, $mediaRow)'), 'a media row with no gallery still renders on its page');
 $admin = vaak_admin_shell_source($root . '/api/ap-admin.php');
 $headerRust = (string) file_get_contents($root . '/rust/vaak-worker/src/profile_header.rs');
 $check(str_contains($headerRust, 'vaak:profile:media-count:v2:') && !str_contains($headerRust, 'media-count:v1:'), 'Rust media count uses the public v2 cache key');
@@ -478,8 +473,6 @@ $check($blogPages >= 2, 'blog needs more than one page');
 $check($blogSeen === $blogExpected, 'walking blog returns every published post once, newest first');
 $check(array_slice($blogSeen, 0, $blogPageSize) === array_slice($blogExpected, 0, $blogPageSize), 'blog first page is not shifted by the page size');
 $check(ap_blog_posts_count($blogActor, true) === count($blogExpected), 'blog count matches the walked posts');
-$check(str_contains($user, 'ap_blog_posts_list($actorKey, true, $profilePerPage, max(0, ($profilePage - 1) * $profilePerPage))'), 'classic blog uses one page size for the limit and the offset');
-$check(!str_contains($user, 'ap_blog_posts_list($actorKey, true, 20,'), 'classic blog no longer pages 20 rows against a 40-row page count');
 $check(str_contains($admin, '($rpBlogPage - 1) * $rpBlogPerPage'), 'in-app blog offsets by the same page size it fetches');
 $check(str_contains($admin, 'Older blog posts'), 'in-app blog links to the next page when the count continues');
 $check(substr_count($headerRust, 'PROFILE_BLOG_PAGE_SQL,&[') === 2, 'Rust blog select and revalidation share the offset query');
@@ -525,7 +518,6 @@ $check($boostPages >= 2, 'boosts need more than one page');
 $check($boostSeen === $boostExpected, 'walking boosts returns every row once, newest first');
 $check(array_slice($boostSeen, 0, $boostPageSize) !== array_slice($boostExpected, $boostPageSize, $boostPageSize), 'boost first page is not shifted by the page size');
 $check(ap_masto_reblog_count_for_html_profile($boostOwner) === count($boostExpected), 'boost count matches the walked rows');
-$check(str_contains($user, 'ap_masto_reblog_rows_for_html_profile($ownerId, $profilePerPage, ($profilePage - 1) * $profilePerPage)'), 'classic boosts offset with the profile page size');
 $check(str_contains($php, 'SELECT DISTINCT ON (object_id)'), 'in-app boosts collapse one object before the page offset');
 $check(str_contains($admin, '$profileOffset = max(0, (int) ($_GET[\'offset\'] ?? 0));'), 'profile scroll starts at offset 0 when the request omits it');
 
@@ -599,7 +591,6 @@ $check(count($askSeen) === count(array_unique($askSeen)), 'asks window has no du
 
 $order = (string) file_get_contents($root . '/api/ap-profile-html.php');
 $check(str_contains($order, "['pinned', 'posts', 'replies', 'boosts', 'media', 'asks', 'featured', 'blog']"), 'shared profile tab order has no likes tab');
-$check(str_contains($user, "['pinned', 'posts', 'media', 'replies', 'boosts', 'featured', 'blog']"), 'classic profile has no likes tab');
 $check(str_contains($admin, "['pinned', 'posts', 'replies', 'boosts', 'media', 'asks', 'featured', 'blog']"), 'in-app profile adds asks and has no likes tab');
 
 // Guest and other logged-out profile surfaces. The in-app guest view paints
@@ -720,9 +711,6 @@ while ($classicPageNo < 20) {
 }
 $check($classicSeen === $classicExpected, 'public HTML posts walk passes the old 200-row cap');
 $check($classicPageNo > 5, 'public HTML posts walk uses more than five pages');
-$check(str_contains($user, 'ap_outbox_posts_list_page(' . "\n" . '            $actorKey,' . "\n" . '            $profileFetchLimit,'), 'public HTML posts uses the merged profile prefix');
-$check(!str_contains($user, 'min(200, max($profilePerPage, $profilePage * $profilePerPage))'), 'public HTML posts is not capped at 200 rows');
-$check(str_contains($user, "['Replies', (function_exists('ap_outbox_replies_count') ? ap_outbox_replies_count(\$actorKey)"), 'public HTML Replies badge uses the reply count');
 
 $classicReplies = [];
 $classicReplyOffset = 0;

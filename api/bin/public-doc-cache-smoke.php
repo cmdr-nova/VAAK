@@ -317,8 +317,6 @@ $check(str_contains($bsky, 'ap_bsky_own_posts_backfill_parse($actorRef)'), 'the 
 $check(str_contains($bsky, 'ap_bsky_session_did(is_array($session) ? $session : null)'), 'notification hydration uses the session DID');
 $jetstream = (string) file_get_contents($api . '/ap-bsky-jetstream-wanted.php');
 $check(str_contains($jetstream, 'SELECT did FROM bsky_sessions'), 'jetstream subscriptions come from linked sessions');
-$check(str_contains($userFront, 'ap_bsky_session_did('), 'profile backfill uses the session DID');
-$check(str_contains($cmdrFront, 'ap_bsky_session_did('), 'cmdr_nova backfill uses the session DID');
 $check(!str_contains($indexSql, 'password') && !str_contains($indexSql, 'postgres://'), 'index file has no credentials');
 
 final class EventsIndexTxPdo extends PDO

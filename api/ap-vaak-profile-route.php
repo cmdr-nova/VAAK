@@ -146,6 +146,54 @@ function ap_vaak_redirect_classic_profile(string $actorKey): void
 }
 
 /**
+ * The classic HTML post page (/users/{key}/notes/{id}) is retired as well.
+ * A browser opening a local note id goes to its VAAK permalink
+ * /vaak/@{key}/{id}; that page applies the post's audience rules. The same
+ * URL keeps serving ActivityPub JSON, which callers check first. Does not
+ * return.
+ */
+function ap_vaak_redirect_classic_note(string $actorKey, string $noteId): void
+{
+    $actorKey = ap_vaak_normalize_actor_key($actorKey);
+    if ($actorKey === '' || !preg_match('/^[A-Za-z0-9_-]+$/', $noteId)) {
+        ap_vaak_classic_not_found();
+    }
+    header('Location: /vaak/@' . $actorKey . '/' . $noteId, true, 302);
+    header('Cache-Control: no-store');
+    header('Vary: Accept');
+    exit;
+}
+
+/**
+ * Note id segment of a local note owned by $actorId, or null.
+ * Used to send a browser on a Create id to the note it wraps.
+ */
+function ap_vaak_local_note_hex_for(string $actorId, string $noteId): ?string
+{
+    $prefix = rtrim($actorId, '/') . '/notes/';
+    $noteId = rtrim($noteId, '/');
+    if ($prefix === '/notes/' || !str_starts_with($noteId, $prefix)) {
+        return null;
+    }
+    $hex = substr($noteId, strlen($prefix));
+    return preg_match('/^[A-Za-z0-9_-]+$/', $hex) ? $hex : null;
+}
+
+/**
+ * Plain 404 for a browser on a retired classic page with nothing to show.
+ * Does not return.
+ */
+function ap_vaak_classic_not_found(): void
+{
+    http_response_code(404);
+    header('Content-Type: text/plain; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('Vary: Accept');
+    echo "Not found\n";
+    exit;
+}
+
+/**
  * Boot on-VAAK remote_profile for a local actor (logged-in or guest).
  * Does not return on success.
  */
