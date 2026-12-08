@@ -48,6 +48,8 @@ reference_load($api . '/ap-admin.php', [
     'admin_guess_video_poster_url',
     'admin_media_is_image_poster_url',
     'admin_media_is_audio',
+    'admin_media_is_model',
+    'admin_media_model_cell_html',
     'admin_media_row_html',
     'admin_tweet_content_wrap',
     'admin_cw_gate_html',

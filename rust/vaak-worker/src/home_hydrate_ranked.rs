@@ -587,10 +587,14 @@ fn media_from_urls(urls_json: &str, status_id: &str) -> Vec<Value> {
         let sniffed = crate::notif_embed::media_kind_from_url(clean);
         let is_audio = sniffed == "audio";
         let is_video = sniffed == "video";
+        // 3D models (.glb) are Mastodon "unknown": painters key off the URL.
+        let is_model = sniffed == "model";
         let mtype = if is_audio {
             "audio"
         } else if is_video {
             "video"
+        } else if is_model {
+            "unknown"
         } else {
             "image"
         };
@@ -598,7 +602,7 @@ fn media_from_urls(urls_json: &str, status_id: &str) -> Vec<Value> {
         // non-image <video poster> and an mp3 is not an <img>.
         let preview = if is_video {
             guess_masto_video_preview(clean).unwrap_or_default()
-        } else if is_audio {
+        } else if is_audio || is_model {
             String::new()
         } else {
             clean.to_string()
@@ -612,7 +616,7 @@ fn media_from_urls(urls_json: &str, status_id: &str) -> Vec<Value> {
             "url": clean,
             "preview_url": if preview.starts_with("https://") {
                 Value::String(preview)
-            } else if is_video || is_audio {
+            } else if is_video || is_audio || is_model {
                 Value::Null
             } else {
                 Value::String(clean.into())
@@ -6680,6 +6684,14 @@ mod tests {
             "https://files.example/media/small/clip.png"
         );
         assert_eq!(media[3]["id"], "status-14");
+    }
+
+    #[test]
+    fn shared_public_media_materializer_keeps_glb_models_unknown() {
+        let urls = serde_json::json!(["https://new.media.wafrn.net/uploads/table.glb"]).to_string();
+        let media = media_from_urls(&urls, "status");
+        assert_eq!(media[0]["type"], "unknown");
+        assert!(media[0]["preview_url"].is_null(), "a model is never an image preview");
     }
 
     #[test]

@@ -71,6 +71,18 @@ require_once dirname(__DIR__) . '/api/ap-vaak-status-route.php';
 ap_auth_bootstrap();
 ap_auth_start_session();
 
+// 3D model files for <model-viewer> (vaak-25.js): same-origin relay, because
+// media hosts send no CORS headers. Read the session, then let it go so a
+// slow model download never blocks the tab's other requests.
+if (isset($_GET['model_file']) && is_string($_GET['model_file'])) {
+    $modelViewer = ap_auth_current_user();
+    $modelViewerId = is_array($modelViewer) && empty($modelViewer['disabled_at']) ? (int) ($modelViewer['id'] ?? 0) : 0;
+    ap_auth_session_write_close();
+    require_once dirname(__DIR__) . '/api/ap-redis.php';
+    require_once dirname(__DIR__) . '/api/ap-model-proxy.php';
+    ap_model_proxy_handle((string) $_GET['model_file'], $modelViewerId);
+}
+
 /**
  * Small, unauthenticated preview of the public timeline for the login page.
  * Keep this deliberately separate from the authenticated timeline builders:

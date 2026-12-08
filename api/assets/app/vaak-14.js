@@ -4,10 +4,12 @@
 /* vaak-paste-media:start */
 (function (root) {
   'use strict';
-  var LIMITS = { image: 25 * 1024 * 1024, video: 100 * 1024 * 1024, audio: 20 * 1024 * 1024 };
+  var LIMITS = { image: 25 * 1024 * 1024, video: 100 * 1024 * 1024, audio: 20 * 1024 * 1024, model: 30 * 1024 * 1024 };
 
   function mediaKind(file) {
     var type = String((file && file.type) || '').toLowerCase();
+    // glTF binary 3D models. Many systems send no MIME type for .glb.
+    if (type === 'model/gltf-binary' || /\.glb$/i.test(String((file && file.name) || ''))) return 'model';
     if (type.indexOf('video/') === 0) return 'video';
     if (type.indexOf('audio/') === 0) return 'audio';
     if (type.indexOf('image/') === 0 || /\.(heic|heif)$/i.test(String((file && file.name) || ''))) return 'image';
@@ -20,7 +22,8 @@
     if (!kind) return 'Unsupported media type.';
     var max = LIMITS[kind] || 0;
     if (file && file.size > max) {
-      return kind.charAt(0).toUpperCase() + kind.slice(1) + ' too large (max ' + Math.round(max / (1024 * 1024)) + 'MB).';
+      var label = kind === 'model' ? '3D model' : kind.charAt(0).toUpperCase() + kind.slice(1);
+      return label + ' too large (max ' + Math.round(max / (1024 * 1024)) + 'MB).';
     }
     return '';
   }
@@ -227,6 +230,7 @@
   }
 
   root.vaakPasteMedia = {
+    mediaKind: mediaKind,
     mediaLimitError: mediaLimitError,
     filterMediaFiles: filterMediaFiles,
     clipboardImageFiles: clipboardImageFiles,

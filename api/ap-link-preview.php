@@ -53,7 +53,7 @@ function ap_link_preview_extract_all_urls(string $textOrHtml, bool $skipLocalNot
         }
         // Skip obvious direct media files (attachments already shown)
         $path = strtolower((string) (parse_url($url, PHP_URL_PATH) ?? ''));
-        if (preg_match('/\.(jpe?g|png|gif|webp|mp4|webm|mov|m4v|mp3|ogg|wav|pdf)(\?|$)/', $path)) {
+        if (preg_match('/\.(jpe?g|png|gif|webp|mp4|webm|mov|m4v|mp3|ogg|wav|pdf|glb|gltf)(\?|$)/', $path)) {
             continue;
         }
         $norm = ap_link_preview_canonicalize_url(ap_link_preview_normalize_url($url));

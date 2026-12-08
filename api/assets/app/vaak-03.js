@@ -625,7 +625,8 @@
   const POST_CARD_SKIP = 'a[href], video, audio, iframe, button, input, textarea, select, label, summary, form, '
     + '.note-media-trigger, .media-cell, .media-thumb, .tweet-content-more, .tweet-actions, .poll-block, '
     + '.post-action-menu, .profile-hover-card, [data-profile-hover-actor], [data-copy-value], [data-nostr-act], '
-    + '[role="button"], [onclick], [contenteditable="true"], .quote-block, .quote-post, .tweet-quote';
+    + '[role="button"], [onclick], [contenteditable="true"], .quote-block, .quote-post, .tweet-quote, '
+    + '.media-model-card, model-viewer';
   function postCardOwner(el) {
     return el && el.closest ? el.closest('.quote-block, ' + POST_CARD_SEL) : null;
   }

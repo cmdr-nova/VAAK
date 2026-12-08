@@ -3406,6 +3406,9 @@ pub(crate) fn media_kind_from_url(url: &str) -> &'static str {
     if file.starts_with("voice-note") {
         return "audio";
     }
+    if path.ends_with(".glb") || path.ends_with(".gltf") {
+        return "model";
+    }
     if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"]
         .iter()
         .any(|ext| path.ends_with(ext))
@@ -3448,6 +3451,9 @@ fn attachment_paint_kind(att: &Value, url: &str) -> &'static str {
         .to_ascii_lowercase();
     if mime.starts_with("audio/") || declared == "audio" {
         return "audio";
+    }
+    if sniffed == "model" || matches!(mime.as_str(), "model/gltf-binary" | "model/gltf+json") {
+        return "model";
     }
     // A GIF file inside <video> never plays (black box, crossed-out play
     // icon); paint it as an animated image whatever the type says.
@@ -3505,6 +3511,13 @@ fn media_row_html(st: &Value) -> String {
                 source,
                 poster
             ));
+        } else if atype == "model" {
+            let alt = att
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            cells.push(crate::library::card::model_cell(url, alt));
         } else if atype == "audio" {
             cells.push(format!(
                 "<div class=\"media-audio-card\" role=\"group\" aria-label=\"Audio post\"><img class=\"media-audio-art\" src=\"/api/assets/audio-post-default.jpg\" alt=\"\" loading=\"lazy\" decoding=\"async\"><audio class=\"media-audio\" src=\"{}\" controls preload=\"metadata\"></audio></div>",
@@ -6199,6 +6212,34 @@ mod tests {
         );
         assert!(!html.contains("deprioritize_remote"), "own bluesky/self: {html}");
         assert!(!html.contains("undeprioritize_remote"), "own bluesky/self: {html}");
+    }
+
+    #[test]
+    fn wafrn_glb_model_paints_viewer_card_not_image() {
+        let st = json!({
+            "id": "m1",
+            "uri": "https://app.wafrn.net/fediverse/post/01a25598",
+            "url": "https://app.wafrn.net/fediverse/post/01a25598",
+            "content": "<p>Table</p>",
+            "created_at": "2026-12-08T12:19:50.000Z",
+            "account": {
+                "acct": "Charlotte@app.wafrn.net",
+                "display_name": "Charlotte",
+                "avatar": "https://mkultra.monster/img/avatar/local-default.webp",
+                "uri": "https://app.wafrn.net/fediverse/blog/Charlotte"
+            },
+            "media_attachments": [{
+                "type": "unknown",
+                "url": "https://new.media.wafrn.net/uploads/table.glb",
+                "preview_url": null,
+                "description": "A low poly table"
+            }]
+        });
+        let html = paint_lean_feed_card_opts(&st, "home", "");
+        assert!(html.contains("class=\"media-model-card\" data-model-src=\"https://new.media.wafrn.net/uploads/table.glb\""), "{html}");
+        assert!(html.contains("aria-label=\"A low poly table\""), "{html}");
+        assert!(!html.contains("media-lightbox-trigger"), "glb must not paint as an image: {html}");
+        assert_eq!(media_kind_from_url("https://h.example/a/B.GLB?x=1"), "model");
     }
 
     #[test]

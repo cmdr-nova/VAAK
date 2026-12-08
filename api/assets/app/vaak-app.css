@@ -1888,6 +1888,12 @@
       width: 7.5rem; background: #0c0c0c; border: 1px solid var(--border);
       border-radius: 10px; overflow: hidden; padding: .35rem;
     }
+    .compose-media-model {
+      display: flex; align-items: center; justify-content: center;
+      min-height: 90px; padding: .5rem; text-align: center;
+      font-size: .8rem; color: var(--muted); word-break: break-all;
+      background: radial-gradient(circle at 50% 40%, #1c1c1c, #070707 70%);
+    }
     .compose-media-card img, .compose-media-card video {
       display: block; width: 100%; height: 5rem; object-fit: cover; border-radius: 6px;
     }
@@ -2814,6 +2820,45 @@
       width: calc(100% - 1.5rem);
     }
     .media-row.media-count-1 .media-video { min-height: 200px; }
+    /* 3D models (vaak-25.js swaps the link for <model-viewer>). */
+    .media-model-card {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 220px;
+      aspect-ratio: 4 / 3;
+      max-height: min(62vh, 560px);
+      background: radial-gradient(circle at 50% 40%, #1c1c1c, #070707 70%);
+      overflow: hidden;
+      cursor: grab;
+    }
+    .media-row .media-model-card .media-model-link,
+    .media-model-card .media-model-link {
+      display: inline-block; width: auto; height: auto;
+      padding: .45rem .8rem; border: 1px solid var(--border); border-radius: 999px;
+      background: rgba(0,0,0,.55); color: var(--text, #e8e8e8);
+      font-size: .85rem; text-decoration: none; cursor: pointer;
+    }
+    .media-model-card.is-loading::before {
+      content: 'Loading 3D model…';
+      position: absolute; color: var(--muted); font-size: .8rem;
+    }
+    .media-model-card .media-model-viewer {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      background: transparent; --poster-color: transparent;
+    }
+    .media-row .media-model-card .media-model-badge,
+    .media-model-card .media-model-badge {
+      position: absolute; right: .5rem; bottom: .5rem; z-index: 1;
+      display: inline-block; width: auto; height: auto;
+      padding: .1rem .45rem; border-radius: 6px;
+      background: rgba(0,0,0,.6); color: #fff; font: 600 .72rem/1.4 ui-monospace, monospace;
+      text-decoration: none; cursor: pointer;
+    }
+    .quote-block .media-model-card,
+    .quote-media .media-model-card,
+    .notification-media .media-model-card { min-height: 140px; }
     .media-hint { font-size: .75rem; color: var(--muted); margin-top: .35rem; }
     .notification-media { max-width: 300px; margin-top: .55rem; }
     .notification-media .media-row { margin-top: 0; }

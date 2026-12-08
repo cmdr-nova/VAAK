@@ -186,7 +186,9 @@ fn media_from_raw_create(raw: &str) -> Vec<Value> {
             .unwrap_or("")
             .to_ascii_lowercase();
         let atype = att.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let kind = if mt.starts_with("video/") || atype.eq_ignore_ascii_case("Video") {
+        let kind = if crate::library::card::is_model(&url, &mt) {
+            "unknown"
+        } else if mt.starts_with("video/") || atype.eq_ignore_ascii_case("Video") {
             "video"
         } else if mt.starts_with("audio/") || atype.eq_ignore_ascii_case("Audio") {
             "audio"
@@ -195,6 +197,8 @@ fn media_from_raw_create(raw: &str) -> Vec<Value> {
         };
         let preview = if kind == "video" {
             guess_video_preview(&url)
+        } else if kind == "unknown" {
+            None
         } else {
             Some(url.clone())
         };
