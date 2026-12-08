@@ -10,7 +10,7 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str { v.get(key).and_then(Value::as_str
 /// when a cached Announce resolves to a different inner status.
 pub(crate) fn thin(status: &Value) -> bool {
     if status.get("vaak_library_stub").and_then(Value::as_bool) == Some(true) { return true; }
-    let content = crate::home_hydrate_ranked::html_entity_decode(&regex::Regex::new(r"<[^>]*>").unwrap().replace_all(s(status, "content"), ""));
+    let content = crate::home_hydrate_ranked::html_entity_decode(&cached_regex!(r"<[^>]*>").replace_all(s(status, "content"), ""));
     let content = content.trim();
     let media = status.get("media_attachments").and_then(Value::as_array).is_some_and(|m| !m.is_empty());
     if media { return false; }

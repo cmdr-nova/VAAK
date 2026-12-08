@@ -33726,6 +33726,10 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
 
       <?php elseif ($view === 'profile' || $view === 'atmosphere'): ?>
         <?php
+          if ($view === 'profile' && function_exists('ap_settings_native_prefetch')) {
+              // Seven native sections on this tab: ask the worker for all of them at once.
+              ap_settings_native_prefetch(['settings_follow_requests', 'settings_profile', 'settings_links', 'settings_featured', 'settings_mutes', 'settings_lists', 'settings_ai'], !empty($vaakIsAdmin));
+          }
           $atts = is_array($profile['attachment'] ?? null) ? $profile['attachment'] : [];
           while (count($atts) < 8) {
               $atts[] = ['name' => '', 'value' => ''];

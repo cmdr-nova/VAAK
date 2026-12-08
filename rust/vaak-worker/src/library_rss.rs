@@ -22,23 +22,23 @@ pub(super) fn trim_width(text:&str,max:usize)->String{
 }
 fn clean_summary(text:&str)->String{
     let text=text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text=regex::Regex::new(r"(?i)\s*submitted by\s+/?u/\S+.*").unwrap().replace(&text,"");
-    let text=regex::Regex::new(r"(?i)\s*\[link\]\s*\[comments\]\s*$").unwrap().replace(&text,"");
+    let text=cached_regex!(r"(?i)\s*submitted by\s+/?u/\S+.*").replace(&text,"");
+    let text=cached_regex!(r"(?i)\s*\[link\]\s*\[comments\]\s*$").replace(&text,"");
     let text=text.trim();if text.to_lowercase().starts_with("submitted by")||text.to_lowercase().starts_with("[link]"){String::new()}else{text.into()}
 }
 pub(crate) fn clean_feed_title(text:&str)->String{
     let title=super::card::php_trim(&crate::html_entities::decode(text)).to_owned();if title.is_empty(){return "RSS".into();}
-    let cleaned=regex::Regex::new(r"(?i)[\s\-–—|:]*\b(?:articles?|rss|atom|feeds?|blog)\s*$").unwrap().replace(&title,"");
+    let cleaned=cached_regex!(r"(?i)[\s\-–—|:]*\b(?:articles?|rss|atom|feeds?|blog)\s*$").replace(&title,"");
     let cleaned=cleaned.trim_matches(|ch:char|" \t\n\r\0\u{b}\\-–—|:".contains(ch));if cleaned.is_empty(){title}else{cleaned.into()}
 }
 fn image_url(text:&str)->String{
     let image=crate::html_entities::decode(text).trim().to_owned();let Ok(url)=reqwest::Url::parse(&image)else{return String::new();};
     if url.scheme()!="https"||url.host_str()==Some("external-preview.redd.it"){return String::new();}
-    if let Some(capture)=regex::Regex::new(r"(?i)^https://preview\.redd\.it/([A-Za-z0-9]+)(\.[A-Za-z0-9]+)(?:\?|$)").unwrap().captures(&image){return format!("https://i.redd.it/{}{}",&capture[1],&capture[2]);}
+    if let Some(capture)=cached_regex!(r"(?i)^https://preview\.redd\.it/([A-Za-z0-9]+)(\.[A-Za-z0-9]+)(?:\?|$)").captures(&image){return format!("https://i.redd.it/{}{}",&capture[1],&capture[2]);}
     if url.host_str()==Some("preview.redd.it")&&url.query_pairs().any(|(key,value)|key.eq_ignore_ascii_case("width")&&value.parse::<u64>().is_ok_and(|width|width<640)){
-        let mut image=regex::Regex::new(r"(?i)([?&])width=[0-9]+").unwrap().replace_all(&image,"${1}width=960").into_owned();
+        let mut image=cached_regex!(r"(?i)([?&])width=[0-9]+").replace_all(&image,"${1}width=960").into_owned();
         for pattern in [r"(?i)([?&])height=[0-9]+",r"(?i)([?&])crop=[^&]*"]{image=regex::Regex::new(pattern).unwrap().replace_all(&image,"").into_owned();}
-        image=image.replace("?&","?");image=regex::Regex::new("&&+").unwrap().replace_all(&image,"&").into_owned();return image.trim_end_matches(['?','&']).into();
+        image=image.replace("?&","?");image=cached_regex!("&&+").replace_all(&image,"&").into_owned();return image.trim_end_matches(['?','&']).into();
     }image
 }
 /// Playable media stored by the poller in `rss_items.media_json` (Reddit

@@ -103,7 +103,7 @@ fn decode(bytes: &[u8]) -> anyhow::Result<Batch> {
     for status in &batch.statuses {
         represented_uris(status, &mut represented);
     }
-    let exact = regex::Regex::new(r"^at://did:[^\s/?#]+/app\.bsky\.feed\.post/[^\s/?#]+$").unwrap();
+    let exact = cached_regex!(r"^at://did:[^\s/?#]+/app\.bsky\.feed\.post/[^\s/?#]+$");
     let mut seen = HashSet::new();
     for state in &batch.bsky_bookmarks {
         if state.uri.len() > 2048 || !exact.is_match(&state.uri)

@@ -16,7 +16,7 @@ struct AccountFacts {
 fn account(acc:&Value,facts:&AccountFacts)->String {
  let uri=text(acc,"uri").trim_end_matches('/');let url=text(acc,"url").trim_end_matches('/');
  let mut target=if uri.is_empty(){url.to_owned()}else{uri.to_owned()};let mut acct=text(acc,"acct").to_owned();
- let local=regex::Regex::new(r"^https://mkultra\.monster/users/([A-Za-z0-9_]+)$").unwrap().captures(&target).map(|m|m[1].to_ascii_lowercase());
+ let local=cached_regex!(r"^https://mkultra\.monster/users/([A-Za-z0-9_]+)$").captures(&target).map(|m|m[1].to_ascii_lowercase());
  if let Some(key)=&local {target=format!("https://mkultra.monster/users/{}",query(key));acct=acc.get("username").and_then(Value::as_str).unwrap_or(key).into();}
  let display=if crate::library::card::boolean(acc,"display_name"){text(acc,"display_name")}else{text(acc,"username")};
  let open=if url.is_empty(){target.as_str()}else{url};

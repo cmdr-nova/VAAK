@@ -1889,7 +1889,7 @@ fn split_quote_summary(summary: &str) -> (String, Option<Value>) {
     // Wafrn writes its own "RE: <url>" inside the post body, after the
     // commentary and before the tags, so the line is not always first
     // (PHP ap_plain_strip_raw_quote_lines drops it wherever it sits).
-    let re_line = regex::Regex::new(r"(?m)^[ \t]*RE:[ \t]*(https://[^\s<>]+)").unwrap();
+    let re_line = cached_regex!(r"(?m)^[ \t]*RE:[ \t]*(https://[^\s<>]+)");
     let explicit_url = re_line
         .captures(&commentary)
         .map(|capture| capture[1].trim_end_matches(['.', ',', ')']).to_string());

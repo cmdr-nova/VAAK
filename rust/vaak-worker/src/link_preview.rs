@@ -88,10 +88,7 @@ pub fn canonicalize_preview_url(url: &str) -> String {
 fn spotify_canonical_url(url: &str) -> Option<String> {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)^https://(?:www\.)?open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?(album|track|playlist|artist|episode|show)/([A-Za-z0-9]{10,40})(?:[/?#]|$)",
-        )
-        .expect("spotify url pattern")
+        regex::Regex::new(r"(?i)^https://(?:www\.)?open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?(album|track|playlist|artist|episode|show)/([A-Za-z0-9]{10,40})(?:[/?#]|$)").unwrap()
     });
     let cap = pattern.captures(url.trim())?;
     Some(format!(

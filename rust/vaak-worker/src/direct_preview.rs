@@ -103,16 +103,16 @@ fn query(input:&str)->Result<BTreeMap<String,String>>{
 }
 pub(crate) fn normalize(input:&str)->Result<String>{
  let input=crate::library::card::php_trim(input);
- let short=regex::Regex::new(r"(?i)^https?://(?:www\.)?(?:youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})").unwrap();
+ let short=cached_regex!(r"(?i)^https?://(?:www\.)?(?:youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})");
  if let Some(cap)=short.captures(input){return Ok(format!("https://www.youtube.com/watch?v={}",&cap[1]))}
- let watch=regex::Regex::new(r"(?i)^https?://(?:www\.)?youtube\.com/watch\?([^#]+)").unwrap();
+ let watch=cached_regex!(r"(?i)^https?://(?:www\.)?youtube\.com/watch\?([^#]+)");
  if let Some(cap)=watch.captures(input){if let Some(id)=query(&cap[1])?.get("v").filter(|id|!id.is_empty()&&*id!="0"){return Ok(format!("https://www.youtube.com/watch?v={id}"))}}
  Ok(input.to_owned())
 }
 
 pub(crate) fn youtube_from_linked_html(html:&str)->Result<Option<Value>>{
- let hrefs=regex::Regex::new(r#"(?i)href="(https?://[^"]*)""#).unwrap();
- let id_pattern=regex::Regex::new(r"^https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{6,})").unwrap();
+ let hrefs=cached_regex!(r#"(?i)href="(https?://[^"]*)""#);
+ let id_pattern=cached_regex!(r"^https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{6,})");
  for href in hrefs.captures_iter(html){
   let url=crate::home_hydrate_ranked::html_entity_decode(&href[1]);
   if !url.starts_with("http")||url.contains("...")||url.contains('…'){continue}
@@ -127,14 +127,14 @@ pub(crate) fn youtube_from_linked_html(html:&str)->Result<Option<Value>>{
 fn canonical(input:&str)->Result<String>{
  // PHP preserves the original path and drops credentials, ports and fragment.
  // URL crate serialization would normalize dot paths and add a root slash.
- let pattern=regex::Regex::new(r"(?i)^(https?)://([^/?#]+)([^?#]*)(?:\?([^#]*))?(?:#.*)?$").unwrap();
+ let pattern=cached_regex!(r"(?i)^(https?)://([^/?#]+)([^?#]*)(?:\?([^#]*))?(?:#.*)?$");
  let Some(cap)=pattern.captures(input)else{bail!("PHP fallback: preview URL parse")};
  let authority=cap[2].rsplit('@').next().unwrap_or("");
  let (host,port)=authority.split_once(':').map(|(h,p)|(h,Some(p))).unwrap_or((authority,None));
  if let Some(port)=port {if !port.is_empty(){let port=port.strip_prefix('+').unwrap_or(port);if port.is_empty()||!port.bytes().all(|b|b.is_ascii_digit())||port.parse::<u16>().is_err(){bail!("PHP fallback: preview URL port grammar")}}}
  let host=host.to_ascii_lowercase();
  let host=host.strip_prefix("www.").unwrap_or(&host);
- if !regex::Regex::new(r"^[a-z0-9.-]+$").unwrap().is_match(host){bail!("PHP fallback: preview hostname grammar")}
+ if !cached_regex!(r"^[a-z0-9.-]+$").is_match(host){bail!("PHP fallback: preview hostname grammar")}
  let path=&cap[3];let path=if path=="/"{path}else{path.trim_end_matches('/')};
  let mut values=query(cap.get(4).map(|c|c.as_str()).unwrap_or(""))?;
  values.retain(|key,_|{let key=key.to_ascii_lowercase();!key.starts_with("utm_")&&!matches!(key.as_str(),"fbclid"|"gclid"|"mc_cid"|"mc_eid"|"ref"|"ref_src")});
@@ -148,16 +148,16 @@ pub(crate) fn cache_key(raw:&str)->Option<String>{canonical(&normalize(raw).ok()
 pub(crate) fn extract_url(input:&str)->Result<Option<String>>{
  if input.len()>256*1024{bail!("PHP fallback: preview input size")}
  let plain=strip_tags(input)?;
- let urls=regex::Regex::new(r#"(?iu)https://[^\s<>"']+"#).unwrap();
+ let urls=cached_regex!(r#"(?iu)https://[^\s<>"']+"#);
  for found in urls.find_iter(&plain){
   let mut raw=found.as_str();
   if raw.starts_with("https://"){raw=&raw[..raw.bytes().take_while(|b|(0x21..=0x7e).contains(b)).count()];}
   raw=raw.trim_end_matches(|c:char|".,);]!?\"'".contains(c));
-  let lower=raw.to_ascii_lowercase();if let Some(next)=regex::Regex::new(r"https?://").unwrap().find(&lower[8..]){raw=&raw[..8+next.start()];}
+  let lower=raw.to_ascii_lowercase();if let Some(next)=cached_regex!(r"https?://").find(&lower[8..]){raw=&raw[..8+next.start()];}
   raw=raw.trim_end_matches(|c:char|".,);]!?\"'/".contains(c));
   if raw.starts_with("https://mkultra.monster/users/cmdr_nova/notes/"){continue}
   let path=raw.split('?').next().unwrap_or("").split('#').next().unwrap_or("");
-  if regex::Regex::new(r"(?i)\.(jpe?g|png|gif|webp|mp4|webm|mov|m4v|mp3|ogg|wav|pdf)$").unwrap().is_match(path){continue}
+  if cached_regex!(r"(?i)\.(jpe?g|png|gif|webp|mp4|webm|mov|m4v|mp3|ogg|wav|pdf)$").is_match(path){continue}
   return Ok(Some(canonical(&normalize(raw)?)?));
  }Ok(None)
 }
@@ -291,7 +291,7 @@ pub(crate) async fn resolve_late_omitted(db:&Client,dns:&dyn PreviewDns,status:&
   }
  }
  let plain=preview_plain(&display,None);
- if regex::Regex::new(r"(?:↪|➡|→)\s*QT").unwrap().is_match(&plain){bail!("PHP fallback: omitted raw quote recovery")}
+ if cached_regex!(r"(?:↪|➡|→)\s*QT").is_match(&plain){bail!("PHP fallback: omitted raw quote recovery")}
  let emojis=crate::library::facts::emoji_maps(db,&display).await?;
  let actor=crate::library::card::account_actor_ref(&display["account"]);let emojis=emojis.get(&actor).cloned().unwrap_or_default();
  let linked_html=if plain.is_empty(){String::new()}else{crate::library::card::linked_body_presentation(&plain,&display,return_view,owner_actor,&emojis)?};

@@ -1,5 +1,14 @@
 //! VAAK Rust workers — shadow + live cutover (notif badge/list, ranked warm, thin-media, actor warm).
 
+
+// One compiled copy per call site for constant patterns. Compiling a regex
+// costs far more than matching it, and many of these sit in per-card loops.
+// Only for literals: patterns built from request data stay per call.
+macro_rules! cached_regex { ($pattern:literal) => {{
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new($pattern).expect("constant regex"))
+}}; }
+
 mod action_queue;
 mod ap_actor_warm;
 mod config;

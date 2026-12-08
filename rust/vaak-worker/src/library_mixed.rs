@@ -92,7 +92,7 @@ pub fn bsky_at_uri(reference: &str) -> Option<String> {
     if reference.starts_with("at://") {
         return Some(reference.to_owned());
     }
-    let re = regex::Regex::new(r"^https://bsky\.app/profile/(did:[^/]+)/post/([A-Za-z0-9._~:-]+)").unwrap();
+    let re = cached_regex!(r"^https://bsky\.app/profile/(did:[^/]+)/post/([A-Za-z0-9._~:-]+)");
     let c = re.captures(reference)?;
     Some(format!("at://{}/app.bsky.feed.post/{}", &c[1], &c[2]))
 }

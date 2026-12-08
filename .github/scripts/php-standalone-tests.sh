@@ -41,6 +41,7 @@ php_tests=(
   api/bin/bsky-author-reconcile-batch-smoke.php
   api/bin/suggestions-stale-refresh-smoke.php
   api/bin/session-early-release-smoke.php
+  api/bin/settings-native-prefetch-smoke.php
   api/bin/home-newer-pg-gap-smoke.php
   api/bin/mentions-axum-timeout-smoke.php
   api/bin/bsky-block-follow-smoke.php
