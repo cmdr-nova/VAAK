@@ -9125,6 +9125,21 @@ if (
     $adminTlCacheKey = admin_tl_cache_key($view, $following);
     $adminTlRankedCached = admin_tl_cache_get($adminTlCacheKey);
     $adminTlFromCache = is_array($adminTlRankedCached);
+    // Serve a stale ranked index and refresh it in the background instead of
+    // rebuilding it inside this request. The native ranked-warm loop keeps an
+    // unchanged index alive by extending its Redis TTL without rewriting its
+    // ts, so an index older than 300 s is normal. Treating that as a miss ran
+    // the PHP lean rebuild before first paint: the load was either instant or
+    // 10-15 s depending on when the last rebuild happened.
+    if (!$adminTlFromCache && $adminTlCacheKey !== '') {
+        $adminTlStale = admin_tl_cache_get($adminTlCacheKey, admin_tl_stale_serve_secs());
+        if (is_array($adminTlStale) && $adminTlStale !== []) {
+            $adminTlRankedCached = $adminTlStale;
+            $adminTlFromCache = true;
+            admin_tl_refresh_stale_ranked($view, $following, $adminTlCacheKey);
+        }
+        unset($adminTlStale);
+    }
     // Stampede lock: one PHP-FPM worker rebuilds a cold ranked TL; peers wait
     // briefly for the cache, then fall through to a slow rebuild if needed.
     if (
@@ -11759,6 +11774,40 @@ function admin_tl_prefetch_masto_for_slice(array $slice): void
  * After a soft-nav skeleton response, warm a lean ranked index in the background
  * so a closed tab cannot leave Home/Local/Federated cold until the next visit.
  */
+/** Oldest ranked index served while a fresh one is built in the background. */
+function admin_tl_stale_serve_secs(): int
+{
+    return 3600;
+}
+
+/**
+ * Rebuild a ranked index that was served stale, without holding up the
+ * request. Home goes to the native rebuild on the timeline fan-out worker
+ * (it also refreshes hydrate and drops old HTML fragments); Local and
+ * Federated, or Home when the queue is down, use the PHP warm after the
+ * response is sent. One refresh per owner and view a minute.
+ */
+function admin_tl_refresh_stale_ranked(string $view, array $following, string $cacheKey): void
+{
+    $owner = function_exists('admin_owner_user_id') ? (int) admin_owner_user_id() : 0;
+    if ($owner < 1 || $cacheKey === '') {
+        return;
+    }
+    if (function_exists('ap_redis_lock') && !ap_redis_lock('tl-stale-refresh:' . $owner . ':' . $view, 60)) {
+        return;
+    }
+    if ($view === 'home' && function_exists('ap_timeline_fanout_enqueue')
+        && ap_timeline_fanout_enqueue(['op' => 'owner_rewarm', 'owner' => $owner])) {
+        return;
+    }
+    admin_tl_schedule_ranked_warm(
+        $view,
+        $following,
+        $cacheKey,
+        'tl-rebuild:' . $owner . ':' . $view . ':' . substr(hash('sha256', $cacheKey), 0, 12)
+    );
+}
+
 function admin_tl_schedule_ranked_warm(string $view, array $following, string $cacheKey, string $lockKey): void
 {
     static $scheduled = [];
