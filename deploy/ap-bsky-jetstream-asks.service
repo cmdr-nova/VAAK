@@ -1,0 +1,26 @@
+[Unit]
+Description=VAAK Bluesky Jetstream spooler for Wafrn Asks (net.wafrn.feed.ask)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+# Asks live in the asker's repo, so this stream takes one small collection
+# from every DID instead of following a DID list. Its segments go into the
+# same spool as the main shards (own cursor-9 and events-9-* names), and
+# ap-bsky-jetstream-worker keeps only Asks addressed to VAAK accounts.
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/srv/mkultra/html/api
+Environment=VAAK_JETSTREAM_STATE=/var/lib/mkultra/ap/jetstream
+Environment=VAAK_JETSTREAM_SHARD_INDEX=9
+Environment=VAAK_JETSTREAM_COLLECTIONS=net.wafrn.feed.ask
+Environment=VAAK_JETSTREAM_ALL_DIDS=1
+ExecStartPre=/usr/bin/install -d -o www-data -g www-data -m 0750 /var/lib/mkultra/ap/jetstream /var/lib/mkultra/ap/jetstream/incoming
+ExecStart=/opt/vaak-jetstream/bin/python /srv/mkultra/html/api/deploy/ap-bsky-jetstream.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

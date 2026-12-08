@@ -194,6 +194,11 @@ restart_units() {
     for unit in "${JETSTREAM_UNITS[@]}"; do
       restart_if_installed "$unit" || return 1
     done
+    # The Ask stream is installed by hand; a missing unit or sudoers line
+    # only warns.
+    if unit_installed ap-bsky-jetstream-asks.service && unit_enabled ap-bsky-jetstream-asks.service; then
+      sudo_restart ap-bsky-jetstream-asks.service || echo "vaak-release: warn: could not restart ap-bsky-jetstream-asks.service (sudoers line missing?)" >&2
+    fi
   else
     for unit in "${JETSTREAM_UNITS[@]}"; do
       echo "vaak-release: skip ${unit} (diff does not touch Jetstream)"

@@ -4209,6 +4209,18 @@ function ap_bsky_jetstream_ingest_event(array $event): array
     if (!str_starts_with($did, 'did:') || $collection === '' || $rkey === '') {
         return ['ok' => false, 'ignored' => true, 'error' => 'Invalid Jetstream commit'];
     }
+    // Wafrn Asks on Bluesky come from the asks-only stream (any DID).
+    if ($collection === 'net.wafrn.feed.ask') {
+        if (!function_exists('ap_ask_bsky_ingest_commit')) {
+            require_once __DIR__ . '/ap-asks.php';
+        }
+        $askRecord = is_array($commit['record'] ?? null) ? $commit['record'] : [];
+        $askResult = ap_ask_bsky_ingest_commit($did, $action, $rkey, $askRecord);
+        if (!empty($askResult['ok']) && empty($askResult['stored']) && empty($askResult['removed'])) {
+            $askResult['ignored'] = true;
+        }
+        return $askResult;
+    }
     $uri = 'at://' . $did . '/' . $collection . '/' . $rkey;
     $owners = ap_bsky_jetstream_observer_ids($did);
     // Own AppView commits land in VAAK here. The import and sync workers do
@@ -15074,7 +15086,8 @@ function ap_bsky_create_post(
     ?string $createdAt = null,
     ?string $fediverseId = null,
     ?array $quoteRef = null,
-    ?array $video = null
+    ?array $video = null,
+    array $extraRecord = []
 ): array {
     if ($text !== '' && function_exists('ap_collapse_duplicate_leading_mentions')) {
         $text = ap_collapse_duplicate_leading_mentions($text);
@@ -15089,6 +15102,12 @@ function ap_bsky_create_post(
     // canonical ActivityPub Note ("I'm just mirroring"); the AP id is the real post.
     if (is_string($fediverseId) && str_starts_with($fediverseId, 'https://')) {
         $record['fediverseId'] = $fediverseId;
+    }
+    // Wafrn's Bluesky Ask answer marker: askUri names the
+    // net.wafrn.feed.ask record this post answers.
+    $askUri = $extraRecord['askUri'] ?? null;
+    if (is_string($askUri) && preg_match('~^at://did:[a-z]+:[a-zA-Z0-9._:%-]+/net\.wafrn\.feed\.ask/[A-Za-z0-9._~:-]+$~', $askUri)) {
+        $record['askUri'] = $askUri;
     }
     $facets = ap_bsky_build_facets($text);
     if ($facets !== []) {
@@ -15244,7 +15263,8 @@ function ap_bsky_crosspost_status(
     string $spoilerText = '',
     ?string $inReplyTo = null,
     ?string $quoteObjectId = null,
-    ?string $fediverseId = null
+    ?string $fediverseId = null,
+    array $extraRootRecord = []
 ): array {
     if ($ownerUserId < 1) {
         return ['ok' => false, 'skipped' => true, 'error' => 'No owner'];
@@ -15274,7 +15294,8 @@ function ap_bsky_crosspost_status(
             $quoteObjectId,
             $fediverseId,
             $row,
-            $isCli
+            $isCli,
+            $extraRootRecord
         );
     } finally {
         ap_bsky_budget_clear();
@@ -15295,7 +15316,8 @@ function ap_bsky_crosspost_status_inner(
     ?string $quoteObjectId,
     ?string $fediverseId,
     array $row,
-    bool $isCli
+    bool $isCli,
+    array $extraRootRecord = []
 ): array {
     // Resolve reply parent / quote target to Bluesky strongRefs when possible.
     $replyRef = null;
@@ -15592,6 +15614,7 @@ function ap_bsky_crosspost_status_inner(
         $created = gmdate('c', time() + ($i * 2));
         // Only stamp fediverseId on the root post (Wafrn merge key).
         $fedi = ($i === 0) ? $fediverseId : null;
+        $rootExtra = ($i === 0) ? $extraRootRecord : [];
         if (ap_bsky_budget_exceeded()) {
             return [
                 'ok' => false,
@@ -15602,12 +15625,12 @@ function ap_bsky_crosspost_status_inner(
                 'posts' => count($uris),
             ];
         }
-        $res = ap_bsky_create_post($pds, $access, $did, $segment, $reply, $imgs, $created, $fedi, $qEmbed, $vid);
+        $res = ap_bsky_create_post($pds, $access, $did, $segment, $reply, $imgs, $created, $fedi, $qEmbed, $vid, $rootExtra);
         if (empty($res['ok']) && str_contains((string) ($res['error'] ?? ''), 'Expired')) {
             $tok = ap_bsky_access_token($ownerUserId, true, 4);
             if (!empty($tok['ok'])) {
                 $access = (string) $tok['access'];
-                $res = ap_bsky_create_post($pds, $access, $did, $segment, $reply, $imgs, $created, $fedi, $qEmbed, $vid);
+                $res = ap_bsky_create_post($pds, $access, $did, $segment, $reply, $imgs, $created, $fedi, $qEmbed, $vid, $rootExtra);
             }
         }
         if (empty($res['ok'])) {
