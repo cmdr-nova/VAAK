@@ -84,8 +84,8 @@ $row = admin_media_row_html([
     ['url' => 'https://cdn.example/obj', 'mediaType' => 'model/gltf-binary', 'description' => 'Chair'],
 ]);
 $expected = '<div class="media-row media-count-2">'
-    . '<div class="media-model-card" data-model-src="https://new.media.wafrn.net/uploads/t.glb" role="group" aria-label="3D model"><a class="media-model-link" href="https://new.media.wafrn.net/uploads/t.glb" target="_blank" rel="noopener noreferrer">View 3D model</a></div>'
-    . '<div class="media-model-card" data-model-src="https://cdn.example/obj" role="group" aria-label="Chair"><a class="media-model-link" href="https://cdn.example/obj" target="_blank" rel="noopener noreferrer">View 3D model</a></div>'
+    . '<div class="media-model-card" data-model-src="https://new.media.wafrn.net/uploads/t.glb" role="group" aria-label="3D model"><span class="media-model-link">3D model</span></div>'
+    . '<div class="media-model-card" data-model-src="https://cdn.example/obj" role="group" aria-label="Chair"><span class="media-model-link">3D model</span></div>'
     . '</div>';
 $check($row === $expected, 'PHP model cells match the Rust library card markup');
 $check(!admin_media_is_image_poster_url('https://h.example/t.glb'), 'a .glb is never an image poster');
@@ -184,6 +184,7 @@ $check(str_contains($admin, 'id="compose-media-input" accept="image/*,video/mp4,
 $front = (string) file_get_contents(dirname($api) . '/vaak/index.php');
 $check(str_contains($front, "ap_model_proxy_handle((string) \$_GET['model_file'], \$modelViewerId)"), 'front controller answers ?model_file=');
 $js = (string) file_get_contents($api . '/assets/app/vaak-25.js');
+$check(!str_contains($js, 'badge.href') && str_contains($js, "createElement('span')"), 'the 3D badge is a label, not a download link');
 $check(str_contains($js, "'/api/assets/model-viewer-4.4.0.min.js'") && is_file($api . '/assets/model-viewer-4.4.0.min.js'), 'viewer library is self-hosted');
 
 if ($failures !== []) {

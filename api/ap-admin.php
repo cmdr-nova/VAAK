@@ -16420,7 +16420,8 @@ function admin_media_is_model(string $url, ?string $mediaType = null): bool
 }
 
 /**
- * One 3D model cell. Without JavaScript it is a link to the file; vaak-25.js
+ * One 3D model cell. Without JavaScript it is a plain label (models are
+ * view-only, no download link); vaak-25.js
  * swaps in an interactive <model-viewer> when the card nears the screen.
  * Rust library_card::model_cell and notif_embed paint the same markup.
  */
@@ -16428,7 +16429,7 @@ function admin_media_model_cell_html(string $url, string $alt = ''): string
 {
     $label = $alt !== '' ? $alt : '3D model';
     return '<div class="media-model-card" data-model-src="' . h($url) . '" role="group" aria-label="' . h($label) . '">'
-        . '<a class="media-model-link" href="' . h($url) . '" target="_blank" rel="noopener noreferrer">View 3D model</a>'
+        . '<span class="media-model-link">3D model</span>'
         . '</div>';
 }
 
