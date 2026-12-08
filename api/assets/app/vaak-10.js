@@ -384,6 +384,11 @@
     const tabs = main ? main.querySelector('.search-tabs') : null;
     if (!results || !tabs || typeof fetch !== 'function') { fallback(); return; }
     const seq = ++searchRefreshSeq;
+    // A lookup on remote servers can take seconds. If the person opens a
+    // profile (or any other page) meanwhile, the answer belongs to a page that
+    // is gone: drop it instead of navigating back to Search.
+    const stillHere = () => results.isConnected && main.isConnected
+      && document.querySelector('section.main') === main;
     results.setAttribute('aria-busy', 'true');
     results.classList.add('is-refreshing');
     const params = new URLSearchParams({ view: 'search', partial: '1', shell: '1', q: q });
@@ -395,7 +400,7 @@
         headers: { Accept: 'text/html', 'X-Requested-With': 'XMLHttpRequest' },
         cache: 'no-store'
       });
-      if (seq !== searchRefreshSeq) return;
+      if (seq !== searchRefreshSeq || !stillHere()) return;
       if (res.status === 401 || res.headers.get('X-VAAK-Auth') === 'required') {
         if (typeof window.vaakRedirectToLogin === 'function') window.vaakRedirectToLogin('search-remote');
         return;
@@ -403,7 +408,7 @@
       if (!res.ok || res.headers.get('X-VAAK-View') !== 'search' || res.headers.get('X-VAAK-Profile')) throw new Error('shell');
       const holder = document.createElement('div');
       holder.innerHTML = await res.text();
-      if (seq !== searchRefreshSeq) return;
+      if (seq !== searchRefreshSeq || !stillHere()) return;
       const nextResults = holder.querySelector('[data-search-results]');
       const nextTabs = holder.querySelector('.search-tabs');
       if (!nextResults || !nextTabs || !results.isConnected) throw new Error('shell');
@@ -416,7 +421,7 @@
       if (typeof window.novaEnhanceTweetFolds === 'function') window.novaEnhanceTweetFolds(nextResults);
       window.vaakBootSearch(main);
     } catch (e) {
-      if (seq !== searchRefreshSeq) return;
+      if (seq !== searchRefreshSeq || !stillHere()) return;
       results.removeAttribute('aria-busy');
       results.classList.remove('is-refreshing');
       fallback();
