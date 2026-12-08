@@ -24765,6 +24765,7 @@ function admin_render_outbox_card(array $n, string $returnView): void
                     || str_starts_with($mt, 'video/') || $type === 'Video'
                     || str_starts_with($mt, 'audio/') || $type === 'Audio'
                     || admin_media_is_video($url, $mt)
+                    || admin_media_is_model($url, $mt)
                 ) {
                     $mediaItems[] = ['url' => $url, 'mediaType' => $mt !== '' ? $mt : null];
                 }

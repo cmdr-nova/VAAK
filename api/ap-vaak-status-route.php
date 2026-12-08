@@ -157,6 +157,38 @@ function ap_vaak_short_status_from_request(): ?array
 }
 
 /**
+ * True when Accept ranks ActivityPub JSON (activity+json or ld+json) above
+ * text/html. A tie, or no Accept, stays HTML for browsers.
+ */
+function ap_vaak_accept_prefers_activitypub(string $accept): bool
+{
+    $accept = strtolower(trim($accept));
+    if ($accept === '') {
+        return false;
+    }
+    $ap = -1.0;
+    $html = -1.0;
+    foreach (explode(',', $accept) as $part) {
+        $part = trim($part);
+        if ($part === '') {
+            continue;
+        }
+        $semi = strpos($part, ';');
+        $media = trim($semi === false ? $part : substr($part, 0, $semi));
+        $q = 1.0;
+        if (preg_match('/;\s*q\s*=\s*([0-9.]+)/', $part, $m)) {
+            $q = (float) $m[1];
+        }
+        if ($media === 'text/html' || $media === 'application/xhtml+xml') {
+            $html = max($html, $q);
+        } elseif ($media === 'application/activity+json' || $media === 'application/ld+json') {
+            $ap = max($ap, $q);
+        }
+    }
+    return $ap > 0 && $ap > $html;
+}
+
+/**
  * What to do with a short permalink request.
  * GET/HEAD only. An explicit non-status ?view= leaves the permalink for the
  * app (browsers that ignore <base> keep "?view=home" on this path).
@@ -173,6 +205,11 @@ function ap_vaak_short_status_plan(): ?array
     $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
     if ($method !== 'GET' && $method !== 'HEAD') {
         return null;
+    }
+    // Fediverse servers resolving a pasted permalink (search, quote) ask for
+    // ActivityPub JSON. Send them to the note id, which serves it.
+    if (ap_vaak_accept_prefers_activitypub((string) ($_SERVER['HTTP_ACCEPT'] ?? ''))) {
+        return ['action' => 'redirect', 'location' => $target['object']];
     }
     $explicit = strtolower(preg_replace('/[^a-z_]/', '', (string) ($_GET['view'] ?? '')) ?? '');
     if ($explicit !== '' && $explicit !== 'status') {
@@ -218,6 +255,7 @@ function ap_vaak_apply_short_status_request(): void
     }
     unset($_GET['vaak_status_key'], $_GET['vaak_status_id']);
     if ($plan['action'] === 'redirect') {
+        header('Vary: Accept');
         header('Cache-Control: private, no-store');
         header('Location: ' . $plan['location'], true, 302);
         exit;

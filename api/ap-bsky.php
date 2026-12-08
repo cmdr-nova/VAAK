@@ -15224,7 +15224,14 @@ function ap_bsky_media_rows_have_model(array $mediaRows): bool
  */
 function ap_bsky_text_with_model_link(string $plainText, string $postUrl): string
 {
-    if (!str_starts_with($postUrl, 'https://') || str_contains($plainText, $postUrl)) {
+    if (!str_starts_with($postUrl, 'https://')) {
+        return $plainText;
+    }
+    if (!function_exists('ap_note_model_view_url')) {
+        require_once __DIR__ . '/ap-r2.php';
+    }
+    $postUrl = ap_note_model_view_url($postUrl);
+    if (str_contains($plainText, $postUrl)) {
         return $plainText;
     }
     $line = 'View the 3D model on VAAK: ' . $postUrl;

@@ -130,6 +130,24 @@ try {
     $_SERVER['REQUEST_METHOD'] = 'POST';
     permalink_check(ap_vaak_short_status_plan() === null, 'POST is not rewritten into a status view');
 
+    // Fediverse servers resolving a pasted permalink get the note id.
+    $_GET = [];
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    $_SERVER['REQUEST_URI'] = '/vaak/@shana_flux/eb1e9cc40f1996e6';
+    $_SERVER['HTTP_ACCEPT'] = 'application/activity+json';
+    $plan = ap_vaak_short_status_plan();
+    permalink_check(is_array($plan) && $plan['action'] === 'redirect' && $plan['location'] === $note, 'ActivityPub Accept redirects to the note id');
+    $_SERVER['HTTP_ACCEPT'] = 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"';
+    $plan = ap_vaak_short_status_plan();
+    permalink_check(is_array($plan) && $plan['action'] === 'redirect' && $plan['location'] === $note, 'ld+json Accept redirects to the note id');
+    $_SERVER['HTTP_ACCEPT'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+    $plan = ap_vaak_short_status_plan();
+    permalink_check(is_array($plan) && $plan['action'] === 'status', 'browsers still get the page');
+    $_SERVER['HTTP_ACCEPT'] = 'text/html, application/activity+json';
+    $plan = ap_vaak_short_status_plan();
+    permalink_check(is_array($plan) && $plan['action'] === 'status', 'a tie stays HTML');
+    unset($_SERVER['HTTP_ACCEPT']);
+
     $_GET = ['view' => 'status', 'object' => $note, 'from' => 'local'];
     $_SERVER['REQUEST_METHOD'] = 'GET';
     $_SERVER['REQUEST_URI'] = '/vaak/?view=status&object=' . rawurlencode($note) . '&from=local';

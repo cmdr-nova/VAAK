@@ -150,7 +150,7 @@ $outNote = ap_note_add_model_notice([
     'tag' => [['type' => 'Hashtag', 'name' => '#3d']],
     'attachment' => $as2,
 ], 'https://mkultra.monster/users/cmdr_nova/notes/abc');
-$outNotice = '<p><a href="https://mkultra.monster/users/cmdr_nova/notes/abc">View this post on mkultra.monster to see the 3D model</a></p>';
+$outNotice = '<p><a href="https://mkultra.monster/vaak/@cmdr_nova/abc">View this post on mkultra.monster to see the 3D model</a></p>';
 $check($outNote['content'] === '<p>my ship</p>' . $outNotice, 'outgoing model post gets the Wafrn notice');
 $check(end($outNote['tag']) === ['type' => '3DModelNotice', 'representation' => $outNotice], 'outgoing model post names the notice in a 3DModelNotice tag');
 $check(ap_as2_text_summary($outNote) === '<p>my ship</p>', 'VAAK strips its own notice on the way back in');
@@ -160,7 +160,10 @@ $plain = ap_note_add_model_notice(['content' => '<p>x</p>', 'attachment' => [['t
 $check($plain['content'] === '<p>x</p>' && !isset($plain['tag']), 'posts without a model are untouched');
 
 // Bluesky mirror: no model embed there, so the text links back to the VAAK post.
-$post = 'https://mkultra.monster/users/cmdr_nova/statuses/123';
+$post = 'https://mkultra.monster/vaak/@cmdr_nova/123';
+$check(ap_note_model_view_url('https://mkultra.monster/users/cmdr_nova/notes/123') === $post, 'model link uses the /vaak/@ permalink, not the old notes page');
+$check(ap_note_model_view_url('https://app.wafrn.net/fediverse/post/1') === 'https://app.wafrn.net/fediverse/post/1', 'non-local URLs are left alone');
+$check(ap_bsky_text_with_model_link('hi', 'https://mkultra.monster/users/cmdr_nova/notes/123') === "hi\n\nView the 3D model on VAAK: " . $post, 'bsky: note id becomes the permalink');
 $check(ap_bsky_media_rows_have_model([['mime' => 'model/gltf-binary', 'public_url' => 'https://m.example/a.glb']]), 'bsky: model row detected by mime');
 $check(ap_bsky_media_rows_have_model([['mime' => '', 'url' => 'https://m.example/a.GLB?x=1']]), 'bsky: model row detected by extension');
 $check(!ap_bsky_media_rows_have_model([['mime' => 'image/png', 'public_url' => 'https://m.example/a.png']]), 'bsky: image row is not a model');
@@ -170,6 +173,9 @@ $check(ap_bsky_text_with_model_link('see ' . $post, $post) === 'see ' . $post, '
 $check(ap_bsky_text_with_model_link('hi', '') === 'hi', 'bsky: no link without a post URL');
 $bskySrc = (string) file_get_contents($api . '/ap-bsky.php');
 $check(str_contains($bskySrc, 'ap_bsky_media_rows_have_model($mediaRows)'), 'bsky: crosspost appends the model link');
+
+// Guest local profile cards (PHP fallback of Rust profile_raw::raw_media).
+$check(str_contains($admin = (string) file_get_contents($api . '/ap-admin.php'), "|| admin_media_is_model(\$url, \$mt)\n                ) {"), 'guest profile cards keep 3D models');
 
 // Shell wiring.
 $admin = (string) file_get_contents($api . '/ap-admin.php');
