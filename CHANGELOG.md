@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.108.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.108.0) - 2026-12-08
+
+### ✨ Features
+* Show post actions on the parent post in feed threads by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/505
+* Keep your own posts out of Home ranking by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/506
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.107.0...v0.108.0
+
 ## [0.107.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.107.0) - 2026-12-08
 
 ### ✨ Features
