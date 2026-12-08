@@ -50,6 +50,7 @@ php_tests=(
   api/bin/mentions-axum-timeout-smoke.php
   api/bin/bsky-block-follow-smoke.php
   api/bin/masto-timeline-paging-smoke.php
+  api/bin/tl-stale-refresh-smoke.php
   api/bin/account-acct-key-error-smoke.php
   api/bin/avatar-refresh-smoke.php
   api/bin/post-media-warm-busy-smoke.php
