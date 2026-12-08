@@ -319,6 +319,43 @@ if ($view === 'remote_profile' && trim((string) ($_GET['actor'] ?? '')) === ''
     }
 }
 unset($_GET['vaak_profile_acct']);
+// /vaak/dms/@user@host and /vaak/feed|list/@creator/{rkey}: find peer / feed.
+if (($view === 'dms' || $view === 'bluesky') && empty($GLOBALS['vaak_guest_profile'])
+    && function_exists('ap_vaak_resolve_pretty_app_hints')) {
+    ap_vaak_resolve_pretty_app_hints((int) $vaakOwnerId);
+}
+// Hard loads of a DM thread or a Bluesky custom feed move to their short path.
+if (
+    ($view === 'dms' || $view === 'bluesky') && empty($GLOBALS['vaak_guest_profile'])
+    && !isset($_GET['partial']) && !isset($_GET['ajax'])
+    && strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'GET'
+    && function_exists('ap_vaak_pretty_feed_path')
+) {
+    $earlyAppPath = rtrim((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''), '/') ?: '/';
+    if ($earlyAppPath === '/vaak' || str_starts_with($earlyAppPath, '/vaak/index')) {
+        $earlyAppQ = $_GET;
+        unset($earlyAppQ['view'], $earlyAppQ['next_path']);
+        $earlyAppCanon = null;
+        if ($view === 'dms' && trim((string) ($_GET['peer'] ?? '')) !== '') {
+            unset($earlyAppQ['peer']);
+            // Only a plain thread open; New message, requests and the rest keep their query.
+            if ($earlyAppQ === []) {
+                $earlyAppCanon = ap_vaak_pretty_dm_path((string) $_GET['peer']);
+            }
+        } elseif ($view === 'bluesky' && str_starts_with(trim((string) ($_GET['feed'] ?? '')), 'at://')) {
+            unset($earlyAppQ['feed']);
+            $earlyAppCanon = ap_vaak_pretty_feed_path((string) $_GET['feed']);
+            if ($earlyAppCanon !== null && $earlyAppQ !== []) {
+                $earlyAppCanon .= '?' . http_build_query($earlyAppQ);
+            }
+        }
+        if ($earlyAppCanon !== null) {
+            header('Cache-Control: private, no-store');
+            header('Location: ' . $earlyAppCanon, true, 302);
+            exit;
+        }
+    }
+}
 // /vaak/@user@host/{id} and /vaak/@handle/{rkey}: find the post's object id.
 if ($view === 'status' && function_exists('ap_vaak_resolve_remote_status_hints')) {
     ap_vaak_resolve_remote_status_hints(empty($GLOBALS['vaak_guest_profile']));
@@ -27435,6 +27472,11 @@ if (isset($_GET['partial'], $_GET['shell'])
     header('Cache-Control: no-store');
     header('X-VAAK-View: bluesky');
     $shellFeed = trim((string) ($_GET['feed'] ?? 'following'));
+    $shellFeedHref = function_exists('ap_vaak_pretty_feed_path') ? ap_vaak_pretty_feed_path($shellFeed) : null;
+    if ($shellFeedHref !== null) {
+        // Soft-nav puts /vaak/feed/@creator/{rkey} in the address bar.
+        header('X-VAAK-View-Href: ' . $shellFeedHref);
+    }
     echo '<div class="topbar topbar-timeline"><h1>Home</h1><div class="topbar-actions">';
     echo admin_timeline_tabs_html('bluesky');
     echo '<a class="btn btn-ghost" href="?view=bluesky&amp;feed=' . h(rawurlencode($shellFeed !== '' ? $shellFeed : 'following'))
@@ -32315,7 +32357,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           $dmUnread = ap_dm_unread_count() + ($dmBskyOn ? ap_bsky_chat_unread_count((int) $vaakOwnerId) : 0);
           $dmThreadOpen = $dmPeer !== '' || $dmBskyConvoId !== '';
         ?>
-        <div class="dm-workspace<?= $dmThreadOpen ? ' is-peer-open' : '' ?><?= $dmComposeNew ? ' is-compose-open' : '' ?>" id="dm-workspace" data-dm-peer="<?= h($dmPeer) ?>" data-dm-bsky="<?= h($dmBskyConvoId) ?>" data-dm-bsky-on="<?= $dmBskyOn ? '1' : '0' ?>">
+        <div class="dm-workspace<?= $dmThreadOpen ? ' is-peer-open' : '' ?><?= $dmComposeNew ? ' is-compose-open' : '' ?>" id="dm-workspace" data-dm-peer="<?= h($dmPeer) ?>" data-dm-href="<?= h(($dmThreadOpen && !$dmComposeNew && $dmPeer !== '' && function_exists('ap_vaak_pretty_dm_path')) ? (string) ap_vaak_pretty_dm_path($dmPeer) : '') ?>" data-dm-bsky="<?= h($dmBskyConvoId) ?>" data-dm-bsky-on="<?= $dmBskyOn ? '1' : '0' ?>">
           <aside class="dm-sidebar" aria-label="Direct message conversations">
             <div class="dm-sidebar-head">
               <div class="dm-sidebar-title">Messages <span class="nav-badge dm-conversation-badge" id="dm-sidebar-unread"<?= $dmUnread > 0 ? '' : ' hidden' ?>><?= $dmUnread > 99 ? '99+' : (string) (int) $dmUnread ?></span></div>

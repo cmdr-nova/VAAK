@@ -37,13 +37,16 @@
           function dmUrl(href) {
             try {
               const u = new URL(href, window.location.href);
-              return u.origin === window.location.origin && u.searchParams.get('view') === 'dms' ? u : null;
+              if (u.origin !== window.location.origin) return null;
+              // /vaak/dms/@user@host is a thread's short path.
+              return (u.searchParams.get('view') === 'dms' || /^\/vaak\/dms\/@[^/]+\/?$/.test(u.pathname)) ? u : null;
             } catch (e) { return null; }
           }
           function workspaceHref(ws) {
             const b = ws.getAttribute('data-dm-bsky') || '';
             const p = ws.getAttribute('data-dm-peer') || '';
             const u = new URL(window.location.href);
+            u.pathname = '/vaak/';
             u.search = '?view=dms' + (b ? '&bsky=' + encodeURIComponent(b) : (p ? '&peer=' + encodeURIComponent(p) : ''));
             return u.href;
           }
@@ -52,7 +55,8 @@
             const next = doc.getElementById('dm-workspace');
             const live = document.getElementById('dm-workspace');
             if (!next || !live) return false;
-            const target = href || workspaceHref(next);
+            // The server names a plain thread's short path (/vaak/dms/@user@host).
+            const target = next.getAttribute('data-dm-href') || href || workspaceHref(next);
             window.vaakDmTeardown();
             live.replaceWith(document.adoptNode(next));
             doc.querySelectorAll('.flash').forEach(function (flash) {

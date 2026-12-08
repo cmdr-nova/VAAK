@@ -725,3 +725,150 @@ function ap_vaak_remote_status_pretty_path(string $objectUrl, array $query = [])
     }
     return $q === [] ? $path : ($path . '?' . http_build_query($q));
 }
+
+/*
+ * Short paths for Bluesky feeds and DM threads.
+ *
+ *   /vaak/feed/@creator/{rkey}   ?view=bluesky&feed=at://{did}/app.bsky.feed.generator/{rkey}
+ *   /vaak/list/@creator/{rkey}   ?view=bluesky&feed=at://{did}/app.bsky.graph.list/{rkey}
+ *   /vaak/dms/@user@host         ?view=dms&peer={actor id} (and /vaak/dms/@key for local)
+ *
+ * Caddy (one handle block, see docs/DEPLOY.md):
+ *   @vaak_pretty_app path_regexp vaakapp ^/vaak/(dms|feed|list)/@([A-Za-z0-9_.:@-]+)(?:/([A-Za-z0-9_.~:-]+))?/?$
+ *   rewrite * /vaak/index.php?vaak_app_kind={re.vaakapp.1}&vaak_app_ref={re.vaakapp.2}&vaak_app_id={re.vaakapp.3}&{query}
+ */
+
+/** @return array{kind:string,ref:string,id:string}|null */
+function ap_vaak_pretty_app_from_request(): ?array
+{
+    $kind = $_GET['vaak_app_kind'] ?? null;
+    if (is_string($kind) && $kind !== '') {
+        $ref = (string) ($_GET['vaak_app_ref'] ?? '');
+        $id = (string) ($_GET['vaak_app_id'] ?? '');
+    } else {
+        $path = rawurldecode((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''));
+        if (!preg_match('#^/vaak/(dms|feed|list)/@([^/]+)(?:/([^/]+))?/?$#', $path, $m)) {
+            return null;
+        }
+        [$kind, $ref, $id] = [$m[1], $m[2], $m[3] ?? ''];
+    }
+    if (!in_array($kind, ['dms', 'feed', 'list'], true) || !preg_match('/^[A-Za-z0-9_.:@\-]{1,300}$/', $ref)) {
+        return null;
+    }
+    if ($kind === 'dms' ? $id !== '' : !preg_match('/^[A-Za-z0-9_.~:\-]{1,128}$/', $id)) {
+        return null;
+    }
+    return ['kind' => $kind, 'ref' => $ref, 'id' => $id];
+}
+
+/**
+ * Turn /vaak/feed|list|dms/@… into the app's query before it boots.
+ * Lookups that need the database happen in ap-admin.php. Does not return
+ * when it redirects or refuses.
+ */
+function ap_vaak_apply_pretty_app_request(): void
+{
+    $short = ap_vaak_pretty_app_from_request();
+    unset($_GET['vaak_app_kind'], $_GET['vaak_app_ref'], $_GET['vaak_app_id']);
+    if ($short === null) {
+        return;
+    }
+    $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    $isRead = $method === 'GET' || $method === 'HEAD';
+    $want = $short['kind'] === 'dms' ? 'dms' : 'bluesky';
+    $explicit = strtolower(preg_replace('/[^a-z_]/', '', (string) ($_GET['view'] ?? '')) ?? '');
+    if ($explicit !== '' && $explicit !== $want) {
+        if ($isRead) {
+            $location = '/vaak/';
+            if ($_GET !== []) {
+                $location .= '?' . http_build_query($_GET);
+            }
+            header('Cache-Control: private, no-store');
+            header('Location: ' . $location, true, 302);
+            exit;
+        }
+        return;
+    }
+    $_GET['view'] = $want;
+    $target = ap_vaak_profile_ref_target($short['ref']);
+    $ok = false;
+    if ($want === 'dms') {
+        if (trim((string) ($_GET['peer'] ?? '')) !== '' || trim((string) ($_GET['bsky'] ?? '')) !== '') {
+            $ok = true;
+        } elseif ($target !== null && $target['kind'] === 'local') {
+            $_GET['peer'] = 'https://mkultra.monster/users/' . $target['key'];
+            $ok = true;
+        } elseif ($target !== null && $target['kind'] === 'acct') {
+            $_GET['vaak_dm_acct'] = $target['acct'];
+            $ok = true;
+        }
+    } else {
+        if (trim((string) ($_GET['feed'] ?? '')) !== '') {
+            $ok = true;
+        } elseif ($target !== null && $target['kind'] === 'bsky') {
+            $_GET['vaak_feed_ref'] = $target['ref'];
+            $_GET['vaak_feed_rkey'] = $short['id'];
+            $_GET['vaak_feed_list'] = $short['kind'] === 'list' ? '1' : '0';
+            $ok = true;
+        }
+    }
+    if (!$ok && $isRead) {
+        http_response_code(404);
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo 'Not found';
+        exit;
+    }
+    if ($isRead && trim((string) ($_GET['next_path'] ?? '')) === '') {
+        $_GET['next_path'] = '/vaak/' . $short['kind'] . '/@' . $short['ref'] . ($short['id'] !== '' ? '/' . $short['id'] : '');
+    }
+}
+
+/** Fill ?peer= / ?feed= from the hints above. Signed-in app only. */
+function ap_vaak_resolve_pretty_app_hints(int $ownerUserId): void
+{
+    $acct = (string) ($_GET['vaak_dm_acct'] ?? '');
+    $feedRef = (string) ($_GET['vaak_feed_ref'] ?? '');
+    $rkey = (string) ($_GET['vaak_feed_rkey'] ?? '');
+    $isList = ($_GET['vaak_feed_list'] ?? '') === '1';
+    unset($_GET['vaak_dm_acct'], $_GET['vaak_feed_ref'], $_GET['vaak_feed_rkey'], $_GET['vaak_feed_list']);
+    if ($acct !== '' && trim((string) ($_GET['peer'] ?? '')) === '') {
+        $peer = ap_vaak_remote_profile_actor_for_acct($acct, true);
+        if ($peer !== null) {
+            $_GET['peer'] = $peer;
+        }
+    }
+    if ($feedRef !== '' && $rkey !== '' && trim((string) ($_GET['feed'] ?? '')) === '') {
+        $did = str_starts_with($feedRef, 'did:') ? $feedRef : ap_vaak_bsky_did_for_handle($feedRef);
+        if ($did === null && function_exists('ap_bsky_resolve_handle_did')) {
+            $did = ap_bsky_resolve_handle_did($feedRef, $ownerUserId);
+        }
+        if (is_string($did) && str_starts_with($did, 'did:')) {
+            $_GET['feed'] = 'at://' . $did . '/' . ($isList ? 'app.bsky.graph.list' : 'app.bsky.feed.generator') . '/' . $rkey;
+        }
+    }
+}
+
+/** Address-bar path for a Bluesky custom feed or list, or null. */
+function ap_vaak_pretty_feed_path(string $feed): ?string
+{
+    if (!preg_match('#^at://(did:[a-z]+:[A-Za-z0-9._:\-]+)/app\.bsky\.(feed\.generator|graph\.list)/([A-Za-z0-9_.~:\-]{1,128})$#', trim($feed), $m)) {
+        return null;
+    }
+    $ref = ap_vaak_bsky_handle_for_did($m[1]) ?? $m[1];
+    return '/vaak/' . ($m[2] === 'graph.list' ? 'list' : 'feed') . '/@' . $ref . '/' . $m[3];
+}
+
+/** Address-bar path for a DM thread with an ActivityPub or local peer, or null. */
+function ap_vaak_pretty_dm_path(string $peer): ?string
+{
+    $peer = rtrim(trim($peer), '/');
+    if (preg_match('#^https://mkultra\.monster/users/([A-Za-z0-9_]+)$#', $peer, $m)) {
+        return '/vaak/dms/@' . strtolower($m[1]);
+    }
+    $ref = ap_vaak_remote_profile_ref_for_actor($peer);
+    if ($ref === null || !str_contains($ref, '@')) {
+        return null;
+    }
+    return '/vaak/dms/@' . $ref;
+}
