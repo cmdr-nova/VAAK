@@ -15302,6 +15302,40 @@ function ap_bsky_crosspost_status(
     }
 }
 
+/** True when any VAAK media row is a glTF/GLB 3D model. */
+function ap_bsky_media_rows_have_model(array $mediaRows): bool
+{
+    foreach ($mediaRows as $m) {
+        if (!is_array($m)) {
+            continue;
+        }
+        $mime = strtolower((string) ($m['mime'] ?? $m['content_type'] ?? ''));
+        if ($mime === 'model/gltf-binary' || $mime === 'model/gltf+json') {
+            return true;
+        }
+        $url = (string) ($m['public_url'] ?? $m['url'] ?? $m['remote_url'] ?? '');
+        $path = strtolower((string) (parse_url($url, PHP_URL_PATH) ?? ''));
+        if (str_ends_with($path, '.glb') || str_ends_with($path, '.gltf')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Bluesky mirror text for a post with a 3D model: appends a link to the VAAK
+ * post, where the model viewer is. Unchanged without an https post URL or
+ * when the link is already there.
+ */
+function ap_bsky_text_with_model_link(string $plainText, string $postUrl): string
+{
+    if (!str_starts_with($postUrl, 'https://') || str_contains($plainText, $postUrl)) {
+        return $plainText;
+    }
+    $line = 'View the 3D model on VAAK: ' . $postUrl;
+    return $plainText !== '' ? ($plainText . "\n\n" . $line) : $line;
+}
+
 /**
  * @param array<string,mixed> $row bsky_sessions row
  * @return array{ok:bool,skipped?:bool,error?:string,uri?:string,cid?:string,uris?:list<string>,cids?:list<string>,posts?:int,deferred?:bool}
@@ -15578,6 +15612,11 @@ function ap_bsky_crosspost_status_inner(
                 }
             }
         }
+    }
+
+    // Bluesky has no 3D model embed: point readers at the VAAK post instead.
+    if (isset($mediaRows) && is_array($mediaRows) && ap_bsky_media_rows_have_model($mediaRows)) {
+        $plainText = ap_bsky_text_with_model_link($plainText, is_string($fediverseId) ? $fediverseId : '');
     }
 
     if ($plainText === '' && $images === [] && $videoEmbed === null) {

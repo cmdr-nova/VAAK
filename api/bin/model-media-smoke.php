@@ -46,6 +46,7 @@ reference_load($api . '/ap-admin.php', [
 
 reference_load($api . '/ap-inbox.php', ['ap_as2_strip_model_notice', 'ap_as2_text_summary']);
 reference_load($api . '/ap-masto-entities.php', ['ap_masto_event_needs_model_backfill']);
+reference_load($api . '/ap-bsky.php', ['ap_bsky_media_rows_have_model', 'ap_bsky_text_with_model_link']);
 
 /** Smallest valid glTF 2.0 binary: header + one JSON chunk. */
 function model_smoke_glb(): string
@@ -157,6 +158,18 @@ $again = ap_note_add_model_notice($outNote, 'https://mkultra.monster/users/cmdr_
 $check($again === $outNote, 'adding the notice twice changes nothing');
 $plain = ap_note_add_model_notice(['content' => '<p>x</p>', 'attachment' => [['type' => 'Image', 'mediaType' => 'image/webp', 'url' => 'https://m.example/a.webp']]], 'https://mkultra.monster/users/a/notes/b');
 $check($plain['content'] === '<p>x</p>' && !isset($plain['tag']), 'posts without a model are untouched');
+
+// Bluesky mirror: no model embed there, so the text links back to the VAAK post.
+$post = 'https://mkultra.monster/users/cmdr_nova/statuses/123';
+$check(ap_bsky_media_rows_have_model([['mime' => 'model/gltf-binary', 'public_url' => 'https://m.example/a.glb']]), 'bsky: model row detected by mime');
+$check(ap_bsky_media_rows_have_model([['mime' => '', 'url' => 'https://m.example/a.GLB?x=1']]), 'bsky: model row detected by extension');
+$check(!ap_bsky_media_rows_have_model([['mime' => 'image/png', 'public_url' => 'https://m.example/a.png']]), 'bsky: image row is not a model');
+$check(ap_bsky_text_with_model_link('hello', $post) === "hello\n\nView the 3D model on VAAK: " . $post, 'bsky: link appended after text');
+$check(ap_bsky_text_with_model_link('', $post) === 'View the 3D model on VAAK: ' . $post, 'bsky: model-only post becomes the link');
+$check(ap_bsky_text_with_model_link('see ' . $post, $post) === 'see ' . $post, 'bsky: link not doubled');
+$check(ap_bsky_text_with_model_link('hi', '') === 'hi', 'bsky: no link without a post URL');
+$bskySrc = (string) file_get_contents($api . '/ap-bsky.php');
+$check(str_contains($bskySrc, 'ap_bsky_media_rows_have_model($mediaRows)'), 'bsky: crosspost appends the model link');
 
 // Shell wiring.
 $admin = (string) file_get_contents($api . '/ap-admin.php');
