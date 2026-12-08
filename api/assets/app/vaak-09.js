@@ -309,8 +309,6 @@
         if (hasMore && stillOnMentions()) recheckSentinel(io, sentinel);
       }
     }
-    // A restored (parked) column may have missed arrivals while away.
-    if (!initialPending) refreshNewest();
     loadInitial();
     io = new IntersectionObserver(async (entries) => {
       if (!stillOnMentions()) return;
