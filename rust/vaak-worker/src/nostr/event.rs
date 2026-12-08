@@ -191,8 +191,10 @@ pub fn parse_profile(content: &str) -> Profile {
     let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
     let display = if get("display_name").trim().is_empty() { get("displayName") } else { get("display_name") };
     let picture = get("picture").trim();
+    // Some clients write only `username` (or `displayName`, above).
+    let name = if get("name").trim().is_empty() { get("username") } else { get("name") };
     Profile {
-        name: clip(get("name"), 80),
+        name: clip(name, 80),
         display_name: clip(display, 80),
         picture: if picture.starts_with("https://") && picture.len() <= 500 && !picture.contains(char::is_whitespace) {
             picture.to_string()
@@ -329,5 +331,7 @@ pub(crate) mod tests {
         assert_eq!(p.zap_url, "");
         let p = parse_profile(r#"{"name":"n","lud16":"nova@getalby.com"}"#);
         assert_eq!(p.zap_url, "https://getalby.com/.well-known/lnurlp/nova");
+        assert_eq!(parse_profile(r#"{"username":"yotsu"}"#).name, "yotsu");
+        assert_eq!(parse_profile(r#"{"name":"a","username":"b"}"#).name, "a");
     }
 }
