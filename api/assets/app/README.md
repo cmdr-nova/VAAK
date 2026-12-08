@@ -6,6 +6,9 @@ could not cache or precompile. Now the shell links them with
 `admin_static_asset_url('app/<file>')`, which adds a content-hash `?v=`, so a
 changed file is fetched once and everything else comes from the browser cache.
 
+- `vaak-24.js` (background saves) is new code, not a moved block: form POSTs
+  run in the background with retries instead of the "Saving…" pill. Server
+  side is `api/ap-bg-saves.php`.
 - Edit the code here, not in `ap-admin.php`. Files load in the same order the
   inline blocks ran (`vaak-01.js` ... `vaak-23.js`), as classic scripts, so
   globals shared between them still work.

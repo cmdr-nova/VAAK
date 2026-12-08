@@ -250,6 +250,8 @@
         padding: 0 .35rem !important;
         font-size: .68rem !important;
       }
+      .rail-left .nav-badge.nav-badge-alert { margin-left: .3rem !important; }
+      .rail-left #notif-badge[hidden] + .nav-badge-alert { margin-left: auto !important; }
 
       .nav {
         display: flex;
@@ -388,11 +390,20 @@
       letter-spacing: 0;
     }
     .nav-badge[hidden] { display: none !important; }
+    /* A background save that failed five times (vaak-24.js). */
+    .nav-badge.nav-badge-alert { background: var(--danger); color: #1a0505; margin-left: .3rem; }
+    #notif-badge[hidden] + .nav-badge-alert { margin-left: auto; }
+    .bg-fail-list { display: grid; gap: .6rem; margin: 0 0 1rem; }
+    .bg-fail-list .bg-fail { border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); border-radius: 12px; padding: .75rem .9rem; }
+    .bg-fail-list .bg-fail-text { font-weight: 600; }
+    .bg-fail-list .meta { margin-top: .25rem; }
+    .bg-fail-list .tweet-actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .6rem; }
     @media (max-width: 1100px) {
       .nav-badge {
         position: absolute; top: .2rem; right: .15rem; margin-left: 0;
         min-width: .9rem; height: .9rem; padding: 0 .22rem; font-size: .58rem;
       }
+      .nav-badge.nav-badge-alert, #notif-badge[hidden] + .nav-badge-alert { right: auto; left: .15rem; margin-left: 0; }
     }
     .cw-gate {
       margin: .35rem 0 .55rem;
@@ -3547,6 +3558,7 @@
         right: .2rem;
         margin-left: 0 !important;
       }
+      .rail-left .nav-badge.nav-badge-alert { right: auto; left: .2rem; }
       .brand { position: relative; z-index: 2; padding: .7rem .2rem .5rem; }
       .brand-avatar { width: 40px; height: 40px; margin: .3rem auto .1rem; }
       .brand-signed-in,

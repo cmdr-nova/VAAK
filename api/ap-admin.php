@@ -1114,6 +1114,18 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             session_write_close();
         }
     }
+    // Background saves (vaak-24.js): failure notices for Notifications, and a
+    // claim per job so a retry never runs the same action twice.
+    if ($action === 'bg_failure_add' || $action === 'bg_failure_dismiss' || $action === 'bg_failure_list') {
+        require_once __DIR__ . '/ap-bg-saves.php';
+        vaak_bg_failure_action($action, (int) admin_owner_user_id(), $_POST);
+    }
+    if ($action !== '' && isset($_POST['bg_job']) && is_string($_POST['bg_job'])) {
+        require_once __DIR__ . '/ap-bg-saves.php';
+        if (!in_array($action, vaak_bg_excluded_actions(), true)) {
+            vaak_bg_job_claim((int) admin_owner_user_id(), $_POST['bg_job']);
+        }
+    }
     // Nostr like/reply/follow from Home cards: JSON in and out, signed by the
     // browser's signer extension (ap_nostr_action, nostr/act.rs).
     $nostrModeration = in_array($action, ['nostr_hide', 'nostr_unhide', 'nostr_block', 'nostr_unblock'], true);
@@ -31088,6 +31100,12 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       <a class="<?= $view === 'mentions' ? 'active' : '' ?>" href="/vaak/?view=mentions" id="nav-notifications" data-vaak-soft-nav="mentions">
         <span class="ico">＠</span><span class="label">Notifications</span>
         <span class="nav-badge" id="notif-badge"<?= $notifUnreadNav > 0 ? '' : ' hidden' ?>><?= h($notifBadgeLabel) ?></span>
+        <?php
+          // Background saves that failed five times (vaak-24.js, ap-bg-saves.php).
+          require_once __DIR__ . '/ap-bg-saves.php';
+          $bgFailedNav = vaak_bg_failure_count((int) $vaakOwnerId);
+        ?>
+        <span class="nav-badge nav-badge-alert" id="notif-bgfail-badge" title="A change could not be saved" aria-label="<?= (int) $bgFailedNav ?> changes could not be saved"<?= $bgFailedNav > 0 ? '' : ' hidden' ?>>!</span>
       </a>
       <?php
         $asksUnreadNav = 0;
@@ -40172,6 +40190,8 @@ $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
 <!-- Fediverse favourites scroll: window.vaakBootFavouritesFedi -->
 <script src="<?= h(admin_static_asset_url('app/vaak-22.js')) ?>"></script>
 <script src="<?= h(admin_static_asset_url('app/vaak-23.js')) ?>"></script>
+<!-- Background saves with retry + failure notices: window.vaakBgSave -->
+<script src="<?= h(admin_static_asset_url('app/vaak-24.js')) ?>"></script>
 <script>
 // Desktop: the body never scrolls above the phone breakpoint (.feed is the
 // scroller), so a wheel over the empty page margins did nothing. Forward it
