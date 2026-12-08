@@ -731,7 +731,33 @@ function check(ok, label) {
   ownPend.newBtn().click();
   check(ownPend.items.querySelectorAll('[data-status-id="901"]').length === 1 && ownPend.items.querySelectorAll('[data-status-id="902"]').length === 1, 'tapping the bar afterwards does not paint the own post twice');
 
-  // No card (not this account's post, a reply, a DM): the caller falls back.
+  // A reply to your own post comes back as a thread card that carries the parent.
+  const selfReply = boot('home');
+  selfReply.items.innerHTML = '<article class="tweet" data-status-id="950" data-note-id="https://mkultra.monster/users/valerie/notes/root" data-sort="1000"></article>'
+    + '<article class="tweet" data-status-id="940" data-note-id="https://mkultra.monster/users/friend/notes/z" data-sort="990"></article>';
+  await selfReply.advance(5000);
+  selfReply.newer()[0].pending.resolve(selfReply.response('', 1000));
+  await selfReply.flush();
+  const threadCard = '<article class="tweet tweet-thread">'
+    + '<div class="tweet-thread-seg tweet-thread-seg--ancestor" data-note-id="https://mkultra.monster/users/valerie/notes/root"></div>'
+    + '<div class="tweet-thread-rail"></div>'
+    + '<div class="tweet-thread-seg tweet-thread-seg--tip" data-note-id="https://mkultra.monster/users/valerie/notes/reply"></div></article>';
+  const replyInsert = selfReply.win.novaInsertOwnPost('https://mkultra.monster/users/valerie/notes/reply');
+  await selfReply.flush();
+  selfReply.calls.at(-1).pending.resolve(selfReply.response('', 0, { body: threadCard }));
+  check(await replyInsert === true, 'a self-reply insert reports success');
+  const top = selfReply.items.children[0];
+  check(top && top.classList.contains('tweet-thread'), 'the self-reply lands at the top as its thread card');
+  check(!selfReply.items.querySelector('[data-status-id="950"]') && selfReply.items.querySelectorAll('[data-status-id="940"]').length === 1, 'the standalone parent card is replaced, other posts stay');
+  check(selfReply.newBtn().hidden === true, 'the self-reply does not raise the new-posts bar');
+  const replyPoll = selfReply.win.novaPollTimeline();
+  await selfReply.flush();
+  selfReply.newer().at(-1).pending.resolve(selfReply.response('', 1791167301, { body: threadCard }));
+  await replyPoll;
+  await selfReply.flush();
+  check(selfReply.newBtn().hidden === true && selfReply.items.children.filter((c) => c.classList.contains('tweet-thread')).length === 1, 'the poll copy of the thread card is not painted again');
+
+  // No card (not this account's post, a reply to someone else, a DM): the caller falls back.
   const ownMiss = boot('home');
   await ownMiss.advance(5000);
   ownMiss.newer()[0].pending.resolve(ownMiss.response('', 1000));

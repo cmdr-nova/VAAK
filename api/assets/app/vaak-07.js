@@ -1840,6 +1840,10 @@
     if (!fresh.length) return true;
     const out = document.createElement('div');
     fresh.forEach((el) => out.appendChild(el));
+    // A self-reply comes back as a thread card that carries its parent.
+    // Take the parent's standalone card (or its older thread card) off the
+    // list so the post is not shown twice.
+    reconcileThreadAncestors(out);
     const html = out.innerHTML;
     const prevHeight = sc.height();
     const prevTop = sc.top();

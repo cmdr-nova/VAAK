@@ -2716,7 +2716,14 @@
       });
       if (followup === 'stay') {
         // Reply, queued post, or a thread fragment that does not belong here.
-        // Leave the list, scroll position, and expanded rows alone.
+        // Leave the list, scroll position, and expanded rows alone. One
+        // exception: a reply to your own post sent from Home shows up at once
+        // as its thread card (parent + reply). The server answers 204 for a
+        // reply to anyone else, and nothing else on the page changes.
+        if (submittedIsReply && data.note_id && !document.querySelector('.status-back')
+            && typeof window.novaInsertOwnPost === 'function') {
+          Promise.resolve(window.novaInsertOwnPost(String(data.note_id))).catch(() => {});
+        }
         return;
       }
       if (followup === 'hydrate-thread') {

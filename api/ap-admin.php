@@ -27912,8 +27912,8 @@ if ($isPartial && in_array($view, ['home', 'feed', 'local'], true)) {
     // One just-published post of the signed-in account, painted alone so the
     // composer can put it on Home at once. One primary-key read: no head
     // query, no Bluesky decode, no wait on federation or mirroring (those are
-    // already queued). Anything that is not this account's own top-level post
-    // answers 204 and the client keeps its usual head refresh.
+    // already queued). Anything that is not this account's own post (or a
+    // reply to someone else) answers 204 and the client keeps its usual path.
     if ($view === 'home' && isset($_GET['own_post'])) {
         header('Cache-Control: private, no-store');
         $ownPostId = rtrim(trim((string) $_GET['own_post']), '/');
@@ -27934,8 +27934,11 @@ if ($isPartial && in_array($view, ['home', 'feed', 'local'], true)) {
             'sort' => strtotime((string) ($ownPostRow['published'] ?? '')) ?: 0,
             'row' => $ownPostRow,
         ] : null;
+        // A reply qualifies only when it threads under this account's own
+        // post; the shared card then paints parent + reply as one thread card.
+        $ownPostParent = is_array($ownPostRow) ? rtrim(trim((string) ($ownPostRow['in_reply_to'] ?? '')), '/') : '';
         if ($ownPostItem === null
-            || trim((string) ($ownPostRow['in_reply_to'] ?? '')) !== ''
+            || ($ownPostParent !== '' && !str_starts_with($ownPostParent, $ownPostActor . '/notes/'))
             || ap_normalize_visibility($ownPostRow['visibility'] ?? 'public') === 'direct'
             || admin_timeline_item_muted_by_words($ownPostItem)) {
             http_response_code(204);
