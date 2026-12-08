@@ -458,8 +458,12 @@ async fn worker_main() -> Result<()> {
             ranked::run(&cfg, owner, since_secs, limit).await?;
         }
         Command::MlTrain { owner_id } => {
-            let owner = if owner_id > 0 { owner_id } else { cfg.default_owner_id };
-            ml_ranker::run(&cfg, owner).await?;
+            // 0 = every active local account with recent signals.
+            if owner_id > 0 {
+                ml_ranker::run(&cfg, owner_id).await?;
+            } else {
+                ml_ranker::run_all(&cfg).await?;
+            }
         }
         Command::MlCompare { owner_id, limit } => {
             let owner = if owner_id > 0 { owner_id } else { cfg.default_owner_id };

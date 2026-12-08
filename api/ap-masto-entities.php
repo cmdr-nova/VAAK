@@ -390,7 +390,7 @@ function ap_masto_local_statuses_count(string $actorKey): int
     if (isset($memo[$actorKey])) {
         return $memo[$actorKey];
     }
-    $cacheKey = 'vaak:masto:statuses_count:v1:' . sha1($actorKey);
+    $cacheKey = 'vaak:masto:statuses_count:v2:' . sha1($actorKey);
     if (function_exists('ap_redis_json_get')) {
         $hit = ap_redis_json_get($cacheKey);
         if (is_array($hit) && isset($hit['n']) && is_int($hit['n'])) {
@@ -399,8 +399,10 @@ function ap_masto_local_statuses_count(string $actorKey): int
     }
     if ($actorKey === 'cmdr_nova') {
         $n = ap_public_post_count();
-    } elseif (function_exists('ap_outbox_count_capped')) {
-        $n = ap_outbox_count_capped($actorKey, 200);
+    } elseif (function_exists('ap_outbox_count_for_actor')) {
+        // Real public post count, same as the profile badge. It used to stop
+        // at 200 for every account except cmdr_nova.
+        $n = ap_outbox_count_for_actor($actorKey);
     } else {
         $n = function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0;
     }

@@ -2757,7 +2757,7 @@ $vaakAdminOnlyActions = [
         if (!empty($fan['ok'])) {
             $notice = 'Profile Update pushed (no movedTo). Delivered to ' . (int) ($fan['delivered'] ?? 0)
                 . ' inbox(es)' . (!empty($fan['queued']) ? ', ' . (int) $fan['queued'] . ' more queued' : '') . ' — followers'
-                . ($vaakActorKey === 'cmdr_nova' ? ' + known remote shared inboxes' : '')
+                . ' + known remote shared inboxes'
                 . '. Remotes that still show “moved” should clear after they process the Update or re-fetch the actor.';
         } else {
             $error = $fan['error'] ?? 'Profile re-push failed.';
@@ -34343,7 +34343,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           <input type="hidden" name="action" value="repush_profile">
           <div class="meta" style="margin-bottom:.75rem">
             <b style="color:var(--primary)">Re-push profile Update</b><br>
-            Fans out a fresh actor document for <code>@<?= h($vaakActorKey) ?></code> to your followers<?= $vaakActorKey === 'cmdr_nova' ? ' and known shared inboxes' : '' ?>.
+            Fans out a fresh actor document for <code>@<?= h($vaakActorKey) ?></code> to your followers and known shared inboxes.
             <?php
               $activeMove = function_exists('ap_move_active_target') ? ap_move_active_target(vaak_actor_key()) : null;
             ?>

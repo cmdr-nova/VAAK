@@ -303,10 +303,9 @@ fn local_account(actor_or_note: &str, facts: &PageFacts, owner: &OwnerView) -> V
     let fields = profile.map(notification_profile_fields).unwrap_or_default();
     let followers = facts.followers.get(&actor).copied().unwrap_or(0);
     let following = facts.following.get(&actor).copied().unwrap_or(0);
-    // PHP counts at most 200 outbox notes for every local account except
-    // cmdr_nova, whose public-post total also reads a static file. The page
-    // uses the grouped outbox count and stops at 200 so that file stays unread.
-    let statuses = facts.statuses_count.get(&actor).copied().unwrap_or(0).min(200);
+    // Public post count, the same number as the profile badge, for every
+    // local account (no 200 cap).
+    let statuses = facts.statuses_count.get(&actor).copied().unwrap_or(0);
     json!({
         "id": account_id_for_key(&key, user),
         "username": username,
@@ -1870,7 +1869,7 @@ async fn load_counts(db: &Client, actors: &[String], facts: &mut PageFacts) {
     }
     for row in quiet(
         db,
-        "SELECT rtrim(split_part(id, '/notes/', 1), '/'), COUNT(*)::bigint FROM outbox_notes WHERE rtrim(split_part(id, '/notes/', 1), '/') = ANY($1) GROUP BY 1",
+        "SELECT rtrim(split_part(id, '/notes/', 1), '/'), COUNT(*)::bigint FROM outbox_notes WHERE rtrim(split_part(id, '/notes/', 1), '/') = ANY($1) AND COALESCE(visibility, 'public') = 'public' GROUP BY 1",
         &[&actors],
     )
     .await
