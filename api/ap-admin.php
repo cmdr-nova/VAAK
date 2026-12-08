@@ -831,6 +831,12 @@ if (
         echo json_encode(['ok' => false, 'error' => 'Session expired — refresh and try again.'], JSON_UNESCAPED_SLASHES);
         exit;
     }
+    // The vision call can take many seconds and never writes the session.
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
     $dataUrl = '';
     $mime = 'image/jpeg';
     if (!empty($_FILES['image']['tmp_name']) && is_uploaded_file((string) $_FILES['image']['tmp_name'])) {
@@ -1087,6 +1093,26 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         }
         $error = $csrfError;
         $action = '';
+    }
+    // Most POST actions only read the session (who is signed in, the CSRF
+    // token). Holding PHP's session file lock through a slow one (avatar
+    // resolve, hover lookups, likes, follows, posting) made every other
+    // request from the same browser wait in session_start: a Settings or
+    // Admin click queued behind a 20 s background POST. Release the lock now
+    // unless the action writes the session (account switching, password,
+    // two-factor, account delete, Phyrian flash on Mentions).
+    $vaakSessionWriteActions = [
+        'switch_account_add', 'switch_account', 'switch_account_remove',
+        'set_app_password', 'change_password',
+        '2fa_begin_setup', '2fa_confirm_setup', '2fa_disable', 'delete_account',
+        'phyrian_accept', 'phyrian_deny',
+    ];
+    if ($action !== '' && !in_array($action, $vaakSessionWriteActions, true)) {
+        if (function_exists('ap_auth_session_write_close')) {
+            ap_auth_session_write_close();
+        } elseif (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
     }
     // Nostr like/reply/follow from Home cards: JSON in and out, signed by the
     // browser's signer extension (ap_nostr_action, nostr/act.rs).
@@ -6008,7 +6034,9 @@ function admin_favourite_fedi_fragment(int $ownerUserId, int $offset = 0, int $l
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'favourites_nostr') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     if (!function_exists('ap_nostr_favourites_tab_visible') || !ap_nostr_favourites_tab_visible((int) $vaakOwnerId, !empty($vaakIsAdmin))) {
@@ -6910,7 +6938,9 @@ function admin_follow_page_fragment(string $view, int $ownerUserId, string $acto
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_page') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $frag = admin_bookmark_mixed_fragment(
@@ -6929,7 +6959,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_page') {
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'search_page') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $searchFrag = admin_search_page_fragment(
@@ -6949,7 +6981,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'search_page') {
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_fedi') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $frag = admin_bookmark_network_fragment(
@@ -6968,7 +7002,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_fedi') {
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_bsky') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $frag = admin_bookmark_network_fragment(
@@ -6987,7 +7023,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_bsky') {
 if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['followers_page', 'following_page'], true)) {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $which = (string) $_GET['ajax'] === 'following_page' ? 'following' : 'followers';
@@ -7011,7 +7049,9 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['followers_page', 
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'favourites_bsky') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     [$offset, $limit] = admin_library_page_bounds((int) ($_GET['offset'] ?? 0), (int) ($_GET['limit'] ?? 20));
@@ -7964,7 +8004,11 @@ function admin_trends_sidebar_html(string $viewForTrends, bool $allowStale = tru
     try {
         $viewer = function_exists('ap_auth_current_user') ? ap_auth_current_user() : null;
     } finally {
-        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        if (function_exists('ap_auth_session_write_close')) {
+            ap_auth_session_write_close();
+        } elseif (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
     }
     $viewerId = is_array($viewer) ? (int) ($viewer['id'] ?? 0) : 0;
     // Global raw trend data remains cached; HTML must be authorized anew each request.
@@ -7987,7 +8031,11 @@ function admin_trends_sidebar_html(string $viewForTrends, bool $allowStale = tru
     try {
         $currentViewer = function_exists('ap_auth_current_user') ? ap_auth_current_user() : null;
     } finally {
-        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        if (function_exists('ap_auth_session_write_close')) {
+            ap_auth_session_write_close();
+        } elseif (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
     }
     if ((int) ($currentViewer['id'] ?? 0) !== $viewerId) return '';
     if (!admin_trends_display_state($currentViewer)['enabled']) { $meta = ['disabled' => true]; return ''; }

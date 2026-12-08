@@ -8,7 +8,7 @@ function ap_auth_session_save_path():string{return getenv('TREND_SESSION_DIR');}
 function ap_auth_cookie_params():array{return ['lifetime'=>AP_AUTH_SESSION_TTL,'path'=>'/','secure'=>false,'httponly'=>true,'samesite'=>'Lax'];}
 function ap_auth_emit_session_cookie():void{} // CLI has no browser cookie transport.
 function ap_db():PDO{return $GLOBALS['db'];}
-reference_load(dirname(__DIR__).'/ap-auth.php',['ap_auth_start_session','ap_auth_touch_session_cookie','ap_auth_current_user','ap_auth_user_by_id']);
+reference_load(dirname(__DIR__).'/ap-auth.php',['ap_auth_session_write_close','ap_auth_start_session','ap_auth_touch_session_cookie','ap_auth_current_user','ap_auth_user_by_id']);
 $db=new PDO('sqlite::memory:'); $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE,PDO::FETCH_ASSOC);
 $db->exec('CREATE TABLE ap_users(id INTEGER,disabled_at TEXT); INSERT INTO ap_users VALUES(201,NULL),(202,NULL)');
 session_id('trends-session-regression');

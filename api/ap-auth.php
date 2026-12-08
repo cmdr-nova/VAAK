@@ -124,12 +124,37 @@ function ap_auth_session_save_path(): string
     return $path;
 }
 
-function ap_auth_start_session(): void
+/**
+ * Release the session file lock early. $_SESSION stays readable for the rest
+ * of the request, and read helpers (current user, CSRF check, account list)
+ * do not reopen it: session_start() would take the lock again and queue the
+ * browser's other requests behind whatever slow work follows. Code that
+ * writes the session still reopens it through ap_auth_start_session().
+ */
+function ap_auth_session_write_close(): void
+{
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
+    $GLOBALS['ap_auth_session_released'] = true;
+}
+
+/**
+ * Open the session (and its file lock). Read helpers pass $forWrite=false:
+ * after ap_auth_session_write_close() they keep reading the $_SESSION copy
+ * instead of locking again. Anything that writes reopens it.
+ */
+function ap_auth_start_session(bool $forWrite = true): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) {
         ap_auth_touch_session_cookie();
         return;
     }
+    if (!$forWrite && !empty($GLOBALS['ap_auth_session_released'])) {
+        return;
+    }
+    // A write after an early release: take the lock again from here on.
+    $GLOBALS['ap_auth_session_released'] = false;
     // Must exceed cookie lifetime or PHP GC deletes the session file while the
     // browser still holds the cookie — that felt like "random logouts".
     // Also use an isolated save_path: shared /var/lib/php/sessions is GC'd by
@@ -176,7 +201,11 @@ function ap_auth_touch_session_cookie(): void
 
 function ap_auth_csrf_token(): string
 {
-    ap_auth_start_session();
+    ap_auth_start_session(false);
+    if (empty($_SESSION[AP_AUTH_CSRF_KEY]) || !is_string($_SESSION[AP_AUTH_CSRF_KEY])) {
+        // A new token must be saved, so reopen a released session.
+        ap_auth_start_session();
+    }
     if (empty($_SESSION[AP_AUTH_CSRF_KEY]) || !is_string($_SESSION[AP_AUTH_CSRF_KEY])) {
         $_SESSION[AP_AUTH_CSRF_KEY] = bin2hex(random_bytes(32));
     }
@@ -185,7 +214,7 @@ function ap_auth_csrf_token(): string
 
 function ap_auth_csrf_ok(?string $token): bool
 {
-    ap_auth_start_session();
+    ap_auth_start_session(false);
     $expect = (string) ($_SESSION[AP_AUTH_CSRF_KEY] ?? '');
     if ($expect === '' || $token === null || $token === '') {
         return false;
@@ -734,7 +763,7 @@ function ap_auth_user_by_login(string $login): ?array
 function ap_auth_current_user(): ?array
 {
     ap_auth_bootstrap();
-    ap_auth_start_session();
+    ap_auth_start_session(false);
     $id = (int) ($_SESSION['vaak_user_id'] ?? 0);
     if ($id < 1) {
         return null;
@@ -749,7 +778,7 @@ function ap_auth_current_user(): ?array
  */
 function ap_auth_session_account_ids(): array
 {
-    ap_auth_start_session();
+    ap_auth_start_session(false);
     $ids = [];
     foreach ((array) ($_SESSION['vaak_account_ids'] ?? []) as $id) {
         $id = (int) $id;
