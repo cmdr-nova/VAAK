@@ -559,3 +559,18 @@ fn bluesky_feed_like_says_feed_not_post() {
     assert_eq!(type_label("favourite", "https://bsky.app/profile/a.bsky.social/post/3p"), "★ liked your post");
     assert_eq!(type_label("favourite", "https://mkultra.monster/users/a/statuses/1"), "★ liked your post");
 }
+
+#[test]
+fn cold_database_page_caches_only_pages_an_exact_read_can_trust() {
+    // Full page, or the true end of the list: an exact-key read infers the same has_more.
+    assert!(super::db_page_cacheable(12, 12, true));
+    assert!(super::db_page_cacheable(3, 12, false));
+    // Short page with older rows behind a scan cap: a reread would call it the end.
+    assert!(!super::db_page_cacheable(5, 12, true));
+    let env = super::db_page_envelope(&[serde_json::json!({"id": "9"})], true, "9", 42);
+    assert_eq!(env["source"], "vaak-worker-db");
+    assert_eq!(env["ts"], 42);
+    assert_eq!(env["has_more"], true);
+    assert_eq!(env["next_cursor"], "9");
+    assert_eq!(env["items"][0]["id"], "9");
+}

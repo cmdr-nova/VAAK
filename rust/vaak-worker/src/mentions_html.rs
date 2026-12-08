@@ -4,8 +4,13 @@
 //! `admin_render_notification_stream` (~11s p50 on prod). Nested cards reuse
 //! `notif_embed::paint_lean_embed` in-process (no per-card HTTP).
 //! 0.7.3: like/boost avatar-stack grouping (presentation-only).
-//! Scroll reuses the warm head past `max_id`. A short tail stays a miss so
-//! PHP can read older rows the head does not hold.
+//! Scroll reuses the warm head past `max_id`.
+//! When the warm list is cold (every new notification bumps the list epoch and
+//! clears the projection, and the warm loop refills on its own schedule), the
+//! page is read from the database here (`notif_page::load_notification_page`,
+//! the same keyset page the Mastodon API serves for older pages) instead of
+//! handing PHP a miss that re-renders every card. Rollback:
+//! `VAAK_MENTIONS_HTML_DB=0` on the shadow-http worker.
 
 use std::collections::HashSet;
 
@@ -953,6 +958,75 @@ struct HtmlPage {
     next_max_id: String,
     source: String,
     redis_key: String,
+    /// Set by the database page, which knows whether older rows exist even
+    /// when a scan cap returned a short page. Redis pages infer it.
+    has_more: Option<bool>,
+}
+
+/// Database page on a warm-list miss (default on). `VAAK_MENTIONS_HTML_DB=0`
+/// restores the old behaviour: a miss goes back to PHP.
+fn db_page_enabled() -> bool {
+    match std::env::var("VAAK_MENTIONS_HTML_DB") {
+        Ok(v) if !v.trim().is_empty() => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        _ => true,
+    }
+}
+
+/// Envelope written after a database page so a reload inside the TTL reads it
+/// as the exact key. Same shape and TTL as the Mastodon API database page.
+fn db_page_envelope(items: &[Value], has_more: bool, next_cursor: &str, now: i64) -> Value {
+    serde_json::json!({
+        "ts": now,
+        "items": items,
+        "source": "vaak-worker-db",
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    })
+}
+
+/// A short page with more rows behind it (scan cap) is not cached: an exact
+/// key read infers has_more from a full page only.
+fn db_page_cacheable(count: usize, limit: usize, has_more: bool) -> bool {
+    count >= limit || !has_more
+}
+
+/// Build the page from the database when no warm envelope covers it. The list
+/// epoch is read before the query, so a notification that lands during the
+/// read is never written back under the newer epoch.
+async fn html_page_from_database(
+    db: &tokio_postgres::Client,
+    redis: &mut redis::aio::MultiplexedConnection,
+    owner: i64,
+    limit: i64,
+    types: &[String],
+    max_id: Option<&str>,
+) -> Result<Option<HtmlPage>> {
+    let epoch = crate::notif_list::list_epoch(redis, owner).await;
+    let outcome = crate::notif_page::load_notification_page(db, owner, limit, types, &[], max_id, None).await?;
+    let crate::notif_page::PageOutcome::Page { mut items, has_more, next_cursor } = outcome else {
+        return Ok(None);
+    };
+    items.truncate(limit as usize);
+    let key = crate::notif_list::notifications_list_redis_key(owner, limit, max_id, None, types, &[], epoch.as_deref().unwrap_or(""));
+    if let Some(epoch) = epoch.as_deref() {
+        let still = crate::notif_list::list_epoch(redis, owner).await;
+        if still.as_deref() == Some(epoch) && db_page_cacheable(items.len(), limit as usize, has_more) {
+            let envelope = db_page_envelope(&items, has_more, &next_cursor, chrono::Utc::now().timestamp());
+            if crate::redis_util::json_set(redis, &key, &envelope, 600).await.is_ok() {
+                let _ = crate::redis_util::remember_notification_page(redis, &key, 600).await;
+            }
+        }
+    }
+    let primary_count = items.len();
+    let next_max_id = if has_more { digits_only(&next_cursor) } else { String::new() };
+    Ok(Some(HtmlPage {
+        items,
+        primary_count,
+        next_max_id,
+        source: "vaak-worker-db:cold".into(),
+        redis_key: key,
+        has_more: Some(has_more),
+    }))
 }
 
 fn raw_page(payload: Value, key: String, source_suffix: &str, limit: usize, cursor: Option<&str>, from_head: bool) -> Result<Option<HtmlPage>> {
@@ -976,7 +1050,7 @@ fn raw_page(payload: Value, key: String, source_suffix: &str, limit: usize, curs
         (!raw.starts_with("phyrian") && !id.is_empty()).then_some(id)
     }).unwrap_or_default();
     let source = payload.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("redis");
-    Ok(Some(HtmlPage { items, primary_count, next_max_id, source: format!("{source}:{source_suffix}"), redis_key: key }))
+    Ok(Some(HtmlPage { items, primary_count, next_max_id, source: format!("{source}:{source_suffix}"), redis_key: key, has_more: None }))
 }
 
 async fn html_page_selected(
@@ -1181,14 +1255,33 @@ pub async fn mentions_html_fill(
 ) -> Result<Option<MentionsHtmlReport>> {
     let limit = limit.clamp(1, 60);
     let mut redis = crate::redis_util::connect(&cfg.redis_url).await?;
-    let Some(mut report) = html_page_selected(&mut redis, owner_user_id, limit, types, max_id).await? else { return Ok(None); };
+    let selected = html_page_selected(&mut redis, owner_user_id, limit, types, max_id).await?;
+    if selected.is_none() && !db_page_enabled() {
+        return Ok(None);
+    }
     // Rollback switch only: with VAAK_MENTIONS_GROUPED_NATIVE=0, grouped
     // like/boost pages go back to PHP. Decided from the raw envelope before
     // opening a database connection.
-    if !grouped_cards_native() && page_needs_php_grouped_cards(&report.items) {
-        return Ok(None);
+    if let Some(page) = selected.as_ref() {
+        if !grouped_cards_native() && page_needs_php_grouped_cards(&page.items) {
+            return Ok(None);
+        }
     }
     let policy_db = crate::db::notif_reused(&cfg.database_url).await?;
+    let mut report = match selected {
+        Some(page) => page,
+        None => {
+            // Cold list: read the page here instead of a PHP hydrate plus a
+            // PHP paint of every nested card.
+            let Some(page) = html_page_from_database(&policy_db, &mut redis, owner_user_id, limit, types, max_id).await? else {
+                return Ok(None);
+            };
+            if !grouped_cards_native() && page_needs_php_grouped_cards(&page.items) {
+                return Ok(None);
+            }
+            page
+        }
+    };
     let phyrian = max_id.is_none() && types.is_empty();
     let ((), pending) = tokio::try_join!(
         require_active_owner(&policy_db, owner_user_id),
@@ -1316,7 +1409,7 @@ pub async fn mentions_html_fill(
         }
     }
 
-    let has_more = report.primary_count as i64 >= limit && !next_max_id.is_empty();
+    let has_more = report.has_more.unwrap_or(report.primary_count as i64 >= limit) && !next_max_id.is_empty();
     Ok(Some(MentionsHtmlReport {
         html,
         next_max_id,
@@ -1339,3 +1432,7 @@ mod tests;
 #[cfg(test)]
 #[path = "notif_page_bench.rs"]
 mod notif_page_bench;
+
+#[cfg(test)]
+#[path = "mentions_html_cold_db.rs"]
+mod mentions_html_cold_db;
