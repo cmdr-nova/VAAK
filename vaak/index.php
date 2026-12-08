@@ -664,14 +664,21 @@ ASCII;
     .ai-disclaimer {
       text-align: center; margin-top: .85rem; font-size: .72rem; color: #555; line-height: 1.35;
     }
-    .vaak-version-foot {
-      text-align: center; margin-top: 1.15rem; font-size: .72rem; color: #555; line-height: 1.35;
+    /* The faded feed runs behind the page: give text outside the card a dark halo so it stays readable. */
+    .brand h1, .brand .vaak-version, .switch, .policies, .ai-disclaimer {
+      text-shadow: 0 0 4px #000, 0 0 10px #000, 0 0 18px #000;
     }
+    .switch .switch-links { display: inline-flex; flex-wrap: wrap; gap: .25rem .9rem; justify-content: center; }
     @media (max-width: 760px) {
       body { align-items: flex-start; padding-top: 2.25rem; }
       .login-live-feed { width: 100vw; opacity: .1; padding: 1.5rem .75rem; transform: none; mask-image: linear-gradient(to bottom, transparent 0, #000 25%, #000 75%, transparent 100%); -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 25%, #000 75%, transparent 100%); }
       .login-feed-scroll { transform: none; }
       main { max-width: 25rem; margin: 0 auto; }
+      /* Phones: the feed fills the width, so darken it behind the logo, the card and the links below it. */
+      main::before {
+        content: ""; position: absolute; z-index: -1; inset: -1.25rem -1.5rem; pointer-events: none;
+        background: radial-gradient(ellipse 95% 62% at 50% 40%, rgba(0,0,0,.94) 55%, rgba(0,0,0,.75) 78%, rgba(0,0,0,0) 100%);
+      }
       .brand .landing-mascot { display:none; }
       .landing-mascot-mobile { display:flex; position:relative; justify-content:center; height:13rem; margin:.35rem 0 -.35rem; pointer-events:none; opacity:.86; }
       .landing-mascot-mobile img { display:block; width:min(16rem,78vw); height:100%; object-fit:contain; mask-image:linear-gradient(to bottom,#000 0%,#000 72%,transparent 100%); -webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 72%,transparent 100%); }
@@ -718,15 +725,6 @@ ASCII;
         <button type="submit" id="forgot-submit">Email reset link</button>
       </form>
       <p class="switch"><a href="/vaak/?mode=login">Back to login</a></p>
-    <?php elseif ($mode === '2fa'): ?>
-      <form method="post" action="/vaak/?mode=2fa" autocomplete="off">
-        <input type="hidden" name="csrf" value="<?= $csrf ?>">
-        <input type="hidden" name="action" value="verify_2fa">
-        <label for="code">Authenticator code or recovery code</label>
-        <input id="code" name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX-XXXX" autofocus>
-        <button type="submit">Verify and log in</button>
-      </form>
-      <p class="switch"><a href="/vaak/?mode=login">Back to login</a></p>
       <script>
         (function () {
           const form = document.getElementById('forgot-form');
@@ -739,6 +737,15 @@ ASCII;
           });
         })();
       </script>
+    <?php elseif ($mode === '2fa'): ?>
+      <form method="post" action="/vaak/?mode=2fa" autocomplete="off">
+        <input type="hidden" name="csrf" value="<?= $csrf ?>">
+        <input type="hidden" name="action" value="verify_2fa">
+        <label for="code">Authenticator code or recovery code</label>
+        <input id="code" name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX-XXXX" autofocus>
+        <button type="submit">Verify and log in</button>
+      </form>
+      <p class="switch"><a href="/vaak/?mode=login">Back to login</a></p>
     <?php elseif ($mode === 'reset'): ?>
       <form method="post" action="/vaak/?mode=reset">
         <input type="hidden" name="csrf" value="<?= $csrf ?>">
@@ -747,15 +754,6 @@ ASCII;
         <label for="password">New password</label>
         <input id="password" name="password" type="password" required minlength="10" autocomplete="new-password" placeholder="at least 10 characters">
         <button type="submit">Set new password</button>
-      </form>
-      <p class="switch"><a href="/vaak/?mode=login">Back to login</a></p>
-    <?php elseif ($mode === '2fa'): ?>
-      <form method="post" action="/vaak/?mode=2fa" autocomplete="off">
-        <input type="hidden" name="csrf" value="<?= $csrf ?>">
-        <input type="hidden" name="action" value="verify_2fa">
-        <label for="code">Authenticator code or recovery code</label>
-        <input id="code" name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX-XXXX" autofocus>
-        <button type="submit">Verify and log in</button>
       </form>
       <p class="switch"><a href="/vaak/?mode=login">Back to login</a></p>
     <?php elseif ($mode === 'register'): ?>
@@ -797,14 +795,13 @@ ASCII;
         <?php endif; ?>
         <label for="login">Username or email</label>
         <input id="login" name="login" required autocomplete="username"
-               placeholder="username"
+               placeholder="your_name or you@example.com"
                value="<?= htmlspecialchars((string) ($_POST['login'] ?? ''), ENT_QUOTES, 'UTF-8') ?>">
         <label for="password">Password</label>
-        <input id="password" name="password" type="password" required autocomplete="current-password"
-               placeholder="••••••••••">
+        <input id="password" name="password" type="password" required autocomplete="current-password">
         <button type="submit">Log in</button>
       </form>
-      <p class="switch"><?= !ap_registration_accepting() ? 'Registration closed.' : (ap_registration_approvals_enabled() ? 'Applications are open.' : 'Have an invite?') ?> <a href="/vaak/?mode=register">Register</a><br><a href="/vaak/?mode=forgot">Forgot password?</a></p>
+      <p class="switch"><?= !ap_registration_accepting() ? 'Registration closed.' : (ap_registration_approvals_enabled() ? 'Applications are open.' : 'Have an invite?') ?> <span class="switch-links"><a href="/vaak/?mode=register">Register</a><a href="/vaak/?mode=forgot">Forgot password?</a></span></p>
     <?php endif; ?>
 
     <div class="landing-mascot-mobile" aria-hidden="true"><img src="/api/assets/mascot/vaak-landing.webp" alt=""></div>
@@ -817,7 +814,6 @@ ASCII;
       <a href="https://mkultra.monster/">mkultra.monster</a>
     </nav>
     <p class="ai-disclaimer">This app was developed in conjunction with AI</p>
-    <p class="vaak-version-foot"><?= htmlspecialchars(vaak_version_label(), ENT_QUOTES, 'UTF-8') ?></p>
   </main>
   <script>
     (() => {
