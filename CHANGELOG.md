@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.113.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.113.0) - 2026-12-08
+
+### ✨ Features
+* Show remote profiles as /vaak/@user@host by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/515
+* Live-update Notifications with new arrivals by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/514
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.112.0...v0.113.0
+
 ## [0.112.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.112.0) - 2026-12-08
 
 ### ✨ Features
