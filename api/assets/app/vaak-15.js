@@ -646,7 +646,9 @@
     const max = composeScrollCap === null ? maxGrow : composeScrollCap;
     const next = Math.min(Math.max(contentHeight, 96), max);
     ta.style.height = next + 'px';
-    ta.style.overflowY = shouldScrollByLength || contentHeight > max ? 'auto' : 'hidden';
+    // The pop-out text box is stretched to fill its sheet, so its shown height
+    // can differ from the measured one: let it scroll whenever text overflows.
+    ta.style.overflowY = 'auto';
   }
   function saveComposeLocalBackup() {
     if (composeMode === 'edit_status') return;

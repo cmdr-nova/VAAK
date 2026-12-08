@@ -1736,6 +1736,41 @@
       .compose-modal { align-items: center; }
       .compose-modal__panel { border-radius: 16px; margin-bottom: 0; }
     }
+    /* Pop-out composer (reply/quote/edit): a fixed-height sheet, so the text
+       box takes all the spare room instead of sitting at ~4 lines. */
+    .compose-modal__panel:not(.compose-inline-panel) {
+      width: min(600px, 100%);
+      height: min(90dvh, 760px);
+      max-height: min(90dvh, 760px);
+    }
+    .compose-modal__panel:not(.compose-inline-panel) #compose-media-hint:empty { display: none; }
+    .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions > div:last-child { margin-left: auto; }
+    @media (max-width: 700px), (max-width: 950px) and (max-height: 520px) {
+      .compose-modal {
+        padding: max(.5rem, env(safe-area-inset-top))
+                 max(.5rem, env(safe-area-inset-right))
+                 max(.5rem, env(safe-area-inset-bottom))
+                 max(.5rem, env(safe-area-inset-left));
+      }
+      .compose-modal__panel:not(.compose-inline-panel) {
+        height: 100%; max-height: none;
+        padding: .8rem .85rem .85rem;
+      }
+      .compose-modal__panel:not(.compose-inline-panel) .compose-modal__hd { margin-bottom: .5rem; }
+      /* The post being answered: two lines is enough on a phone. */
+      .compose-modal__panel:not(.compose-inline-panel) .compose-reply-preview__text {
+        -webkit-line-clamp: 2; max-height: 2.8em;
+      }
+      /* Save draft / Add to queue / Reply stay on one row instead of the
+         submit button wrapping onto its own line at the bottom edge. */
+      .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions { gap: .5rem; }
+      .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions > div:last-child {
+        flex: 1 1 100%; flex-wrap: nowrap; justify-content: flex-end; gap: .4rem;
+      }
+      .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions .btn {
+        padding: .45rem .7rem; font-size: .85rem; white-space: nowrap; min-width: 0;
+      }
+    }
     @media (prefers-reduced-motion: reduce) {
       .compose-modal, .compose-modal__panel { transition: none !important; }
     }
