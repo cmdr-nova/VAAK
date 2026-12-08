@@ -37,6 +37,17 @@ try {
         !empty($stats['busy']) ? ' busy=1' : '',
         $cpu !== [] ? ' cpu_ms=' . implode(',', $cpu) : ''
     ));
+    // Poll tallies held back by the 3-minute gap, and final counts for polls
+    // that just closed, ride this every-minute cron (no new timer to install).
+    try {
+        require_once __DIR__ . '/ap-inbox.php';
+        $tally = ap_poll_tally_flush(10);
+        if ($tally['dirty'] + $tally['closed'] > 0) {
+            fwrite(STDOUT, sprintf("[%s] poll_tally dirty=%d closed=%d\n", gmdate('c'), $tally['dirty'], $tally['closed']));
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-actor-refresh-worker] poll tally: ' . $e->getMessage());
+    }
 } catch (Throwable $e) {
     error_log('[ap-actor-refresh-worker] ' . $e->getMessage());
     fwrite(STDERR, sprintf("[%s] actor_refresh worker failed\n", gmdate('c')));

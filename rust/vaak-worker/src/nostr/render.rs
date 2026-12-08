@@ -241,7 +241,10 @@ pub fn account(row: &NostrRow) -> Value {
     let short = short_npub(&npub);
     let nip05 = row.nip05.trim().trim_start_matches("_@").to_string();
     let acct = if !nip05.is_empty() && nip05.contains('.') && !nip05.contains(char::is_whitespace) { nip05 } else { short.clone() };
-    let display = [row.display_name.trim(), row.name.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or(&short).to_string();
+    // A profile with only a NIP-05 address still reads better as its name
+    // part than as an npub.
+    let nip05_name = row.nip05.trim().split_once('@').map(|(n, _)| n.trim()).filter(|n| !n.is_empty() && *n != "_").unwrap_or("");
+    let display = [row.display_name.trim(), row.name.trim(), nip05_name].into_iter().find(|s| !s.is_empty()).unwrap_or(&short).to_string();
     let username = if row.name.trim().is_empty() { short.clone() } else { row.name.trim().to_string() };
     let avatar = if row.picture.starts_with("https://") { row.picture.as_str() } else { DEFAULT_AVATAR };
     json!({
@@ -469,6 +472,15 @@ mod tests {
         assert!(!st["account"]["uri"].as_str().unwrap().starts_with("https://"));
         assert!(is_nostr_status(&st));
         assert!(vaak_types::check_timeline_status(&st).is_empty(), "{:?}", vaak_types::check_timeline_status(&st));
+    }
+
+    #[test]
+    fn nip05_only_profile_shows_its_name_part() {
+        let mut r = row("x", json!([]));
+        r.nip05 = "yotsu@nostr.example".into();
+        assert_eq!(materialize(&r)["account"]["display_name"], "yotsu");
+        r.nip05 = "_@nostr.example".into();
+        assert_eq!(materialize(&r)["account"]["display_name"], "npub10elfc…zvjptg");
     }
 
     #[test]

@@ -95,6 +95,10 @@ $routes = [
     "'/api/v1/reports'" => 'write:reports',
     "if (\$method === 'GET') {\n            ap_masto_require_token('read', 'read:blocks'" => 'read:blocks',
     "if (\$method === 'POST' || \$method === 'DELETE') {" => 'write:blocks',
+    "'/api/v1/accounts/familiar_followers'" => 'read:follows',
+    '/api/v1/media/(\\d+)$#' => 'write:media',
+    "if (\$method === 'GET') {\n            ap_masto_require_token('read', 'read:statuses');\n            if (\$id > 0)" => 'read:statuses',
+    "if (\$id > 0 && in_array(\$method, ['DELETE', 'PUT'], true)) {" => 'write:statuses',
 ];
 foreach ($routes as $needle => $scope) {
     $at = strpos($src, $needle);
@@ -106,5 +110,13 @@ $gapAt = strpos($masto, 'if (ap_masto_gap_routes($method, $path))');
 $catchAt = strpos($masto, '// Catch-all empty arrays');
 check($gapAt !== false && $catchAt !== false && $gapAt < $catchAt, 'gap routes run before the catch-all');
 check(str_contains($masto, "require_once __DIR__ . '/ap-masto-gaps.php';"), 'gap file loaded');
+
+// Queued posts read as Mastodon ScheduledStatus entities.
+reference_load($gaps, ['ap_masto_gap_scheduled_entity']);
+$sched = ap_masto_gap_scheduled_entity(['id' => 7, 'scheduled_at' => '2026-12-09T15:00:00+00:00', 'content' => 'later', 'visibility' => 'unlisted', 'spoiler_text' => '', 'sensitive' => 0, 'media_ids_json' => '[]']);
+check($sched['id'] === '7' && $sched['scheduled_at'] === '2026-12-09T15:00:00.000Z', 'scheduled id and time');
+check($sched['params']['text'] === 'later' && $sched['params']['visibility'] === 'unlisted' && $sched['params']['media_ids'] === null && $sched['media_attachments'] === [], 'scheduled params');
+check(str_contains($src, "ap_queue_cancel(\$id, \$ownerId)") && str_contains($src, "status_local_id']) || ap_queue_media_still_referenced("), 'cancel and media delete stay owner and attachment safe');
+check(str_contains((string) file_get_contents($api . '/ap-queue.php'), 'function ap_queue_cancel(int $id, ?int $ownerUserId = null)'), 'queue cancel takes the token owner');
 
 echo "masto-api-gaps-smoke ok ({$checks} checks)\n";

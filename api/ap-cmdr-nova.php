@@ -335,6 +335,12 @@ if (preg_match('#^/users/cmdr_nova/announces/([a-f0-9]+)$#', $path, $am)) {
     exit;
 }
 
+// Replies collection of a public note (Mastodon thread backfill)
+if (preg_match('#^/users/cmdr_nova/notes/([a-f0-9]+)/replies$#', $path, $rm)) {
+    ap_public_doc_serve_note_replies(CMDR_ACTOR_ID . '/notes/' . $rm[1], $accept);
+    exit;
+}
+
 // Individual Note / Create objects (shared links from Ice Cubes / Mastodon quotes)
 if (preg_match('#^/users/cmdr_nova/(notes|creates)/([a-f0-9]+)$#', $path, $nm)) {
     $kind = $nm[1];

@@ -406,9 +406,9 @@ function ap_queue_prune_history(int $maxAgeHours = 72): int
 /**
  * @return array{ok:bool,error?:string}
  */
-function ap_queue_cancel(int $id): array
+function ap_queue_cancel(int $id, ?int $ownerUserId = null): array
 {
-    $item = ap_queue_get_owned($id);
+    $item = ap_queue_get_owned($id, $ownerUserId);
     if (!$item) {
         return ['ok' => false, 'error' => 'Queue item not found'];
     }
