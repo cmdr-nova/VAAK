@@ -337,6 +337,16 @@ handle @vaak_remote_status {
 }
 ```
 
+Bluesky custom feeds and DM threads have short paths too: `/vaak/feed/@{creator}/{rkey}` (list feeds `/vaak/list/@{creator}/{rkey}`) and `/vaak/dms/@{user}@{host}` (local peers `/vaak/dms/@{key}`). Bluesky DM conversations keep `?view=dms&bsky={convo}`, which is already short. One more `handle` block:
+
+```
+@vaak_pretty_app path_regexp vaakapp ^/vaak/(dms|feed|list)/@([A-Za-z0-9_.:@-]+)(?:/([A-Za-z0-9_.~:-]+))?/?$
+handle @vaak_pretty_app {
+	rewrite * /vaak/index.php?vaak_app_kind={re.vaakapp.1}&vaak_app_ref={re.vaakapp.2}&vaak_app_id={re.vaakapp.3}&{query}
+	… same php_fastcgi lines as the @vaak_local_status block …
+}
+```
+
 There is no nginx config in this repository. `NovaLandia/update_site.sh` is not in this repository. On the blog host it must exclude `api` and `vaak` without a trailing slash, and it must never delete those directories.
 
 ## Local checks

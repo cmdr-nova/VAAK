@@ -282,6 +282,10 @@ if (function_exists('ap_vaak_apply_remote_profile_request')) {
 if (function_exists('ap_vaak_apply_remote_status_request')) {
     ap_vaak_apply_remote_status_request();
 }
+// Bluesky custom feeds and DM threads: /vaak/feed/@creator/{rkey}, /vaak/dms/@user@host.
+if (function_exists('ap_vaak_apply_pretty_app_request')) {
+    ap_vaak_apply_pretty_app_request();
+}
 
 // A tiny JSON endpoint used only by the logged-out background preview.
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && ($_GET['mode'] ?? '') === 'public-feed') {
