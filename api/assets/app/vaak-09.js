@@ -476,9 +476,16 @@
     const explicitView = (url.searchParams.get('view') || '').replace(/[^a-z_]/g, '');
     if (explicitView && explicitView !== 'remote_profile') return null;
     const pathMatch = url.pathname.match(/^(?:\/vaak)?\/users\/([A-Za-z0-9_]+)\/?$/);
+    // /vaak/@user@host and /vaak/@handle: the server resolves the ref.
+    const refMatch = url.pathname.match(/^\/vaak\/@([A-Za-z0-9_.:@%-]+)\/?$/);
     let actor = '';
+    let ref = '';
     if (pathMatch) {
       actor = 'https://mkultra.monster/users/' + pathMatch[1];
+    } else if (refMatch) {
+      actor = (url.searchParams.get('actor') || '').replace(/\/$/, '');
+      if (!/^https:\/\/[^\s/?#]+\/.+/i.test(actor)) actor = '';
+      try { ref = decodeURIComponent(refMatch[1]); } catch (e) { return null; }
     } else if ((url.pathname === '/vaak' || url.pathname === '/vaak/' || url.pathname === '/vaak/index.php')
         && (url.searchParams.get('view') || '') === 'remote_profile') {
       actor = (url.searchParams.get('actor') || '').replace(/\/$/, '');
@@ -488,6 +495,7 @@
     }
     return {
       actor: actor,
+      ref: ref,
       tab: url.searchParams.get('tab') || '',
       from: url.searchParams.get('from') || '',
       post: url.searchParams.get('post') || '',
@@ -681,7 +689,7 @@
       stub.href = targetOrHref;
       target = profileTargetFromAnchor(stub);
     }
-    if (!target || !target.actor) {
+    if (!target || (!target.actor && !target.ref)) {
       if (typeof targetOrHref === 'string' && targetOrHref) window.location.assign(targetOrHref);
       return;
     }
@@ -709,7 +717,9 @@
     if (typeof window.vaakStopStatusThread === 'function') window.vaakStopStatusThread();
     try { main.innerHTML = '<div class="vaak-soft-loading" role="status" aria-live="polite" aria-busy="true"></div>'; } catch (e) {}
     try {
-      let url = '?view=remote_profile&partial=1&shell=1&actor=' + encodeURIComponent(target.actor);
+      let url = '/vaak/?view=remote_profile&partial=1&shell=1' + (target.actor
+        ? '&actor=' + encodeURIComponent(target.actor)
+        : '&vaak_profile_ref=' + encodeURIComponent(target.ref));
       if (target.tab) url += '&tab=' + encodeURIComponent(target.tab);
       if (target.from) url += '&from=' + encodeURIComponent(target.from);
       if (target.post) url += '&post=' + encodeURIComponent(target.post);
@@ -764,8 +774,14 @@
       if (typeof window.vaakAdoptComposerAfterSoftNav === 'function') {
         try { window.vaakAdoptComposerAfterSoftNav(); } catch (e) {}
       }
-      if (push !== false && target.historyHref) {
-        history.pushState({ vaakSoft: 'remote_profile' }, '', target.historyHref);
+      // The shell names the profile's pretty path (/vaak/@user@host,
+      // /vaak/users/{key}); fall back to the link that was tapped.
+      const prettyHref = res.headers.get('X-VAAK-Profile-Href') || '';
+      const historyHref = /^\/vaak\/[^\s]*$/.test(prettyHref) ? prettyHref : target.historyHref;
+      if (push !== false && historyHref) {
+        history.pushState({ vaakSoft: 'remote_profile' }, '', historyHref);
+      } else if (push === false && prettyHref && historyHref !== (window.location.pathname + window.location.search)) {
+        try { history.replaceState(history.state, '', historyHref); } catch (e) {}
       }
       let booted = false;
       if (typeof window.vaakBootTimeline === 'function') {
