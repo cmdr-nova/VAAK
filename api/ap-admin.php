@@ -24454,9 +24454,10 @@ function admin_render_boost_card(array $rb, array $followingIds, string $returnV
  */
 function admin_try_render_outbox_shared_card(array $n, array $followingIds, string $returnView): bool
 {
-    if (!empty($GLOBALS['vaak_guest_profile'])) {
-        return false;
-    }
+    // Guests use this card too (admin_render_masto_status_card drops the write
+    // actions for them), so logged-out profiles match what members see. The
+    // audience check below runs with owner 0, which only admits public and
+    // unlisted posts.
     if (!function_exists('ap_masto_status_by_note_id')
         || !function_exists('ap_masto_status_from_row')
         || !function_exists('admin_render_masto_status_card')) {

@@ -525,7 +525,10 @@ if ($user === null) {
     if ($mode === '' && !$isPartial && !$isAjaxGet && !$isFetch
         && ($guestMethod === 'GET' || $guestMethod === 'HEAD')
         && strtolower(trim((string) ($_GET['view'] ?? ''))) === 'status'
-        && trim((string) ($_GET['object'] ?? '')) !== '') {
+        // Short remote/Bluesky paths (/vaak/@user@host/{id}, /vaak/@handle/{rkey})
+        // carry only hints here; ap-admin.php turns them into ?object= from cache.
+        && (trim((string) ($_GET['object'] ?? '')) !== ''
+            || trim((string) ($_GET['vaak_status_post_id'] ?? '')) !== '')) {
         // Shared links are for people, not crawlers.
         header('X-Robots-Tag: noindex, nofollow');
         $GLOBALS['vaak_guest_profile'] = true;

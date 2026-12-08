@@ -554,7 +554,11 @@ pub(crate) async fn materialize(db:&Client,viewer:&ProfileViewer<'_>,selection:c
         }else{
             let id=s(&row,"id").trim_end_matches('/');
             let _author=local_key(id).context("selected profile row lacks local author identity")?;
-            if answered_asks||matches!(viewer,ProfileViewer::Guest(_))||imported_bsky(&row){ProfileSourceKind::Raw(row.clone())}
+            // Guests get the same shared card as signed-in viewers (read-only
+            // actions come from the guest painter). The legacy raw outbox card
+            // missed every card feature added after it: 3D models, counts,
+            // current quote and link cards.
+            if answered_asks||imported_bsky(&row){ProfileSourceKind::Raw(row.clone())}
             else{
                 let masto=projector.rows("SELECT to_jsonb(s) FROM masto_statuses s WHERE note_id IN($1::jsonb->>'note',($1::jsonb->>'note')||'/') LIMIT 1",json!({"note":id})).await?;
                 match masto.first(){None=>ProfileSourceKind::Raw(row.clone()),Some(masto)=>ProfileSourceKind::Shared(projector.local_status(masto,&row,true).await?)}
