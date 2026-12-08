@@ -2014,7 +2014,8 @@
       width: 2px; margin: 0 0 .35rem 1.15rem; min-height: .55rem;
       background: var(--border); border-radius: 1px;
     }
-    .tweet-thread-seg--ancestor .tweet-actions { display: none; }
+    /* Both posts keep their own actions, so the parent can be liked or replied
+       to without opening it. */
     /* Your Posts uses the same flat, separated Mastodon-like timeline surface. */
     .your-posts-feed > article.tweet {
       background: transparent; border: 0; border-bottom: 1px solid var(--border);

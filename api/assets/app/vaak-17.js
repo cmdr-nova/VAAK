@@ -28,7 +28,9 @@
 
     const btn = form.querySelector('button[type="submit"]');
     if (btn) btn.disabled = true;
-    const card = form.closest('article.tweet');
+    // A self-thread card holds two posts with their own actions; deleting one
+    // leaves the other on screen.
+    const card = form.closest('.tweet-thread-seg') || form.closest('article.tweet');
     const restore = () => {
       form.dataset.busy = '0';
       if (btn) btn.disabled = false;
@@ -88,7 +90,15 @@
           throw new Error((data && data.error) || (res && !res.ok ? 'Delete failed.' : 'Delete failed.'));
         }
         setTimeout(() => {
-          if (card && card.isConnected) card.remove();
+          if (card && card.isConnected) {
+            if (card.classList.contains('tweet-thread-seg')) {
+              const next = card.nextElementSibling;
+              const prev = card.previousElementSibling;
+              const rail = next && next.classList.contains('tweet-thread-rail') ? next : prev;
+              if (rail && rail.classList.contains('tweet-thread-rail')) rail.remove();
+            }
+            card.remove();
+          }
           form.dataset.busy = '0';
           const rv = (form.querySelector('input[name="return_view"]') || {}).value || '';
           const onStatus = (window.location.search || '').includes('view=status');
