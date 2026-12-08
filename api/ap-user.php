@@ -312,6 +312,12 @@ if (preg_match('#^collections/(\d+)$#', $sub, $cm)) {
     exit;
 }
 
+// Replies collection of a public note (Mastodon thread backfill)
+if (preg_match('#^notes/([a-f0-9]+)/replies$#', $sub, $rm)) {
+    ap_public_doc_serve_note_replies($actorId . '/notes/' . $rm[1], $accept);
+    exit;
+}
+
 // Individual notes
 if (preg_match('#^(notes|creates)/([a-f0-9]+)$#', $sub, $nm)) {
     $kind = $nm[1];

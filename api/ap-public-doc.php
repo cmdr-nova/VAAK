@@ -795,3 +795,33 @@ function ap_events_distinct_actor_ids(string $action): array
     ap_events_actor_cache_put($action, $ids);
     return $ids;
 }
+
+/**
+ * GET {note}/replies[?page=N] for a public local note: the AS2 replies
+ * collection Mastodon walks to backfill a thread. 404 for missing or
+ * non-public notes, so followers-only threads stay hidden.
+ */
+function ap_public_doc_serve_note_replies(string $noteId, string $accept): void
+{
+    $noteId = rtrim($noteId, '/');
+    $row = null;
+    try {
+        $st = ap_db()->prepare('SELECT to_json, cc_json FROM outbox_notes WHERE id = ?');
+        $st->execute([$noteId]);
+        $row = $st->fetch();
+    } catch (Throwable $e) {
+        $row = null;
+    }
+    $to = is_array($row) ? json_decode((string) ($row['to_json'] ?? '[]'), true) : null;
+    $cc = is_array($row) ? json_decode((string) ($row['cc_json'] ?? '[]'), true) : null;
+    if (!is_array($row) || !ap_note_addressed_public(['to' => is_array($to) ? $to : [], 'cc' => is_array($cc) ? $cc : []])) {
+        http_response_code(404);
+        header('Content-Type: application/activity+json');
+        echo '{"error":"Not found"}';
+        return;
+    }
+    $page = isset($_GET['page']) && is_string($_GET['page']) && ctype_digit($_GET['page']) ? (int) $_GET['page'] : 0;
+    $doc = ap_note_replies_collection_doc($noteId, $page);
+    $doc = function_exists('ap_as2_ensure_top_context') ? ap_as2_ensure_top_context($doc) : $doc;
+    ap_public_doc_emit($doc, $accept, '', false);
+}

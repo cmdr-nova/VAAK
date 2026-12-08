@@ -20,7 +20,7 @@ function check(bool $ok, string $label): void
 }
 
 $api = dirname(__DIR__);
-reference_load($api . '/ap-db.php', ['ap_actor_collection_doc', 'ap_note_with_interaction_counts']);
+reference_load($api . '/ap-db.php', ['ap_actor_collection_doc', 'ap_note_with_interaction_counts', 'ap_note_with_poll_tally', 'ap_note_addressed_public', 'ap_note_with_replies_collection']);
 
 $pdo = new PDO('sqlite::memory:');
 $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);

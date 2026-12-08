@@ -16554,7 +16554,187 @@ function ap_note_with_interaction_counts(array $note): array
     $counts = ap_local_note_engagement_counts($noteId);
     $note['likes'] = ['id' => $noteId . '/likes', 'type' => 'Collection', 'totalItems' => (int) ($counts['favourites'] ?? 0)];
     $note['shares'] = ['id' => $noteId . '/shares', 'type' => 'Collection', 'totalItems' => (int) ($counts['reblogs'] ?? 0)];
+    $note = ap_note_with_poll_tally($note);
+    return ap_note_with_replies_collection($note);
+}
+
+/**
+ * Current vote counts on a local poll (Question). The stored Create keeps the
+ * choices as posted, with no totals; this fills `replies.totalItems` per
+ * choice, `votersCount` and `closed`, as Mastodon serves its own polls.
+ */
+function ap_note_with_poll_tally(array $note): array
+{
+    if ((string) ($note['type'] ?? '') !== 'Question') {
+        return $note;
+    }
+    $noteId = rtrim((string) ($note['id'] ?? ''), '/');
+    $key = isset($note['anyOf']) && is_array($note['anyOf']) ? 'anyOf' : (isset($note['oneOf']) && is_array($note['oneOf']) ? 'oneOf' : '');
+    if ($noteId === '' || $key === '') {
+        return $note;
+    }
+    try {
+        $st = ap_db()->prepare('SELECT * FROM masto_polls WHERE note_id = ? OR note_id = ? LIMIT 1');
+        $st->execute([$noteId, $noteId . '/']);
+        $row = $st->fetch();
+    } catch (Throwable $e) {
+        $row = false;
+    }
+    if (!is_array($row)) {
+        return $note;
+    }
+    $options = json_decode((string) ($row['options_json'] ?? '[]'), true);
+    $counts = [];
+    foreach (is_array($options) ? $options : [] as $opt) {
+        if (is_array($opt)) {
+            $counts[(string) ($opt['title'] ?? '')] = (int) ($opt['votes_count'] ?? 0);
+        }
+    }
+    foreach ($note[$key] as $i => $choice) {
+        if (!is_array($choice)) {
+            continue;
+        }
+        $title = (string) ($choice['name'] ?? '');
+        $note[$key][$i]['replies'] = ['type' => 'Collection', 'totalItems' => $counts[$title] ?? 0];
+    }
+    $note['votersCount'] = (int) ($row['voters_count'] ?? 0);
+    $expires = trim((string) ($row['expires_at'] ?? ''));
+    if ($expires !== '') {
+        try {
+            $end = new DateTimeImmutable($expires);
+            if ($end <= new DateTimeImmutable('now')) {
+                $note['closed'] = $end->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s\Z');
+            }
+        } catch (Throwable $e) {
+            // keep the poll open on an unreadable time
+        }
+    }
     return $note;
+}
+
+/** True when an AS2 object is addressed to the public collection. */
+function ap_note_addressed_public(array $note): bool
+{
+    foreach (['to', 'cc'] as $field) {
+        $list = $note[$field] ?? [];
+        foreach (is_array($list) ? $list : [$list] as $aud) {
+            if (in_array($aud, ['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public'], true)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Direct public replies to a local note: local posts and remote replies VAAK
+ * stored, oldest first. Followers-only and direct replies are left out.
+ *
+ * @return array{total:int,items:list<string>}
+ */
+function ap_note_direct_reply_ids(string $noteId, int $limit = 40, int $offset = 0): array
+{
+    $noteId = rtrim(trim($noteId), '/');
+    if ($noteId === '' || !str_starts_with($noteId, 'https://')) {
+        return ['total' => 0, 'items' => []];
+    }
+    $variants = [$noteId, $noteId . '/'];
+    $seen = [];
+    try {
+        $st = ap_db()->prepare('SELECT id, published, to_json, cc_json FROM outbox_notes WHERE in_reply_to = ? OR in_reply_to = ?');
+        $st->execute($variants);
+        foreach ($st->fetchAll() as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $to = json_decode((string) ($row['to_json'] ?? '[]'), true);
+            $cc = json_decode((string) ($row['cc_json'] ?? '[]'), true);
+            if (!ap_note_addressed_public(['to' => is_array($to) ? $to : [], 'cc' => is_array($cc) ? $cc : []])) {
+                continue;
+            }
+            $id = rtrim((string) ($row['id'] ?? ''), '/');
+            if ($id !== '') {
+                $seen[$id] = (string) ($row['published'] ?? '');
+            }
+        }
+    } catch (Throwable $e) {
+        // keep what we have
+    }
+    try {
+        $st = ap_db()->prepare(
+            "SELECT object_id, MIN(actor_id) AS actor_id, MIN(created_at) AS created_at FROM events
+             WHERE (in_reply_to = ? OR in_reply_to = ?)
+               AND type = 'Create'
+               AND COALESCE(visibility, 'public') IN ('public', 'unlisted')
+               AND COALESCE(action_taken, '') NOT IN ('deleted', 'blocked', 'rejected')
+               AND object_id IS NOT NULL
+             GROUP BY object_id
+             LIMIT 500"
+        );
+        $st->execute($variants);
+        foreach ($st->fetchAll() as $row) {
+            $id = rtrim((string) ($row['object_id'] ?? ''), '/');
+            if ($id === '' || !str_starts_with($id, 'https://') || isset($seen[$id])) {
+                continue;
+            }
+            $actor = (string) ($row['actor_id'] ?? '');
+            if (ap_is_blocked_host((string) (parse_url($id, PHP_URL_HOST) ?: '')) || ($actor !== '' && ap_is_blocked_actor($actor))) {
+                continue;
+            }
+            $seen[$id] = (string) ($row['created_at'] ?? '');
+        }
+    } catch (Throwable $e) {
+        // keep what we have
+    }
+    asort($seen, SORT_STRING);
+    $ids = array_keys($seen);
+    return ['total' => count($ids), 'items' => array_slice($ids, max(0, $offset), max(1, min(80, $limit)))];
+}
+
+/**
+ * `replies` collection on a served public note, first page embedded, so
+ * Mastodon 4.4+ (FetchAllRepliesWorker) and others can load the whole thread
+ * from VAAK instead of only the replies their own server saw.
+ */
+function ap_note_with_replies_collection(array $note): array
+{
+    $noteId = rtrim((string) ($note['id'] ?? ''), '/');
+    if ($noteId === '' || !ap_note_addressed_public($note)) {
+        return $note;
+    }
+    $note['replies'] = ap_note_replies_collection_doc($noteId, 0);
+    return $note;
+}
+
+/**
+ * The replies Collection (page 0) or one CollectionPage (page >= 1),
+ * 40 per page.
+ */
+function ap_note_replies_collection_doc(string $noteId, int $page): array
+{
+    $noteId = rtrim($noteId, '/');
+    $base = $noteId . '/replies';
+    $per = 40;
+    $pageNo = max(1, min(50, $page));
+    $res = ap_note_direct_reply_ids($noteId, $per, ($pageNo - 1) * $per);
+    $pageDoc = [
+        'id' => $base . '?page=' . $pageNo,
+        'type' => 'CollectionPage',
+        'partOf' => $base,
+        'items' => $res['items'],
+    ];
+    if ($pageNo * $per < $res['total']) {
+        $pageDoc['next'] = $base . '?page=' . ($pageNo + 1);
+    }
+    if ($page >= 1) {
+        return $pageDoc;
+    }
+    return [
+        'id' => $base,
+        'type' => 'Collection',
+        'totalItems' => $res['total'],
+        'first' => $pageDoc,
+    ];
 }
 
 /**
