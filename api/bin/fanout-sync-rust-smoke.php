@@ -45,7 +45,9 @@ function ap_is_blocked_inbox(string $u): bool { return str_contains($u, 'blocked
 function ap_delivery_targets_filtered(array $followers, array $extra): array {
     return array_values(array_unique(array_merge($extra, $followers)));
 }
-function ap_known_shared_inboxes(int $n): array { return ['https://shared.example/inbox']; }
+function ap_known_shared_inboxes(int $n, ?array $hosts = null): array { return ['https://shared.example/inbox']; }
+function ap_activity_target_object_id(array $a): string { return is_string($a['object'] ?? null) ? $a['object'] : (string) ($a['object']['id'] ?? ''); }
+function ap_object_reach_hosts(string $o): array { return []; }
 function ap_relays_accepted_inboxes(): array { return ['https://relay.example/inbox']; }
 function ap_wafrn_friend_inboxes(int $n): array { return []; }
 function ap_log(string $l): void {}

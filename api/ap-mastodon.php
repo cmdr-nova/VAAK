@@ -20,6 +20,7 @@ require_once __DIR__ . '/ap-r2.php';
 require_once __DIR__ . '/ap-masto-entities.php';
 require_once __DIR__ . '/ap-lists.php';
 require_once __DIR__ . '/ap-visibility.php';
+require_once __DIR__ . '/ap-masto-gaps.php';
 
 if (!defined('AP_INBOX_LIB_ONLY')) {
     define('AP_INBOX_LIB_ONLY', true);
@@ -3240,6 +3241,11 @@ function ap_masto_api(string $method, string $path): void
             ap_masto_json(['error' => 'Cannot delete a remote status'], 403);
         }
         ap_masto_json(['error' => 'Record not found'], 404);
+        return;
+    }
+
+    // Routes apps call that VAAK added in the 2026-12-08 Mastodon gap pass.
+    if (ap_masto_gap_routes($method, $path)) {
         return;
     }
 

@@ -2723,6 +2723,28 @@ function ap_route_verified_activity(array $activity, int $bytes): string
     }
 
     // Federated report (Mastodon Flag)
+    // Remote account blocked a local one: end the follow in both directions,
+    // as Mastodon does (block.rb). Undo{Block} needs nothing: no follow comes back.
+    if ($type === 'Block' && is_string($actorId) && $actorId !== '') {
+        $blockTarget = ap_resolve_local_follow_target($activity['object'] ?? null);
+        if ($blockTarget !== null) {
+            $localOwner = rtrim((string) ($blockTarget['actor_id'] ?? ''), '/');
+            if ($localOwner === '') {
+                $localOwner = 'https://mkultra.monster/users/' . (string) ($blockTarget['actor_key'] ?? '');
+            }
+            ap_follower_remove($actorId, $localOwner);
+            ap_following_remove($actorId, $localOwner);
+            if (function_exists('ap_follow_request_remove')) {
+                ap_follow_request_remove($localOwner, $actorId);
+            }
+            ap_metrics_record('Block', $actorId, $objectId, $localOwner, $bytes, 'local_block_in', null);
+            ap_log('block_in actor=' . ap_short($actorId) . ' target=' . ap_short($localOwner));
+            return 'local_block_in';
+        }
+        ap_metrics_record('Block', $actorId, $objectId, LOCAL_ACTOR, $bytes, 'log', null);
+        return 'block_ignored';
+    }
+
     if ($type === 'Flag' && is_string($actorId) && $actorId !== '') {
         require_once __DIR__ . '/ap-reports.php';
         $fres = ap_report_ingest($activity);
@@ -7281,10 +7303,25 @@ function ap_deliver_public_activity(array $activity, array $priorityExtra = [], 
     // related_to_local_activity?), so new posts and boosts reach followers,
     // relays, Bridgy and Wafrn friends only. VAAK_KNOWN_HOSTS_POSTS=1 restores
     // the old spray.
+    // Edits, deletes and undos go where the object already is: hosts that
+    // liked, boosted, replied to or quoted it (ap_object_reach_hosts), as
+    // Mastodon's StatusReachFinder does, instead of the 40 busiest hosts.
+    // A profile Update (object = actor) has no reach rows and keeps the busy
+    // hosts so stale caches still refresh. VAAK_KNOWN_HOSTS_EDITS=1 restores
+    // the busy-host spray for edits and deletes too.
     $actType = (string) ($activity['type'] ?? '');
-    $knownHosts = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true)
-        && getenv('VAAK_KNOWN_HOSTS_POSTS') !== '1'
-        ? [] : ap_known_shared_inboxes(40);
+    $isPostActivity = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true);
+    $targetObject = $isPostActivity ? '' : ap_activity_target_object_id($activity);
+    // Profile Updates and Moves are about the actor itself.
+    $isPostObject = $targetObject !== '' && $targetObject !== $actorUrl
+        && !preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+$#', $targetObject);
+    if ($isPostActivity) {
+        $knownHosts = getenv('VAAK_KNOWN_HOSTS_POSTS') === '1' ? ap_known_shared_inboxes(40) : [];
+    } elseif ($isPostObject && getenv('VAAK_KNOWN_HOSTS_EDITS') !== '1') {
+        $knownHosts = ap_known_shared_inboxes(80, ap_object_reach_hosts($targetObject));
+    } else {
+        $knownHosts = ap_known_shared_inboxes(40);
+    }
     foreach (ap_delivery_targets_filtered([], $knownHosts) as $inbox) {
         if (isset($prioritySet[$inbox])) {
             continue;
