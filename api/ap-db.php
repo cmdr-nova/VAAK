@@ -4748,7 +4748,11 @@ function ap_profile_media_dir(): string
  * @param 'avatar'|'header' $kind
  * @return array{ok:bool,error?:string,url?:string,media_type?:string,path?:string}
  */
-function ap_profile_store_uploaded_image(array $file, string $kind): array
+/**
+ * $parsedBody: the file came from ap_masto_gap_parse_multipart (a PATCH body
+ * PHP 8.3 does not parse), so it is a temp file VAAK wrote, not a PHP upload.
+ */
+function ap_profile_store_uploaded_image(array $file, string $kind, bool $parsedBody = false): array
 {
     $kind = $kind === 'header' ? 'header' : 'avatar';
     $maxBytes = $kind === 'header' ? 5 * 1024 * 1024 : 2 * 1024 * 1024;
@@ -4763,7 +4767,11 @@ function ap_profile_store_uploaded_image(array $file, string $kind): array
 
     $tmp = (string) ($file['tmp_name'] ?? '');
     $size = (int) ($file['size'] ?? 0);
-    if ($tmp === '' || !is_uploaded_file($tmp)) {
+    $tmpOk = $parsedBody
+        ? ($tmp !== '' && is_file($tmp) && str_starts_with(basename($tmp), 'vaak-masto-up-')
+            && str_starts_with((string) realpath($tmp), (string) realpath(sys_get_temp_dir())))
+        : ($tmp !== '' && is_uploaded_file($tmp));
+    if (!$tmpOk) {
         return ['ok' => false, 'error' => 'Invalid upload.'];
     }
     if ($size <= 0 || $size > $maxBytes) {
