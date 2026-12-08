@@ -16,6 +16,7 @@ reference_load($api . '/ap-masto-entities.php', [
     'ap_masto_timeline_hashtag',
     'ap_masto_status_has_tag',
     'ap_masto_normalize_tag_name',
+    'ap_masto_timeline_home_merged',
 ]);
 reference_load($api . '/ap-lists.php', ['ap_masto_timeline_list', 'ap_masto_timeline_list_fill']);
 
@@ -166,5 +167,68 @@ rsort($sorted);
 paging_check($times === $sorted, 'tag timeline is newest-first across sources');
 $newer = ap_masto_timeline_hashtag('feet', 40, null, (string) array_values($tag)[5]['id']);
 paging_check(count($newer) === 5, 'tag since_id returns only newer posts (' . count($newer) . ')');
+
+// Merged Home (Ice Cubes): own posts and own boosts come from their own small
+// queries. When the followed read stops early, an own post from two months
+// ago must not land last on a page, or the next max_id skips every followed
+// post in between.
+function ap_masto_session_account_id(): string { return 'owner'; }
+function ap_masto_followed_tag_event_rows(int $cap): array { return []; }
+function ap_masto_followed_tags(int $x): array { return []; }
+function ap_masto_statuses_recent(int $n, ?string $before, ?string $after): array
+{
+    $sql = 'SELECT * FROM masto_statuses' . ($before !== null ? ' WHERE published < ?' : '')
+        . ' ORDER BY published DESC LIMIT ' . $n;
+    $st = ap_db()->prepare($sql);
+    $st->execute($before !== null ? [$before] : []);
+    return $st->fetchAll();
+}
+function ap_masto_own_reblogs_as_statuses(int $n, ?string $maxId): array { return []; }
+
+$db->exec('DELETE FROM events');
+$db->exec('DELETE FROM masto_statuses');
+$db->exec('DELETE FROM mentions');
+// Followed posts every minute for 1400 minutes; only 1 in 20 is visible,
+// so the followed read runs out of windows before it fills a page.
+$visibleMerged = 0;
+for ($i = 1; $i <= 1400; $i++) {
+    $blocked = $i % 20 !== 0;
+    $actor = $blocked ? 'https://b.example/users/blocked' : 'https://a.example/users/a';
+    $ins->execute([$i, $at($i), 'Create', $actor, 'https://a.example/notes/m' . $i, 'post ' . $i, 'log', 'public', null]);
+    $visibleMerged += $blocked ? 0 : 1;
+}
+// Own posts from about two months back.
+$ls = $db->prepare('INSERT INTO masto_statuses (local_id, published, content_text) VALUES (?, ?, ?)');
+for ($i = 1; $i <= 12; $i++) {
+    $ls->execute([$i, gmdate('Y-m-d\TH:i:s.000\Z', 1_800_000_000 - 60 * 86400 - $i * 60), 'own ' . $i]);
+}
+$meta = null;
+ap_masto_timeline_events('home', 45, null, null, false, true, $meta);
+paging_check(is_array($meta) && $meta['exhausted'] === false && $meta['floor'] !== '', 'events report where a cut-short read stopped');
+$page = ap_masto_timeline_home_merged(40, null, null, true);
+$floorTs = strtotime((string) $meta['floor']);
+foreach ($page as $status) {
+    paging_check(strtotime((string) $status['created_at']) >= $floorTs, 'merged page holds nothing older than the followed read ('
+        . $status['created_at'] . ')');
+}
+paging_check(($page[count($page) - 1]['account']['id'] ?? '') !== 'owner', 'last status of a cut-short page is not an old own post');
+
+// Walked like Ice Cubes, with enough followed posts per window: newest-first
+// from top to bottom, every followed post reached, own posts only after them.
+$db->exec('DELETE FROM events');
+$visibleMerged = 0;
+for ($i = 1; $i <= 1400; $i++) {
+    $blocked = $i % 7 !== 0;
+    $actor = $blocked ? 'https://b.example/users/blocked' : 'https://a.example/users/a';
+    $ins->execute([$i, $at($i), 'Create', $actor, 'https://a.example/notes/w' . $i, 'post ' . $i, 'log', 'public', null]);
+    $visibleMerged += $blocked ? 0 : 1;
+}
+$walk = paging_walk(static fn(int $l, ?string $m) => ap_masto_timeline_home_merged($l, $m, null, true), 40, 'merged home');
+$followed = array_filter($walk, static fn(array $s): bool => ($s['account']['id'] ?? '') !== 'owner');
+paging_check(count($followed) === $visibleMerged, 'merged Home reached ' . count($followed) . ' of ' . $visibleMerged . ' followed posts');
+$times = array_map(static fn(array $s): int => (int) strtotime((string) $s['created_at']), array_values($walk));
+$sorted = $times;
+rsort($sorted);
+paging_check($times === $sorted, 'merged Home never jumps back and forth in time');
 
 echo "masto-timeline-paging-smoke ok ({$checks} checks)\n";

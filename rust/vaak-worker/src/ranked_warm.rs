@@ -85,6 +85,9 @@ const MAX_TIMELINE: usize = 400;
 /// Fan-out uses the same ceiling so a new post does not chop the follow set back down.
 pub(crate) const HOME_MAX_TIMELINE: usize = 16_000;
 pub(crate) const PER_ACTOR_CAP: usize = 25;
+/// The head always keeps at least this much recent time, even when one loud
+/// account fills its per-author page faster than that.
+const HOME_HEAD_MIN_DEPTH_SECS: i64 = 6 * 3600;
 
 fn env_flag_default_true(name: &str) -> bool {
     match std::env::var(name) {
@@ -192,6 +195,62 @@ pub(crate) fn own_post_sort(created: i64, now: i64, algorithm_on: bool) -> i64 {
     } else {
         created
     }
+}
+
+/// Tracks how far back a per-author capped read is complete.
+///
+/// Home reads each followed account's newest [`PER_ACTOR_CAP`] posts. A quiet
+/// account's 25 posts can reach back months while a busy one's cover a day, so
+/// the merged list is only complete down to the newest point where a capped
+/// author stops. Below that the head held nothing but quiet accounts' old
+/// posts, and the older pages carried on from the oldest of them: scrolling
+/// jumped from yesterday to two months ago and skipped everything between.
+#[derive(Default)]
+pub(crate) struct CapCoverage {
+    per_author: HashMap<String, (usize, i64)>,
+}
+
+impl CapCoverage {
+    /// One raw row from a per-author capped read, before any filter drops it.
+    pub(crate) fn see(&mut self, author: &str, ts: i64) {
+        let author = norm_author(author);
+        if author.is_empty() || ts <= 0 {
+            return;
+        }
+        let entry = self.per_author.entry(author).or_insert((0, i64::MAX));
+        entry.0 += 1;
+        entry.1 = entry.1.min(ts);
+    }
+
+    /// Oldest time the read is complete back to, or None when no author hit
+    /// the cap (every followed post is already in the list).
+    pub(crate) fn boundary(&self) -> Option<i64> {
+        self.per_author
+            .values()
+            .filter(|(n, _)| *n >= PER_ACTOR_CAP)
+            .map(|(_, oldest)| *oldest)
+            .max()
+    }
+}
+
+/// Where the ranked Home head stops. Rows older than this are left to the
+/// keyset older pages (timeline_older.rs), which read every follow in time
+/// order. Never newer than [`HOME_HEAD_MIN_DEPTH_SECS`] ago.
+pub(crate) fn home_head_horizon(boundaries: &[Option<i64>], now: i64) -> Option<i64> {
+    let coverage = boundaries.iter().flatten().copied().max()?;
+    Some(coverage.min(now - HOME_HEAD_MIN_DEPTH_SECS))
+}
+
+/// Drop ranked rows placed below `horizon`. They come back, in order, on the
+/// older pages once the head is used up.
+fn trim_ranked_below(ranked: &mut Vec<Value>, horizon: i64) {
+    if !ranked.iter().any(|row| ranked_row_sort(row) >= horizon) {
+        return;
+    }
+    ranked.retain(|row| {
+        let sort = ranked_row_sort(row);
+        sort <= 0 || sort >= horizon
+    });
 }
 
 /// Whether `actor` is the Home owner: their fediverse actor, their Bluesky
@@ -485,6 +544,7 @@ async fn fetch_home_events(
     following: &[String],
     self_actor: &str,
     hidden: &hidden::HiddenSets,
+    coverage: &mut CapCoverage,
 ) -> Result<Vec<TimelineItem>> {
     let mut actor_ids: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -555,12 +615,14 @@ async fn fetch_home_events(
                 .unwrap_or_default()
                 .trim_end_matches('/')
                 .to_string();
+            let created: String = row.try_get::<_, Option<String>>(5)?.unwrap_or_default();
+            // Count every row the per-author LIMIT returned, kept or not.
+            coverage.see(&actor, parse_ts(&created));
             if actor.is_empty() || hidden.is_hidden(&actor) {
                 continue;
             }
             let summary: String = row.try_get::<_, Option<String>>(3)?.unwrap_or_default();
             let media: String = row.try_get::<_, Option<String>>(4)?.unwrap_or_default();
-            let created: String = row.try_get::<_, Option<String>>(5)?.unwrap_or_default();
             let visibility: String = row.try_get::<_, Option<String>>(6)?.unwrap_or_default();
             let object_id: String = row
                 .try_get::<_, Option<String>>(7)?
@@ -1065,6 +1127,7 @@ async fn fetch_bsky_keys(
     db: &Client,
     owner: i64,
     exclude_did: Option<&str>,
+    coverage: &mut CapCoverage,
 ) -> Result<Vec<BskyKey>> {
     let per_actor = PER_ACTOR_CAP as i64;
     // Home Bluesky is the owner's follow graph. bsky_post_observations also
@@ -1116,6 +1179,9 @@ async fn fetch_bsky_keys(
     .context("select bsky home rank keys")?;
     let mut out = Vec::new();
     for row in rows {
+        let did: String = row.try_get::<_, Option<String>>(2)?.unwrap_or_default();
+        let indexed: String = row.try_get::<_, Option<String>>(5)?.unwrap_or_default();
+        coverage.see(&did, parse_ts(&indexed));
         if let Some(key) = bsky_key_from_row(&row)? {
             out.push(key);
         }
@@ -3473,7 +3539,9 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let followed_tags = load_followed_tags(&db, owner_user_id).await;
     stages.mark("inputs");
 
-    let mut timeline = fetch_home_events(&db, &ap_following, &actor_id, &hidden).await?;
+    let mut fedi_coverage = CapCoverage::default();
+    let mut timeline =
+        fetch_home_events(&db, &ap_following, &actor_id, &hidden, &mut fedi_coverage).await?;
     timeline.extend(fetch_followed_tag_events(&db, &followed_tags, &hidden).await?);
     timeline.extend(fetch_own_outbox(&db, &actor_id).await?);
     if algorithm_on {
@@ -3578,7 +3646,9 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let mut ranked = rank_from_timeline_capped(timeline, None);
     stages.mark("rank");
 
-    let mut bsky = fetch_bsky_keys(&db, owner_user_id, own_did.as_deref()).await?;
+    let mut bsky_coverage = CapCoverage::default();
+    let mut bsky =
+        fetch_bsky_keys(&db, owner_user_id, own_did.as_deref(), &mut bsky_coverage).await?;
     if !followed_tags.is_empty() {
         let mut existing: HashSet<String> = bsky.iter().map(|row| row.uri.clone()).collect();
         for row in fetch_bsky_followed_tag_keys(
@@ -3733,6 +3803,14 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     }
 
     stages.mark("twins");
+    // Stop the head where every follow is still complete; older pages take
+    // over from there in time order.
+    if let Some(horizon) = home_head_horizon(
+        &[fedi_coverage.boundary(), bsky_coverage.boundary()],
+        chrono::Utc::now().timestamp(),
+    ) {
+        trim_ranked_below(&mut ranked, horizon);
+    }
     ranked = cap_deprioritized(ranked, &deprioritized_ids);
 
     if algorithm_on {
@@ -6009,5 +6087,79 @@ mod nostr_rank_tests {
         apply_nostr_burst_spread(&mut keys, Some("me"));
         assert!(keys[..6].iter().zip(&before[..6]).any(|(k, b)| k.sort < *b), "busy author pushed down");
         assert!(keys[6..].iter().zip(&before[6..]).all(|(k, b)| k.sort == *b), "own notes untouched");
+    }
+}
+
+#[cfg(test)]
+mod head_horizon_tests {
+    use super::*;
+
+    const DAY: i64 = 86_400;
+
+    fn row(id: &str, sort: i64) -> Value {
+        json!({"k": "event", "id": id, "s": "fediverse", "sort": sort})
+    }
+
+    #[test]
+    fn coverage_is_the_newest_point_a_capped_author_stops() {
+        let now = 1_800_000_000;
+        let mut cov = CapCoverage::default();
+        // Busy account: 25 posts over the last day. Complete back to 1 day ago.
+        for i in 0..PER_ACTOR_CAP as i64 {
+            cov.see("https://a.example/users/busy/", now - i * (DAY / 25));
+        }
+        // Quiet account: 25 posts over the last 60 days. Complete back to 60 days.
+        for i in 0..PER_ACTOR_CAP as i64 {
+            cov.see("https://b.example/users/quiet", now - i * (60 * DAY / 25));
+        }
+        // Account under the cap is complete all the way down.
+        cov.see("https://c.example/users/rare", now - 300 * DAY);
+        let busy_oldest = now - 24 * (DAY / 25);
+        assert_eq!(cov.boundary(), Some(busy_oldest));
+    }
+
+    #[test]
+    fn no_capped_author_means_no_horizon() {
+        let mut cov = CapCoverage::default();
+        cov.see("https://c.example/users/rare", 1_000);
+        assert_eq!(cov.boundary(), None);
+        assert_eq!(home_head_horizon(&[cov.boundary(), None], 2_000_000_000), None);
+    }
+
+    #[test]
+    fn horizon_keeps_at_least_six_hours_of_head() {
+        let now = 1_800_000_000;
+        // A bot filled 25 posts in the last hour.
+        assert_eq!(
+            home_head_horizon(&[Some(now - 3600), None], now),
+            Some(now - HOME_HEAD_MIN_DEPTH_SECS)
+        );
+        // Bluesky stops 3 days back, fediverse 2 days back: the newer wins.
+        assert_eq!(
+            home_head_horizon(&[Some(now - 2 * DAY), Some(now - 3 * DAY)], now),
+            Some(now - 2 * DAY)
+        );
+    }
+
+    #[test]
+    fn trim_drops_the_sparse_old_tail_only() {
+        let now = 1_800_000_000;
+        let mut ranked = vec![
+            row("1", now - 60),
+            row("2", now - DAY),
+            row("3", now - 40 * DAY),
+            row("4", now - 60 * DAY),
+        ];
+        trim_ranked_below(&mut ranked, now - 2 * DAY);
+        let ids: Vec<&str> = ranked.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn trim_never_empties_the_head() {
+        let now = 1_800_000_000;
+        let mut ranked = vec![row("1", now - 40 * DAY), row("2", now - 60 * DAY)];
+        trim_ranked_below(&mut ranked, now - DAY);
+        assert_eq!(ranked.len(), 2);
     }
 }
