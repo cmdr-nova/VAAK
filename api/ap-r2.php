@@ -762,6 +762,23 @@ function ap_masto_media_entity(array $row): array
 }
 
 /**
+ * Where a "see the 3D model" link should send people: the VAAK permalink
+ * (/vaak/@key/id) for a local note, not the old /users/{key}/notes/{id} page.
+ * Other URLs come back unchanged.
+ */
+function ap_note_model_view_url(string $postUrl): string
+{
+    if (!function_exists('ap_vaak_local_note_parts')) {
+        require_once __DIR__ . '/ap-vaak-status-route.php';
+    }
+    $parts = ap_vaak_local_note_parts($postUrl);
+    if ($parts === null) {
+        return $postUrl;
+    }
+    return 'https://mkultra.monster/vaak/@' . $parts['key'] . '/' . $parts['id'];
+}
+
+/**
  * Wafrn-compatible 3D model notice (Wafrn PR 1036). Servers that cannot show a
  * .glb get a link to the post in the content; the `3DModelNotice` tag names
  * that exact HTML so servers that show the model (Wafrn, VAAK) strip it again.
@@ -779,6 +796,7 @@ function ap_note_add_model_notice(array $note, string $postUrl): array
     if (!$hasModel || !str_starts_with($postUrl, 'https://')) {
         return $note;
     }
+    $postUrl = ap_note_model_view_url($postUrl);
     $host = (string) (parse_url($postUrl, PHP_URL_HOST) ?? '');
     $notice = '<p><a href="' . htmlspecialchars($postUrl, ENT_QUOTES, 'UTF-8') . '">View this post on '
         . htmlspecialchars($host, ENT_QUOTES, 'UTF-8') . ' to see the 3D model</a></p>';

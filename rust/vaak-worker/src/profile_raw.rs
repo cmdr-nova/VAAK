@@ -230,7 +230,7 @@ fn raw_media(obj:&Value,f:&RawProfileFacts)->Vec<Value>{
   let url=att.get("url").and_then(Value::as_str).or_else(||att.get("url").and_then(|v|v.get("href")).and_then(Value::as_str)).unwrap_or("");
   let mt=string(&att,"mediaType").to_ascii_lowercase();let kind=string(&att,"type");
   let video=static_regex!(r"(?i)\.(mp4|webm|mov|m4v|m3u8)(?:[?#].*)?$").is_match(url);
-  if url.starts_with("https://")&&(mt.starts_with("image/")||mt.starts_with("video/")||mt.starts_with("audio/")||matches!(kind,"Image"|"Video"|"Audio")||matches!(mt.as_str(),"application/x-mpegurl"|"application/vnd.apple.mpegurl")||video){media.push(json!({"url":url,"mediaType":if mt.is_empty(){Value::Null}else{Value::String(mt)},"preview_url":f.media_preview_by_url.get(url).cloned().unwrap_or_default()}));}
+  if url.starts_with("https://")&&(mt.starts_with("image/")||mt.starts_with("video/")||mt.starts_with("audio/")||matches!(kind,"Image"|"Video"|"Audio")||matches!(mt.as_str(),"application/x-mpegurl"|"application/vnd.apple.mpegurl")||video||card::is_model(url,&mt)){media.push(json!({"url":url,"mediaType":if mt.is_empty(){Value::Null}else{Value::String(mt)},"preview_url":f.media_preview_by_url.get(url).cloned().unwrap_or_default()}));}
  }
  media
 }
@@ -323,6 +323,14 @@ mod tests{
  }
  /// The production fallback: backfilled bodies carry handles PHP discovers
  /// itself. Admitted discovery paints them; absent or stale discovery bails.
+ #[test]
+ fn raw_media_keeps_3d_models(){
+  let profile=RawProfileFacts{card:presentation_facts(),actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:None,status_id:String::new(),own_note:false,guest:true,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None};
+  let obj=json!({"attachment":[{"type":"Document","mediaType":"model/gltf-binary","url":"https://media.example/m.glb"},{"type":"Document","mediaType":"application/pdf","url":"https://media.example/a.pdf"}]});
+  let media=raw_media(&obj,&profile);
+  assert_eq!(media.len(),1);
+  assert!(card::media_row(&media,false).contains("media-model-card"));
+ }
  #[tokio::test]
  async fn raw_body_mentions_use_admitted_discovery(){
   let text="hi @alice.bsky.social, @user@host.example and @nobody (a@b.com)";
