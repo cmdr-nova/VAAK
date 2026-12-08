@@ -12,6 +12,17 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.112.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.112.0) - 2026-12-08
+
+### ✨ Features
+* Fill quoted author on boosted quote posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/510
+* Keep Home scroll in order instead of jumping months back by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/511
+* Run slow saves in the background with retries by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/513
+### ⚡ Performance
+* Paint cold Notifications pages natively instead of PHP by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/512
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.111.0...v0.112.0
+
 ## [0.111.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.111.0) - 2026-12-08
 
 ### ✨ Features
