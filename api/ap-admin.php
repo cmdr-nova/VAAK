@@ -27909,6 +27909,52 @@ if ($isPartial && in_array($view, ['home', 'feed', 'local'], true)) {
     } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
+    // One just-published post of the signed-in account, painted alone so the
+    // composer can put it on Home at once. One primary-key read: no head
+    // query, no Bluesky decode, no wait on federation or mirroring (those are
+    // already queued). Anything that is not this account's own post (or a
+    // reply to someone else) answers 204 and the client keeps its usual path.
+    if ($view === 'home' && isset($_GET['own_post'])) {
+        header('Cache-Control: private, no-store');
+        $ownPostId = rtrim(trim((string) $_GET['own_post']), '/');
+        $ownPostActor = rtrim((string) ($GLOBALS['vaak_actor_id'] ?? ''), '/');
+        $ownPostRow = null;
+        if ($ownPostActor !== '' && $ownPostId !== '' && strlen($ownPostId) <= 512
+            && str_starts_with($ownPostId, $ownPostActor . '/notes/')) {
+            try {
+                $ownPostSt = ap_db()->prepare('SELECT * FROM outbox_notes WHERE id IN (?, ?) LIMIT 1');
+                $ownPostSt->execute([$ownPostId, $ownPostId . '/']);
+                $ownPostRow = $ownPostSt->fetch() ?: null;
+            } catch (Throwable $e) {
+                $ownPostRow = null;
+            }
+        }
+        $ownPostItem = is_array($ownPostRow) ? [
+            'kind' => 'outbox',
+            'sort' => strtotime((string) ($ownPostRow['published'] ?? '')) ?: 0,
+            'row' => $ownPostRow,
+        ] : null;
+        // A reply qualifies only when it threads under this account's own
+        // post; the shared card then paints parent + reply as one thread card.
+        $ownPostParent = is_array($ownPostRow) ? rtrim(trim((string) ($ownPostRow['in_reply_to'] ?? '')), '/') : '';
+        if ($ownPostItem === null
+            || ($ownPostParent !== '' && !str_starts_with($ownPostParent, $ownPostActor . '/notes/'))
+            || ap_normalize_visibility($ownPostRow['visibility'] ?? 'public') === 'direct'
+            || admin_timeline_item_muted_by_words($ownPostItem)) {
+            http_response_code(204);
+            exit;
+        }
+        ob_start();
+        admin_render_timeline_item($ownPostItem, $followingIds, 'home');
+        $ownPostHtml = (string) ob_get_clean();
+        if (trim($ownPostHtml) === '') {
+            http_response_code(204);
+            exit;
+        }
+        header('Content-Type: text/html; charset=utf-8');
+        echo $ownPostHtml;
+        exit;
+    }
     // Live poll: items newer than the client's current head (no scroll jump on server).
     $wantNewer = isset($_GET['newer']) && (string) $_GET['newer'] === '1';
     $wantStream = isset($_GET['stream']) && (string) $_GET['stream'] === '1';

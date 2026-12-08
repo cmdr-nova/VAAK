@@ -1777,6 +1777,91 @@
     return true;
   };
 
+  // The author's own new post goes on Home the moment the composer closes.
+  // It is fetched on its own (one row, one card), so it does not wait for a
+  // head poll, the SSE stream, federation or the Bluesky mirror. The poll
+  // cursor stays where it is: posts that arrived meanwhile still reach the
+  // New posts bar, and the later poll copy of this post is dropped by the
+  // usual card-key check against what is on screen.
+  function dropOwnFromPending(ownKeys) {
+    if (!pendingHtml || pendingCount <= 0) return;
+    const wrap = document.createElement('div');
+    wrap.innerHTML = pendingHtml;
+    const cards = collectPollCards(wrap);
+    let removed = 0;
+    cards.forEach((el) => {
+      if (!cardIsKnown(ownKeys, el)) return;
+      el.remove();
+      removed++;
+    });
+    if (!removed) return;
+    pendingHtml = wrap.innerHTML;
+    pendingCount = Math.max(0, pendingCount - removed);
+    pendingSourceCount = Math.max(0, pendingSourceCount - removed);
+    if (pendingCount <= 0) {
+      pendingHtml = '';
+      pendingCount = 0;
+      pendingSourceCount = 0;
+    }
+    updateNewBtn();
+  }
+  async function insertOwnPost(noteId) {
+    noteId = String(noteId || '').trim();
+    syncLiveTimelineView();
+    if (!noteId || viewName !== 'home' || !items || !items.isConnected) return false;
+    if (isNotifTimeline || isOutboxTimeline || isBskyTimeline) return false;
+    const requestItems = items;
+    const requestGeneration = timelineGeneration;
+    let raw = '';
+    try {
+      const res = await fetch('?view=home&partial=1&own_post=' + encodeURIComponent(noteId), {
+        credentials: 'same-origin',
+        headers: { 'Accept': 'text/html' },
+        cache: 'no-store'
+      });
+      if (!res.ok || res.status !== 200) return false;
+      raw = await res.text();
+    } catch (e) {
+      return false;
+    }
+    if (items !== requestItems || timelineGeneration !== requestGeneration || !requestItems.isConnected) return false;
+    if (!raw || !raw.trim()) return false;
+    const wrap = document.createElement('div');
+    wrap.innerHTML = raw.trim();
+    const cards = collectPollCards(wrap);
+    if (!cards.length) return false;
+    const ownKeys = {};
+    cards.forEach((el) => rememberTimelineCard(ownKeys, el));
+    // A stream or poll that saw the post first parked it behind the bar.
+    dropOwnFromPending(ownKeys);
+    const onScreen = {};
+    items.querySelectorAll('article.tweet, .tweet-thread-seg').forEach((el) => rememberTimelineCard(onScreen, el));
+    const fresh = cards.filter((el) => !cardIsKnown(onScreen, el));
+    if (!fresh.length) return true;
+    const out = document.createElement('div');
+    fresh.forEach((el) => out.appendChild(el));
+    // A self-reply comes back as a thread card that carries its parent.
+    // Take the parent's standalone card (or its older thread card) off the
+    // list so the post is not shown twice.
+    reconcileThreadAncestors(out);
+    const html = out.innerHTML;
+    const prevHeight = sc.height();
+    const prevTop = sc.top();
+    const atHead = nearTop();
+    items.insertAdjacentHTML('afterbegin', html);
+    offset += fresh.length;
+    items.dataset.offset = String(offset);
+    if (typeof window.novaEnhanceTweetFolds === 'function') window.novaEnhanceTweetFolds(items);
+    if (typeof window.novaEnqueueBoostHydrates === 'function') window.novaEnqueueBoostHydrates(items);
+    if (atHead) {
+      sc.setTop(0, false);
+    } else {
+      sc.setTop(prevTop + (sc.height() - prevHeight), false);
+    }
+    return true;
+  }
+  window.novaInsertOwnPost = insertOwnPost;
+
   function loadDeferredSuggestions() {
     const slot = document.getElementById('home-suggestions-slot');
     if (!slot || slot.dataset.deferred !== '1') return;
