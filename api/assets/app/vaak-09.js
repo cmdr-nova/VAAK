@@ -1041,10 +1041,21 @@
     return parked;
   }
 
+  // Short paths the server named for a post or a Bluesky feed, so a parked
+  // column restored later gets the same address without asking again.
+  const prettyHrefs = new Map();
+  function prettyKey(view, extra) {
+    if (view === 'status' && extra.object) return 'status:' + extra.object;
+    if (view === 'bluesky' && extra.feed) return 'bluesky:' + extra.feed;
+    return '';
+  }
   function pushSoftHistory(view, filter, extra, prettyHref) {
     extra = extra && typeof extra === 'object' ? extra : {};
-    // A remote post's short path comes from the shell (X-VAAK-Status-Href).
-    const href = (prettyHref && /^\/vaak\/@[^\s]*$/.test(prettyHref))
+    // Short paths come from the shell (X-VAAK-Status-Href, X-VAAK-View-Href).
+    const key = prettyKey(view, extra);
+    if (prettyHref && key) prettyHrefs.set(key, prettyHref);
+    else if (!prettyHref && key) prettyHref = prettyHrefs.get(key) || '';
+    const href = (prettyHref && /^\/vaak\/(?:@|feed\/@|list\/@)[^\s]*$/.test(prettyHref))
       ? prettyHref
       : (typeof window.vaakSoftViewHref === 'function')
         ? window.vaakSoftViewHref(view, filter, extra)
@@ -1349,7 +1360,9 @@
       if (feedEl) { try { feedEl.scrollTop = 0; } catch (e) {} }
       updateChrome(view);
       if (push !== false) {
-        pushSoftHistory(view, filter, extra, view === 'status' ? (res.headers.get('X-VAAK-Status-Href') || '') : '');
+        pushSoftHistory(view, filter, extra, view === 'status'
+          ? (res.headers.get('X-VAAK-Status-Href') || '')
+          : view === 'bluesky' ? (res.headers.get('X-VAAK-View-Href') || '') : '');
       }
       if (typeof window.novaEnhanceTweetFolds === 'function') {
         const foldRoot = document.getElementById('timeline-items') || main.querySelector('.feed');
@@ -1496,6 +1509,12 @@
         return;
       }
       softNavProfile(u.href, false);
+      return;
+    }
+    if (/^\/vaak\/(?:feed|list)\/@[^/]+\/[^/]+\/?$/.test(u.pathname)) {
+      const fs = history.state && history.state.extra;
+      if (fs && fs.feed && history.state.vaakSoft === 'bluesky') softNavTo('bluesky', false, '', fs);
+      else window.location.reload();
       return;
     }
     if (typeof window.vaakRemoteShortStatusPath === 'function' && window.vaakRemoteShortStatusPath(u)) {

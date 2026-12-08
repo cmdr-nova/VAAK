@@ -308,4 +308,65 @@ rpp_check(str_contains($admin, '$earlyStatusCanon = ap_vaak_remote_status_pretty
 $js09 = (string) file_get_contents($root . '/api/assets/app/vaak-09.js');
 rpp_check(str_contains($js09, "res.headers.get('X-VAAK-Status-Href')"), 'soft-nav pushes the post short path');
 
+// Bluesky feeds and DM threads.
+$GLOBALS['rpp_bsky'][] = ['actor_ref' => 'feeds.example.com', 'did' => 'did:plc:feeds', 'handle' => 'feeds.example.com'];
+rpp_check(
+    ap_vaak_pretty_feed_path('at://did:plc:feeds/app.bsky.feed.generator/whats-hot') === '/vaak/feed/@feeds.example.com/whats-hot',
+    'custom feed uses the creator handle'
+);
+rpp_check(
+    ap_vaak_pretty_feed_path('at://did:plc:unknown/app.bsky.graph.list/3kl') === '/vaak/list/@did:plc:unknown/3kl',
+    'list feed, DID when no handle'
+);
+rpp_check(ap_vaak_pretty_feed_path('following') === null, 'built-in feeds keep ?view=bluesky');
+rpp_check(ap_vaak_pretty_dm_path('https://mastodon.social/users/hellyeahbot') === '/vaak/dms/@hellyeahbot@mastodon.social', 'DM with a remote account');
+rpp_check(ap_vaak_pretty_dm_path('https://mkultra.monster/users/Shana_Flux') === '/vaak/dms/@shana_flux', 'DM with a local account');
+rpp_check(ap_vaak_pretty_dm_path('https://unknown.example/u/x') === null, 'unknown peer keeps the query form');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/feed/@feeds.example.com/whats-hot'];
+$_GET = [];
+ap_vaak_apply_remote_profile_request();
+ap_vaak_apply_remote_status_request();
+rpp_check($_GET === [], 'feed paths are not profile or post paths');
+ap_vaak_apply_pretty_app_request();
+rpp_check(($_GET['view'] ?? '') === 'bluesky', 'feed path opens the Bluesky view');
+ap_vaak_resolve_pretty_app_hints(1);
+rpp_check(($_GET['feed'] ?? '') === 'at://did:plc:feeds/app.bsky.feed.generator/whats-hot', 'feed path maps back to the feed URI');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/index.php?vaak_app_kind=list&vaak_app_ref=did:plc:unknown&vaak_app_id=3kl'];
+$_GET = ['vaak_app_kind' => 'list', 'vaak_app_ref' => 'did:plc:unknown', 'vaak_app_id' => '3kl'];
+ap_vaak_apply_pretty_app_request();
+ap_vaak_resolve_pretty_app_hints(1);
+rpp_check(($_GET['feed'] ?? '') === 'at://did:plc:unknown/app.bsky.graph.list/3kl', 'Caddy rewrite params give the list URI');
+rpp_check(!isset($_GET['vaak_app_kind']) && !isset($_GET['vaak_feed_ref']), 'hint params removed');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/dms/@hellyeahbot@mastodon.social'];
+$_GET = [];
+ap_vaak_apply_pretty_app_request();
+rpp_check(($_GET['view'] ?? '') === 'dms' && ($_GET['vaak_dm_acct'] ?? '') === 'hellyeahbot@mastodon.social', 'DM path hands the acct to the app');
+ap_vaak_resolve_pretty_app_hints(1);
+rpp_check(($_GET['peer'] ?? '') === 'https://mastodon.social/users/hellyeahbot', 'DM path maps back to the peer');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/dms/@shana_flux'];
+$_GET = [];
+ap_vaak_apply_pretty_app_request();
+rpp_check(($_GET['peer'] ?? '') === 'https://mkultra.monster/users/shana_flux', 'local DM path needs no lookup');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/dms/@x@y.example?peer=https%3A%2F%2Fz.example%2Fu%2Fz'];
+$_GET = ['peer' => 'https://z.example/u/z'];
+ap_vaak_apply_pretty_app_request();
+ap_vaak_resolve_pretty_app_hints(1);
+rpp_check(($_GET['peer'] ?? '') === 'https://z.example/u/z', 'an explicit peer wins over the path');
+
+rpp_check(
+    (function () { $_SERVER = ['REQUEST_URI' => '/vaak/feed/@a.example/bad id']; $_GET = []; return ap_vaak_pretty_app_from_request(); })() === null,
+    'bad rkeys are refused'
+);
+
+$admin = (string) file_get_contents($root . '/api/ap-admin.php');
+rpp_check(str_contains($admin, "header('X-VAAK-View-Href: ' . \$shellFeedHref);"), 'Bluesky shell names the feed short path');
+rpp_check(str_contains($admin, 'data-dm-href="'), 'DM workspace names its short path');
+$js02 = (string) file_get_contents($root . '/api/assets/app/vaak-02.js');
+rpp_check(str_contains($js02, "next.getAttribute('data-dm-href') || href"), 'DM swaps push the short path');
+
 echo "vaak-remote-profile-path-smoke: {$checks} checks ok\n";
