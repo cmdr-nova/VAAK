@@ -32306,48 +32306,124 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
         <?php else: ?><div class="empty">No Ask target was provided.</div><?php endif; ?>
 
       <?php elseif ($view === 'asks'): ?>
-        <?php $askRows = []; try {
-          $st = ap_db()->prepare('SELECT * FROM ap_asks WHERE owner_user_id = ? AND asked_actor = ? ORDER BY created_at DESC LIMIT 100');
-          $st->execute([$vaakOwnerId, $vaakActorId]);
-          $askRows = $st->fetchAll() ?: [];
-        } catch (Throwable $e) {} ?>
-        <h2 style="font-size:1.05rem;margin:0 0 .5rem">Asks</h2><p class="meta">Wafrn-compatible questions received by this account, from the fediverse and from Bluesky. They are private until you answer them in a post.</p>
-        <?php $askAllowNow = ap_ask_allow_from((int) $vaakOwnerId); ?>
-        <form class="composer ask-settings" method="post" action="?view=asks" style="margin:.6rem 0 1rem">
-          <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
-          <input type="hidden" name="action" value="ask_settings_save">
-          <label for="ask-allow-from" style="font-weight:600">Who can send you Asks</label>
-          <select id="ask-allow-from" name="allow_from" style="max-width:100%">
-            <?php foreach (['anyone' => 'Anyone signed in', 'following' => 'People I follow', 'followers' => 'People who follow me', 'mutuals' => 'Mutuals only'] as $askAllowValue => $askAllowLabel): ?>
-              <option value="<?= h($askAllowValue) ?>" <?= $askAllowNow === $askAllowValue ? 'selected' : '' ?>><?= h($askAllowLabel) ?></option>
+        <?php
+          // Asks inbox: Unanswered / Answered tabs, 20 per page, newest first.
+          $askTab = (string) ($_GET['tab'] ?? 'unanswered') === 'answered' ? 'answered' : 'unanswered';
+          $askPerPage = 20;
+          $askPage = max(1, (int) ($_GET['page'] ?? 1));
+          $askCounts = ['unanswered' => 0, 'answered' => 0];
+          $askRows = [];
+          try {
+            $st = ap_db()->prepare('SELECT answered, COUNT(*) AS n FROM ap_asks WHERE owner_user_id = ? AND asked_actor = ? GROUP BY answered');
+            $st->execute([$vaakOwnerId, $vaakActorId]);
+            foreach ($st->fetchAll() ?: [] as $askCountRow) {
+              $askCounts[!empty($askCountRow['answered']) ? 'answered' : 'unanswered'] += (int) $askCountRow['n'];
+            }
+            $askPages = max(1, (int) ceil($askCounts[$askTab] / $askPerPage));
+            $askPage = min($askPage, $askPages);
+            $st = ap_db()->prepare('SELECT * FROM ap_asks WHERE owner_user_id = ? AND asked_actor = ? AND answered = ? ORDER BY created_at DESC, id DESC LIMIT ' . $askPerPage . ' OFFSET ' . (($askPage - 1) * $askPerPage));
+            $st->execute([$vaakOwnerId, $vaakActorId, $askTab === 'answered' ? 1 : 0]);
+            $askRows = $st->fetchAll() ?: [];
+          } catch (Throwable $e) { $askPages = 1; }
+          $askHref = static fn(string $tab, int $page = 1): string => '?view=asks&tab=' . rawurlencode($tab) . ($page > 1 ? '&page=' . $page : '');
+          $askHere = $askHref($askTab, $askPage);
+          $askAllowNow = ap_ask_allow_from((int) $vaakOwnerId);
+          $askAllowLabels = ['anyone' => 'Anyone signed in', 'following' => 'People I follow', 'followers' => 'People who follow me', 'mutuals' => 'Mutuals only'];
+          $askOn = ap_ask_owner_accepts_asks((string) $vaakActorKey);
+        ?>
+        <div class="asks-page">
+          <header class="asks-head">
+            <div>
+              <h2>Asks</h2>
+              <p class="meta">Questions from the fediverse and Bluesky. They stay private until you answer them in a post.</p>
+            </div>
+            <details class="asks-settings">
+              <summary><span class="asks-settings-label"><?= $askOn ? h($askAllowLabels[$askAllowNow] ?? 'Anyone signed in') : 'Asks are off' ?></span><span aria-hidden="true">▾</span></summary>
+              <form method="post" action="<?= h($askHere) ?>" class="asks-settings-form">
+                <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+                <input type="hidden" name="action" value="ask_settings_save">
+                <fieldset>
+                  <legend>Who can send you Asks</legend>
+                  <?php foreach ($askAllowLabels as $askAllowValue => $askAllowLabel): ?>
+                    <label class="asks-radio"><input type="radio" name="allow_from" value="<?= h($askAllowValue) ?>" <?= $askAllowNow === $askAllowValue ? 'checked' : '' ?>> <?= h($askAllowLabel) ?></label>
+                  <?php endforeach; ?>
+                </fieldset>
+                <p class="meta">Shared with Wafrn and Bluesky so they only offer Asks to people you allow.<?= $askOn ? '' : ' Asks are turned off in Settings &gt; Profile, so nobody can ask you right now.' ?></p>
+                <button class="btn btn-primary" type="submit">Save</button>
+              </form>
+            </details>
+          </header>
+
+          <nav class="asks-tabs" role="tablist" aria-label="Asks">
+            <?php foreach (['unanswered' => 'Unanswered', 'answered' => 'Answered'] as $askTabKey => $askTabLabel): ?>
+              <a class="btn <?= $askTab === $askTabKey ? 'btn-primary' : 'btn-ghost' ?>" role="tab" aria-selected="<?= $askTab === $askTabKey ? 'true' : 'false' ?>" href="<?= h($askHref($askTabKey)) ?>"><?= h($askTabLabel) ?> <span class="asks-count"><?= (int) $askCounts[$askTabKey] ?></span></a>
             <?php endforeach; ?>
-          </select>
-          <div class="composer-actions"><span class="meta">Shared with Wafrn and Bluesky so they only offer Asks to people you allow. Asks can be turned off in Settings &gt; Profile.</span><button class="btn btn-primary" type="submit">Save</button></div>
-        </form>
-        <?php if (!$askRows): ?><?= admin_mascot_empty('No Asks yet.') ?><?php endif; ?>
-        <div class="asks-list">
-        <?php foreach ($askRows as $ask): ?>
-          <article class="tweet">
-            <?php $askWho = ap_ask_actor_identity((string) ($ask['asker_actor'] ?? '')); ?>
-            <div class="meta">From <?= h(trim((string) ($askWho['display_name'] ?? '') . ' ' . (string) ($askWho['handle'] ?? '')) ?: (string) ($ask['asker_actor'] ?? 'anonymous')) ?><?= trim((string) ($ask['bsky_uri'] ?? '')) !== '' ? ' · via Bluesky' : '' ?> · <?= h((string) ($ask['created_at'] ?? '')) ?><?= !empty($ask['answered']) ? ' · answered' : '' ?></div>
-            <div class="body" style="margin-top:.45rem;white-space:pre-wrap"><?= h((string) ($ask['question'] ?? '')) ?></div>
-            <?php if (empty($ask['answered'])): ?>
-              <form class="composer" method="post" action="?view=asks" style="margin-top:.75rem">
-                <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
-                <input type="hidden" name="action" value="ask_answer">
-                <input type="hidden" name="ask_id" value="<?= (int) ($ask['id'] ?? 0) ?>">
-                <textarea name="content" maxlength="2000" required placeholder="Write your answer…" style="min-height:5rem"></textarea>
-                <div class="composer-actions"><span class="meta">Your answer will be posted publicly.</span><button class="btn btn-primary" type="submit">Answer &amp; post</button></div>
-              </form>
-              <form method="post" action="?view=asks" style="margin-top:.4rem">
-                <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
-                <input type="hidden" name="action" value="ask_ignore">
-                <input type="hidden" name="ask_id" value="<?= (int) ($ask['id'] ?? 0) ?>">
-                <button class="btn btn-ghost" type="submit">Ignore / delete</button>
-              </form>
-            <?php endif; ?>
-          </article>
-        <?php endforeach; ?>
+          </nav>
+
+          <?php if (!$askRows): ?>
+            <?= admin_mascot_empty($askTab === 'answered' ? 'No answered Asks yet.' : 'No Asks waiting. You’re all caught up.') ?>
+          <?php endif; ?>
+          <div class="asks-list">
+          <?php foreach ($askRows as $ask): ?>
+            <?php
+              $askWho = ap_ask_actor_identity((string) ($ask['asker_actor'] ?? ''));
+              $askWhoName = trim((string) ($askWho['display_name'] ?? '')) ?: 'Someone';
+              $askWhoHandle = trim((string) ($askWho['handle'] ?? ''));
+              $askWhoActor = rtrim((string) ($ask['asker_actor'] ?? ''), '/');
+              $askWhoHref = str_starts_with($askWhoActor, 'https://') ? admin_profile_app_href($askWhoActor, 'asks') : '';
+              $askAvatar = (string) ($askWho['avatar'] ?? '');
+              $askViaBsky = trim((string) ($ask['bsky_uri'] ?? '')) !== '';
+              $askWhen = (string) ($ask['created_at'] ?? '');
+              $askAnswerNote = trim((string) ($ask['answer_note_id'] ?? ''));
+            ?>
+            <article class="tweet ask-item<?= !empty($ask['answered']) ? ' is-answered' : '' ?>">
+              <div class="ask-item-head">
+                <?php if (str_starts_with($askAvatar, 'https://') || str_starts_with($askAvatar, '/')): ?>
+                  <img class="ask-item-avatar" src="<?= h($askAvatar) ?>" alt="" width="40" height="40" loading="lazy" referrerpolicy="no-referrer">
+                <?php else: ?>
+                  <span class="ask-item-avatar" aria-hidden="true">?</span>
+                <?php endif; ?>
+                <div class="ask-item-who">
+                  <?php if ($askWhoHref !== ''): ?><a href="<?= h($askWhoHref) ?>"><b><?= h($askWhoName) ?></b></a><?php else: ?><b><?= h($askWhoName) ?></b><?php endif; ?>
+                  <span class="meta"><?= h($askWhoHandle) ?></span>
+                </div>
+                <div class="ask-item-meta meta">
+                  <span class="ask-chip"><?= $askViaBsky ? 'Bluesky' : 'Fediverse' ?></span>
+                  <?php if ($askWhen !== ''): ?><time datetime="<?= h($askWhen) ?>" title="<?= h($askWhen) ?>"><?= h(relative_time($askWhen)) ?></time><?php endif; ?>
+                </div>
+              </div>
+              <blockquote class="ask-item-question"><?= h((string) ($ask['question'] ?? '')) ?></blockquote>
+              <?php if (empty($ask['answered'])): ?>
+                <form class="composer ask-item-answer" method="post" action="<?= h($askHere) ?>">
+                  <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+                  <input type="hidden" name="action" value="ask_answer">
+                  <input type="hidden" name="ask_id" value="<?= (int) ($ask['id'] ?? 0) ?>">
+                  <textarea name="content" maxlength="2000" required placeholder="Write your answer…" aria-label="Your answer"></textarea>
+                  <div class="ask-item-actions">
+                    <span class="meta">Posted publicly<?= $askViaBsky ? ', linked to the Bluesky Ask' : '' ?>.</span>
+                    <button class="btn btn-ghost" type="submit" form="ask-ignore-<?= (int) ($ask['id'] ?? 0) ?>">Ignore</button>
+                    <button class="btn btn-primary" type="submit">Answer &amp; post</button>
+                  </div>
+                </form>
+                <form id="ask-ignore-<?= (int) ($ask['id'] ?? 0) ?>" method="post" action="<?= h($askHere) ?>" hidden>
+                  <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+                  <input type="hidden" name="action" value="ask_ignore">
+                  <input type="hidden" name="ask_id" value="<?= (int) ($ask['id'] ?? 0) ?>">
+                </form>
+              <?php elseif ($askAnswerNote !== '' && str_starts_with($askAnswerNote, 'https://')): ?>
+                <div class="ask-item-actions"><a class="btn btn-ghost" href="<?= h(admin_status_href($askAnswerNote, 'asks')) ?>">View your answer →</a></div>
+              <?php endif; ?>
+            </article>
+          <?php endforeach; ?>
+          </div>
+
+          <?php if (($askPages ?? 1) > 1): ?>
+            <nav class="asks-pager" aria-label="Asks pages">
+              <?php if ($askPage > 1): ?><a class="btn btn-ghost" href="<?= h($askHref($askTab, $askPage - 1)) ?>">← Newer</a><?php else: ?><span></span><?php endif; ?>
+              <span class="meta">Page <?= (int) $askPage ?> of <?= (int) $askPages ?></span>
+              <?php if ($askPage < $askPages): ?><a class="btn btn-ghost" href="<?= h($askHref($askTab, $askPage + 1)) ?>">Older →</a><?php else: ?><span></span><?php endif; ?>
+            </nav>
+          <?php endif; ?>
         </div>
 
       <?php elseif ($view === 'friend_servers'): ?>
