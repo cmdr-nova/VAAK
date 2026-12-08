@@ -890,6 +890,7 @@
   // Bound fetch AND JSON decoding, coalesce triggers, and retain the last valid
   // state on errors. A deadline race also releases an uncooperative transport.
   let notifPollInFlight = null;
+  let notifLiveTip = '';
   let notifPollGeneration = 0;
   let notifPollSuspended = false;
   const notifOwnerKey = () => String(window.VAAK_ACTOR_KEY || window.VAAK_USERNAME || '');
@@ -932,6 +933,12 @@
         opts.phyrianPending = data.phyrian_pending;
       }
       applyInboxUnread(data.count, data.dm_count, opts);
+      // Notifications is open and something new arrived: let it paint the new
+      // cards. Once per unread tip, so a row a filter hides cannot refetch forever.
+      if (notifView && unreadTip && String(unreadTip) !== notifLiveTip) {
+        notifLiveTip = String(unreadTip);
+        try { window.dispatchEvent(new CustomEvent('vaak:notif-activity')); } catch (e) {}
+      }
     }).catch(() => {}).finally(() => {
       clearTimeout(timer);
       if (notifPollInFlight === flight) notifPollInFlight = null;

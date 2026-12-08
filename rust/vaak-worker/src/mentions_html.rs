@@ -963,6 +963,21 @@ struct HtmlPage {
     has_more: Option<bool>,
 }
 
+/// Stamp a card with its newest notification id and like/boost group so an
+/// open Notifications page can put only newer cards on top (vaak-09.js
+/// `vaakMergeNewNotifications`). Phyrian rows carry no numeric id.
+fn tag_notif_card(card: String, row: &Value, facts: &GroupingFacts) -> String {
+    let raw = row.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = if raw.starts_with("phyrian") { String::new() } else { digits_only(raw) };
+    if id.is_empty() || !card.starts_with("<article ") {
+        return card;
+    }
+    let group = resolved_group_key(row, facts)
+        .map(|g| format!(" data-notif-group=\"{}\"", esc(&g)))
+        .unwrap_or_default();
+    format!("<article data-notif-id=\"{id}\"{group} {}", &card["<article ".len()..])
+}
+
 /// Database page on a warm-list miss (default on). `VAAK_MENTIONS_HTML_DB=0`
 /// restores the old behaviour: a miss goes back to PHP.
 fn db_page_enabled() -> bool {
@@ -1398,15 +1413,12 @@ pub async fn mentions_html_fill(
     }
     // Like/boost avatar-stack grouping (0.7.3) — parity with PHP stream.
     for grouped in grouped_rows {
-        if grouped.count > 1 {
-            html.push_str(&paint_grouped_card(&grouped, &viewer_actor));
+        let card = if grouped.count > 1 {
+            paint_grouped_card(&grouped, &viewer_actor)
         } else {
-            html.push_str(&paint_notif_card_follows(
-                &grouped.row,
-                &viewer_actor,
-                &following,
-            ));
-        }
+            paint_notif_card_follows(&grouped.row, &viewer_actor, &following)
+        };
+        html.push_str(&tag_notif_card(card, &grouped.row, &facts));
     }
 
     let has_more = report.has_more.unwrap_or(report.primary_count as i64 >= limit) && !next_max_id.is_empty();

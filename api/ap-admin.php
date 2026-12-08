@@ -30764,91 +30764,120 @@ function admin_notifications_page(int $limit, ?string $maxId, array $types = [])
 function admin_render_notification_stream(array $rows, array $followingIds, array $followerIds): void
 {
     foreach (admin_group_notification_rows($rows) as $n) {
-        $count = (int) ($n['_group_count'] ?? 1);
-        if ($count <= 1) {
-            admin_render_notification_card($n, $followingIds, $followerIds);
+        ob_start();
+        try {
+            admin_render_notification_stream_card($n, $followingIds, $followerIds);
+        } finally {
+            echo admin_notification_card_tag((string) ob_get_clean(), $n);
+        }
+    }
+}
+
+/**
+ * Stamp a card with its newest notification id and like/boost group so an open
+ * Notifications page can put only newer cards on top (vaak-09.js
+ * vaakMergeNewNotifications). Same attributes as the Rust painter.
+ */
+function admin_notification_card_tag(string $html, array $n): string
+{
+    $rawId = (string) ($n['id'] ?? '');
+    $id = str_starts_with($rawId, 'phyrian') ? '' : (preg_replace('/\D+/', '', $rawId) ?: '');
+    $at = strpos($html, '<article ');
+    if ($id === '' || $at === false) {
+        return $html;
+    }
+    $group = admin_notification_group_key($n);
+    $attrs = 'data-notif-id="' . $id . '"' . ($group !== null ? ' data-notif-group="' . h($group) . '"' : '');
+    return substr($html, 0, $at) . '<article ' . $attrs . ' ' . substr($html, $at + strlen('<article '));
+}
+
+/** One grouped or single notification card (see admin_render_notification_stream). */
+function admin_render_notification_stream_card(array $n, array $followingIds, array $followerIds): void
+{
+    $count = (int) ($n['_group_count'] ?? 1);
+    if ($count <= 1) {
+        admin_render_notification_card($n, $followingIds, $followerIds);
+        return;
+    }
+    $type = (string) ($n['type'] ?? 'favourite');
+    $accounts = is_array($n['_group_accounts'] ?? null) ? $n['_group_accounts'] : [];
+    $status = is_array($n['status'] ?? null) ? $n['status'] : [];
+    $statusUrl = (string) ($status['url'] ?? $status['uri'] ?? '');
+    $groupSats = (int) ($n['_group_zap_sats'] ?? 0);
+    $label = $groupSats > 0
+        ? 'zapped your post · ' . admin_zap_sats_label($groupSats)
+        : ($type === 'reblog' ? 'boosted your ' : 'liked your ') . admin_liked_subject_noun($statusUrl);
+    echo '<article class="tweet tweet-notif tweet-notif-grouped">';
+    echo '<div class="tweet-hd" style="align-items:center">';
+    echo '<div class="notification-avatar-stack" style="display:flex;align-items:center;min-width:3rem">';
+    $shown = 0;
+    foreach ($accounts as $acct) {
+        if (!is_array($acct)) {
             continue;
         }
-        $type = (string) ($n['type'] ?? 'favourite');
-        $accounts = is_array($n['_group_accounts'] ?? null) ? $n['_group_accounts'] : [];
-        $status = is_array($n['status'] ?? null) ? $n['status'] : [];
-        $statusUrl = (string) ($status['url'] ?? $status['uri'] ?? '');
-        $groupSats = (int) ($n['_group_zap_sats'] ?? 0);
-        $label = $groupSats > 0
-            ? 'zapped your post · ' . admin_zap_sats_label($groupSats)
-            : ($type === 'reblog' ? 'boosted your ' : 'liked your ') . admin_liked_subject_noun($statusUrl);
-        echo '<article class="tweet tweet-notif tweet-notif-grouped">';
-        echo '<div class="tweet-hd" style="align-items:center">';
-        echo '<div class="notification-avatar-stack" style="display:flex;align-items:center;min-width:3rem">';
-        $shown = 0;
-        foreach ($accounts as $acct) {
-            if (!is_array($acct)) {
-                continue;
-            }
-            $ref = function_exists('admin_account_actor_ref') ? admin_account_actor_ref($acct) : (string) ($acct['uri'] ?? $acct['url'] ?? '');
-            $href = $ref !== '' ? '?view=remote_profile&actor=' . rawurlencode($ref) . '&from=mentions' : '';
-            $avatar = admin_avatar_img($ref !== '' ? $ref : null);
-            echo $href !== '' ? '<a href="' . h($href) . '" aria-label="Open profile" style="margin-right:-.35rem">' . $avatar . '</a>' : $avatar;
-            if (++$shown >= 6) {
-                break;
-            }
+        $ref = function_exists('admin_account_actor_ref') ? admin_account_actor_ref($acct) : (string) ($acct['uri'] ?? $acct['url'] ?? '');
+        $href = $ref !== '' ? '?view=remote_profile&actor=' . rawurlencode($ref) . '&from=mentions' : '';
+        $avatar = admin_avatar_img($ref !== '' ? $ref : null);
+        echo $href !== '' ? '<a href="' . h($href) . '" aria-label="Open profile" style="margin-right:-.35rem">' . $avatar . '</a>' : $avatar;
+        if (++$shown >= 6) {
+            break;
         }
-        echo '</div><div class="tweet-hd-main"><div class="meta" style="color:var(--primary)">'
-            . h($count . ' people ' . $label) . '</div><div class="meta">'
-            . h(relative_time((string) ($n['created_at'] ?? ''))) . '</div></div></div>';
-
-        $snippet = trim(admin_html_to_plain((string) ($status['content'] ?? '')));
-        if (in_array($snippet, ['(media)', '(attachment)', '(poll)', '(quote)'], true)) {
-            $snippet = '';
-        }
-        $media = [];
-        foreach (($status['media_attachments'] ?? []) as $attachment) {
-            if (!is_array($attachment)) {
-                continue;
-            }
-            $url = (string) ($attachment['url'] ?? $attachment['preview_url'] ?? '');
-            if (!str_starts_with($url, 'https://')) {
-                continue;
-            }
-            $media[] = [
-                'url' => $url,
-                'mediaType' => in_array(strtolower((string) ($attachment['type'] ?? '')), ['video', 'gifv'], true) ? 'video/mp4' : null,
-                'preview_url' => (string) ($attachment['preview_url'] ?? ''),
-            ];
-            if (count($media) >= 4) {
-                break;
-            }
-        }
-        // Prefer nested shared status card; fall back to thin Your-post preview.
-        $embedded = admin_notif_try_embed_status_card($status !== [] ? $status : null, $followingIds);
-        if (!$embedded && ($snippet !== '' || $media !== [] || $statusUrl !== '')) {
-            if ($snippet !== '') {
-                if (function_exists('mb_substr') && function_exists('mb_strlen')) {
-                    $snippet = mb_strlen($snippet) > 280 ? (mb_substr($snippet, 0, 280) . '…') : $snippet;
-                } else {
-                    $snippet = strlen($snippet) > 280 ? (substr($snippet, 0, 280) . '…') : $snippet;
-                }
-            }
-            $previewLabel = $snippet !== ''
-                ? $snippet
-                : ($media !== [] ? '📷 media post' : 'your post');
-            echo '<div class="quote-block" style="margin-top:.55rem"><span class="qt-label">Your post</span><br>';
-            if ($statusUrl !== '') {
-                echo '<a class="notification-snippet" href="' . h(admin_status_href($statusUrl, 'mentions')) . '">'
-                    . h($previewLabel) . '</a>';
-            } else {
-                echo '<span class="notification-snippet">' . h($previewLabel) . '</span>';
-            }
-            if ($media !== []) {
-                echo '<div class="notification-media">' . admin_media_row_html($media) . '</div>';
-            }
-            echo '</div>';
-        }
-        if ($statusUrl !== '' && !$embedded) {
-            echo '<div class="tweet-actions">' . admin_post_navigation_menu_html(admin_status_href($statusUrl, 'mentions')) . '</div>';
-        }
-        echo '</article>';
     }
+    echo '</div><div class="tweet-hd-main"><div class="meta" style="color:var(--primary)">'
+        . h($count . ' people ' . $label) . '</div><div class="meta">'
+        . h(relative_time((string) ($n['created_at'] ?? ''))) . '</div></div></div>';
+
+    $snippet = trim(admin_html_to_plain((string) ($status['content'] ?? '')));
+    if (in_array($snippet, ['(media)', '(attachment)', '(poll)', '(quote)'], true)) {
+        $snippet = '';
+    }
+    $media = [];
+    foreach (($status['media_attachments'] ?? []) as $attachment) {
+        if (!is_array($attachment)) {
+            continue;
+        }
+        $url = (string) ($attachment['url'] ?? $attachment['preview_url'] ?? '');
+        if (!str_starts_with($url, 'https://')) {
+            continue;
+        }
+        $media[] = [
+            'url' => $url,
+            'mediaType' => in_array(strtolower((string) ($attachment['type'] ?? '')), ['video', 'gifv'], true) ? 'video/mp4' : null,
+            'preview_url' => (string) ($attachment['preview_url'] ?? ''),
+        ];
+        if (count($media) >= 4) {
+            break;
+        }
+    }
+    // Prefer nested shared status card; fall back to thin Your-post preview.
+    $embedded = admin_notif_try_embed_status_card($status !== [] ? $status : null, $followingIds);
+    if (!$embedded && ($snippet !== '' || $media !== [] || $statusUrl !== '')) {
+        if ($snippet !== '') {
+            if (function_exists('mb_substr') && function_exists('mb_strlen')) {
+                $snippet = mb_strlen($snippet) > 280 ? (mb_substr($snippet, 0, 280) . '…') : $snippet;
+            } else {
+                $snippet = strlen($snippet) > 280 ? (substr($snippet, 0, 280) . '…') : $snippet;
+            }
+        }
+        $previewLabel = $snippet !== ''
+            ? $snippet
+            : ($media !== [] ? '📷 media post' : 'your post');
+        echo '<div class="quote-block" style="margin-top:.55rem"><span class="qt-label">Your post</span><br>';
+        if ($statusUrl !== '') {
+            echo '<a class="notification-snippet" href="' . h(admin_status_href($statusUrl, 'mentions')) . '">'
+                . h($previewLabel) . '</a>';
+        } else {
+            echo '<span class="notification-snippet">' . h($previewLabel) . '</span>';
+        }
+        if ($media !== []) {
+            echo '<div class="notification-media">' . admin_media_row_html($media) . '</div>';
+        }
+        echo '</div>';
+    }
+    if ($statusUrl !== '' && !$embedded) {
+        echo '<div class="tweet-actions">' . admin_post_navigation_menu_html(admin_status_href($statusUrl, 'mentions')) . '</div>';
+    }
+    echo '</article>';
 }
 
 /**

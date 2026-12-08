@@ -49,6 +49,7 @@ async fn mentions_html_cold_db() {
         assert!(first.html.contains(marker), "missing {marker}\n{}", first.html);
     }
     assert!(!first.tip_id.is_empty(), "tip id for mark-read");
+    assert!(first.html.contains(&format!("data-notif-id=\"{}\"", first.tip_id)), "newest card carries its id");
 
     // The page was cached under the current epoch: the next open is a Redis hit.
     let again = mentions_html_fill(&cfg, OWNER, 12, &[], None).await.expect("warm fill").expect("warm miss");
