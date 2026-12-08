@@ -151,19 +151,31 @@ function ap_moderation_native_rows_valid(array $rows): bool
     return true;
 }
 /** @param-out list<array<string,mixed>>|null $rows the validated reply rows when HTML is returned */
+/** A configured curl handle for one worker read; $body collects the reply (capped at 2 MiB). */
+function ap_admin_native_handle(string $url,array $request,string &$body)
+{
+    $payload=json_encode($request,JSON_THROW_ON_ERROR);
+    $curl=curl_init($url);if($curl===false)return false;$body='';
+    curl_setopt_array($curl,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$payload,CURLOPT_RETURNTRANSFER=>false,
+        CURLOPT_CONNECTTIMEOUT_MS=>250,CURLOPT_TIMEOUT_MS=>2000,CURLOPT_FOLLOWLOCATION=>false,
+        CURLOPT_WRITEFUNCTION=>static function($handle,string $chunk)use(&$body):int{if(strlen($body)+strlen($chunk)>2*1024*1024)return 0;$body.=$chunk;return strlen($chunk);},
+        CURLOPT_HTTPHEADER=>['Content-Type: application/json','X-Vaak-Admin-Token: '.(string)getenv('VAAK_ADMIN_READ_SECRET')]]);
+    return $curl;
+}
+/** Checks one finished worker reply against the request that asked for it. */
+function ap_admin_native_finish(bool $success,int $status,$body,array $request,?array &$rows=null): ?string
+{
+    $rows=null;
+    if($success!==true || $status!==200 || !is_string($body) || strlen($body)>2*1024*1024)return null;
+    $reply=json_decode($body,true,512,JSON_THROW_ON_ERROR);if(!is_array($reply))return null;
+    $html=ap_admin_native_reply($reply,$request);$rows=$html===null?null:$reply['rows'];return $html;
+}
 function ap_admin_native_post(string $url,array $request,?array &$rows=null): ?string
 {
     try{
-        $payload=json_encode($request,JSON_THROW_ON_ERROR);
-        $curl=curl_init($url);if($curl===false)return null;$body='';
-        curl_setopt_array($curl,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$payload,CURLOPT_RETURNTRANSFER=>false,
-            CURLOPT_CONNECTTIMEOUT_MS=>250,CURLOPT_TIMEOUT_MS=>2000,CURLOPT_FOLLOWLOCATION=>false,
-            CURLOPT_WRITEFUNCTION=>static function($handle,string $chunk)use(&$body):int{if(strlen($body)+strlen($chunk)>2*1024*1024)return 0;$body.=$chunk;return strlen($chunk);},
-            CURLOPT_HTTPHEADER=>['Content-Type: application/json','X-Vaak-Admin-Token: '.(string)getenv('VAAK_ADMIN_READ_SECRET')]]);
+        $body='';$curl=ap_admin_native_handle($url,$request,$body);if($curl===false)return null;
         $success=curl_exec($curl);$status=(int)curl_getinfo($curl,CURLINFO_RESPONSE_CODE);curl_close($curl);
-        if($success!==true || $status!==200 || !is_string($body) || strlen($body)>2*1024*1024)return null;
-        $reply=json_decode($body,true,512,JSON_THROW_ON_ERROR);if(!is_array($reply))return null;
-        $html=ap_admin_native_reply($reply,$request);$rows=$html===null?null:$reply['rows'];return $html;
+        return ap_admin_native_finish($success,$status,$body,$request,$rows);
     }catch(Throwable $e){$rows=null;return null;}
 }
 /**
@@ -175,18 +187,82 @@ function ap_settings_native_lists_body(bool $viewerAdmin): ?string
 {
     return ap_settings_native_body('settings_lists',$viewerAdmin);
 }
-/** One Settings section for the signed-in account: settings_lists, settings_follow_requests, settings_featured, settings_mutes, settings_profile, settings_links, settings_ai, settings_tokens, settings_two_factor, settings_aliases or settings_move. */
-function ap_settings_native_body(string $view,bool $viewerAdmin): ?string
+/**
+ * Worker request for one Settings section for the signed-in account: settings_lists,
+ * settings_follow_requests, settings_featured, settings_mutes, settings_profile,
+ * settings_links, settings_ai, settings_tokens, settings_two_factor, settings_aliases
+ * or settings_move. Null keeps the section in PHP.
+ */
+function ap_settings_native_request(string $view,bool $viewerAdmin): ?array
 {
     $flag=match($view){'settings_lists'=>'VAAK_SETTINGS_LISTS_NATIVE','settings_follow_requests','settings_featured','settings_mutes'=>'VAAK_SETTINGS_ACCOUNTS_NATIVE','settings_profile'=>'VAAK_SETTINGS_PROFILE_NATIVE','settings_links'=>'VAAK_SETTINGS_LINKS_NATIVE','settings_ai'=>'VAAK_SETTINGS_AI_NATIVE','settings_tokens','settings_two_factor'=>'VAAK_SETTINGS_SECURITY_NATIVE','settings_aliases','settings_move'=>'VAAK_SETTINGS_MIGRATION_NATIVE',default=>null};
     if($flag===null || !ap_admin_native_enabled() || getenv($flag)!=='1')return null;
     $user=ap_auth_current_user();$owner=(int)($user['id']??0);
     if($owner<1 || !function_exists('admin_owner_user_id') || admin_owner_user_id()!==$owner || ap_auth_is_admin($user)!==$viewerAdmin)return null;
-    $url=(string)(getenv('VAAK_ADMIN_READ_URL')?:'http://127.0.0.1:8787/internal/admin/read');if(!ap_admin_native_url_allowed($url))return null;
-    $request=['protocol_version'=>1,'owner_id'=>$owner,'csrf'=>ap_auth_csrf_token(),'view'=>$view,
+    return ['protocol_version'=>1,'owner_id'=>$owner,'csrf'=>ap_auth_csrf_token(),'view'=>$view,
         'mode'=>isset($_GET['partial'])&& (string)$_GET['partial']==='1'?'shell':'full','offset'=>0,
         'approvals_enabled'=>ap_registration_approvals_enabled(),'now'=>time(),'php_timezone'=>date_default_timezone_get(),'viewer_admin'=>$viewerAdmin];
-    $html=ap_admin_native_post($url,$request);if($html===null)return null;
+}
+/**
+ * Sections fetched ahead by ap_settings_native_prefetch for this request, keyed by
+ * view: ['request'=>..., 'html'=>?string]. Pass $put to store one entry.
+ */
+function ap_settings_native_prefetched(string $view,?array $put=null): ?array
+{
+    static $done=[];
+    if($put!==null){$done[$view]=$put;return $put;}
+    return $done[$view]??null;
+}
+/**
+ * Asks the worker for several Settings sections at once, so a tab with seven
+ * native sections waits for the slowest one instead of all seven in a row.
+ * Each answer goes through the same checks as a single read, and
+ * ap_settings_native_body still rechecks the session before painting it.
+ */
+function ap_settings_native_prefetch(array $views,bool $viewerAdmin): void
+{
+    if(!function_exists('curl_multi_init'))return;
+    try{
+        $url=(string)(getenv('VAAK_ADMIN_READ_URL')?:'http://127.0.0.1:8787/internal/admin/read');if(!ap_admin_native_url_allowed($url))return;
+        $multi=curl_multi_init();$jobs=[];
+        foreach(array_unique($views) as $view){
+            if(!is_string($view) || ap_settings_native_prefetched($view)!==null)continue;
+            $request=ap_settings_native_request($view,$viewerAdmin);if($request===null)continue;
+            $body='';$curl=ap_admin_native_handle($url,$request,$body);if($curl===false)continue;
+            $jobs[$view]=['curl'=>$curl,'request'=>$request,'body'=>&$body];unset($body);
+            curl_multi_add_handle($multi,$curl);
+        }
+        if($jobs===[]){curl_multi_close($multi);return;}
+        $results=[];
+        do{
+            $code=curl_multi_exec($multi,$running);
+            while(($info=curl_multi_info_read($multi))!==false){$results[(int)$info['handle']]=$info['result'];}
+            if($running>0 && curl_multi_select($multi,0.2)===-1)usleep(2000);
+        }while($running>0 && $code===CURLM_OK);
+        while(($info=curl_multi_info_read($multi))!==false){$results[(int)$info['handle']]=$info['result'];}
+        foreach($jobs as $view=>$job){
+            $curl=$job['curl'];$status=(int)curl_getinfo($curl,CURLINFO_RESPONSE_CODE);
+            $ok=($results[(int)$curl]??-1)===CURLE_OK;
+            curl_multi_remove_handle($multi,$curl);curl_close($curl);
+            try{$html=ap_admin_native_finish($ok,$status,$job['body'],$job['request']);}catch(Throwable $e){$html=null;}
+            ap_settings_native_prefetched($view,['request'=>$job['request'],'html'=>$html]);
+        }
+        curl_multi_close($multi);
+    }catch(Throwable $e){}
+}
+/** One Settings section for the signed-in account; see ap_settings_native_request for the views. */
+function ap_settings_native_body(string $view,bool $viewerAdmin): ?string
+{
+    $request=ap_settings_native_request($view,$viewerAdmin);if($request===null)return null;
+    $ahead=ap_settings_native_prefetched($view);
+    if($ahead!==null && ($ahead['request']['owner_id']??null)===$request['owner_id'] && ($ahead['request']['viewer_admin']??null)===$viewerAdmin && ($ahead['request']['mode']??null)===$request['mode']){
+        $html=$ahead['html'];
+    }else{
+        $url=(string)(getenv('VAAK_ADMIN_READ_URL')?:'http://127.0.0.1:8787/internal/admin/read');if(!ap_admin_native_url_allowed($url))return null;
+        $html=ap_admin_native_post($url,$request);
+    }
+    if($html===null)return null;
+    $owner=$request['owner_id'];
     try{$current=ap_auth_current_user();}catch(Throwable $e){return null;}
     if((int)($current['id']??0)!==$owner || ap_auth_is_admin($current)!==$viewerAdmin)return null;
     return $html;

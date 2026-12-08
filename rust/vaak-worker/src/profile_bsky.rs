@@ -22,7 +22,7 @@ impl ProfileBskyPresentation {
   if did!=input.did{bail!("profile Bluesky connection differs from PHP request")}
   let mut bookmarks=std::collections::HashMap::new();
   for bookmark in input.bookmarks {
-   if did.is_empty()||bookmark.uri.len()>2048||!regex::Regex::new(r"^at://[^/]+/app\.bsky\.feed\.post/[^/?#]+$").unwrap().is_match(&bookmark.uri)||bookmarks.insert(bookmark.uri,bookmark.bookmarked).is_some(){bail!("invalid owner-bound profile bookmark provenance")}
+   if did.is_empty()||bookmark.uri.len()>2048||!cached_regex!(r"^at://[^/]+/app\.bsky\.feed\.post/[^/?#]+$").is_match(&bookmark.uri)||bookmarks.insert(bookmark.uri,bookmark.bookmarked).is_some(){bail!("invalid owner-bound profile bookmark provenance")}
   }
   Ok(Self{owner,enabled:input.enabled,did,bookmarks})
  }

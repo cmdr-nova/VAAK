@@ -148,7 +148,7 @@ impl SavedEntryGrant {
    let object=self.row.get("object_id").and_then(Value::as_str).unwrap_or("");
    if object.starts_with("https://"){
     let object=super::card::php_trim(object).trim_end_matches('/');
-    let object=regex::Regex::new(r"#announce-[0-9]+$").unwrap().replace(object,"");
+    let object=cached_regex!(r"#announce-[0-9]+$").replace(object,"");
     let displayed=status.get("reblog").filter(|value|value.is_object()&&status.get("content").and_then(Value::as_str).unwrap_or("").is_empty()).unwrap_or(status);
     let uri=displayed.get("uri").or_else(||displayed.get("url")).and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
     if uri!=object.trim_end_matches('/'){anyhow::bail!("PHP fallback: saved alias requires actual bound canonical lookup")}

@@ -36,7 +36,7 @@ impl TrustedSession {
         let did=current_bsky_did(db,self.owner_id).await?;
         self.bsky_did=did.clone();
         for (uri,source_did,state) in states {
-            if did.is_empty()||source_did!=did||!regex::Regex::new(r"^at://did:[^\s/?#]+/app\.bsky\.feed\.post/[^\s/?#]+$").unwrap().is_match(&uri)||uri.len()>2048||uri.chars().any(char::is_whitespace)||self.bsky_bookmarks.insert(uri,state).is_some(){anyhow::bail!("invalid current-owner bookmark provenance");}
+            if did.is_empty()||source_did!=did||!cached_regex!(r"^at://did:[^\s/?#]+/app\.bsky\.feed\.post/[^\s/?#]+$").is_match(&uri)||uri.len()>2048||uri.chars().any(char::is_whitespace)||self.bsky_bookmarks.insert(uri,state).is_some(){anyhow::bail!("invalid current-owner bookmark provenance");}
         }
         Ok(self)
     }
@@ -263,7 +263,7 @@ async fn canonical_saved_local_source(db:&Client,saved:&Value,queries:Option<&st
     let aliases:Value=facts.get::<_,Option<Value>>(1).unwrap_or(Value::Null);
     if aliases.as_array().is_none_or(|aliases|aliases.len()!=1||aliases[0].as_i64()!=Some(local)){anyhow::bail!("ambiguous canonical local SID/note aliases")}
     let object=super::card::php_trim(saved["object_id"].as_str().unwrap_or("")).trim_end_matches('/');
-    let stripped=regex::Regex::new(r"#announce-[0-9]+$").unwrap().replace(object,"");
+    let stripped=cached_regex!(r"#announce-[0-9]+$").replace(object,"");
     if !note.starts_with("https://mkultra.monster/users/")||note.trim_end_matches('/')!=stripped.trim_end_matches('/'){anyhow::bail!("saved SID/object mismatch")}
     let outbox:Value=facts.get::<_,Option<Value>>(2).context("durable local note missing")?;
     let raw:Value=serde_json::from_str(outbox["raw_create_json"].as_str().unwrap_or("")).context("local raw note malformed")?;

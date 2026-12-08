@@ -514,7 +514,7 @@ fn pack_text(raw: &str, extras: &[String], facts: &PageFacts, owner: &OwnerView)
             push_mention(&mut mentions, mention_link(&actor, facts, owner));
         }
     }
-    let acct_re = regex::Regex::new(r"(?i)(^|[^A-Za-z0-9_])@([A-Za-z0-9_]+)@([a-z0-9.-]+\.[a-z]{2,})").unwrap();
+    let acct_re = cached_regex!(r"(?i)(^|[^A-Za-z0-9_])@([A-Za-z0-9_]+)@([a-z0-9.-]+\.[a-z]{2,})");
     for caps in acct_re.captures_iter(&cleaned) {
         let user = caps[2].to_string();
         let host = caps[3].to_ascii_lowercase();
@@ -528,7 +528,7 @@ fn pack_text(raw: &str, extras: &[String], facts: &PageFacts, owner: &OwnerView)
         link["username"] = json!(user);
         mentions.push(link);
     }
-    let bare_re = regex::Regex::new(r"(^|[^A-Za-z0-9_@])@([A-Za-z0-9_]{2,32})").unwrap();
+    let bare_re = cached_regex!(r"(^|[^A-Za-z0-9_@])@([A-Za-z0-9_]{2,32})");
     for caps in bare_re.captures_iter(&cleaned) {
         let end = caps.get(0).map(|item| item.end()).unwrap_or(0);
         if cleaned[end..].chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric() || "_@".contains(ch)) {

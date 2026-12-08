@@ -3,14 +3,14 @@
 use anyhow::Result;
 use serde_json::Value;
 use super::{HeaderFacts,h,q,s};
-fn links(safe:&str)->String{regex::Regex::new(r"\[([^\]]+)\]\((https://[^ \t\r\n\x0b\x0c\)]+)\)").unwrap().replace_all(safe,|c:&regex::Captures|format!("<a href=\"{}\" rel=\"nofollow noopener noreferrer\" target=\"_blank\">{}</a>",h(&c[2]),h(&c[1]))).into_owned()}
+fn links(safe:&str)->String{cached_regex!(r"\[([^\]]+)\]\((https://[^ \t\r\n\x0b\x0c\)]+)\)").replace_all(safe,|c:&regex::Captures|format!("<a href=\"{}\" rel=\"nofollow noopener noreferrer\" target=\"_blank\">{}</a>",h(&c[2]),h(&c[1]))).into_owned()}
 pub(super) fn markdown(raw:&str)->String{
- let mut out=vec![];let mut list=false;let breaks=regex::Regex::new(r"\r\n|[\n\r\x0b\x0c\u{0085}\u{2028}\u{2029}]").unwrap();
+ let mut out=vec![];let mut list=false;let breaks=cached_regex!(r"\r\n|[\n\r\x0b\x0c\u{0085}\u{2028}\u{2029}]");
  for line in breaks.split(super::card::php_trim(raw)){
   let line=line.trim_end_matches([' ','\t','\n','\r','\0','\u{b}']);if line.is_empty(){if list{out.push("</ul>".into());list=false;}continue}
-  let mut safe=links(&h(line));safe=regex::Regex::new(r"\*\*([^*]+)\*\*").unwrap().replace_all(&safe,"<strong>$1</strong>").into_owned();
+  let mut safe=links(&h(line));safe=cached_regex!(r"\*\*([^*]+)\*\*").replace_all(&safe,"<strong>$1</strong>").into_owned();
   let mut italic=String::new();let mut copied=0;let bytes=safe.as_bytes();let mut pos=0;while pos<bytes.len(){if bytes[pos]==b'*'&&(pos==0||bytes[pos-1]!=b'*'){if let Some(end)=safe[pos+1..].find('*').map(|i|pos+1+i){if end>pos+1&&(end+1==bytes.len()||bytes[end+1]!=b'*'){italic.push_str(&safe[copied..pos]);italic.push_str("<em>");italic.push_str(&safe[pos+1..end]);italic.push_str("</em>");copied=end+1;pos=end+1;continue}}}pos+=1;}italic.push_str(&safe[copied..]);safe=italic;
-  let heading=regex::Regex::new(r"^(###|##|#)[ \t\r\n\x0b\x0c]+(.+)$").unwrap().captures(line);let item=regex::Regex::new(r"^[-*][ \t\r\n\x0b\x0c]+(.+)$").unwrap().captures(line);
+  let heading=cached_regex!(r"^(###|##|#)[ \t\r\n\x0b\x0c]+(.+)$").captures(line);let item=cached_regex!(r"^[-*][ \t\r\n\x0b\x0c]+(.+)$").captures(line);
   if let Some(c)=heading{if list{out.push("</ul>".into());list=false;}let level=c[1].len()+1;out.push(format!("<h{level}>{}</h{level}>",h(&c[2])));}
   else if let Some(c)=item{if !list{out.push("<ul>".into());list=true;}out.push(format!("<li>{}</li>",links(&h(&c[1]))));}
   else{if list{out.push("</ul>".into());list=false;}out.push(format!("<p>{safe}</p>"));}
@@ -29,7 +29,7 @@ pub(super) fn blog(f:&HeaderFacts)->Result<String>{
  anyhow::ensure!(f.effective_tab=="blog","blog selection required");let mut out=String::new();
  if let Some(v)=&f.blog_post{
   out.push_str(&format!("<article class=\"remote-profile-blog-post\"><div class=\"meta\">Blog{}</div><h2>{}</h2>{}<div class=\"meta\">{}</div>",if s(v,"category").is_empty(){String::new()}else{format!(" · {}",h(s(v,"category")))},h(title(v)),header(v),h(published(v))));
-  let mut tags=vec![];if let Ok(values)=serde_json::from_str::<Value>(s(v,"tags_json")){for v in values.as_array().into_iter().flatten(){let raw=super::card::scalar_string(&serde_json::json!({"v":v}),"v");let raw=super::card::php_trim(&raw).trim_start_matches('#');let tag=regex::Regex::new(r"[^\p{L}\p{N}_-]+").unwrap().replace_all(raw,"").to_ascii_lowercase();if !tag.is_empty()&&!tags.contains(&tag){tags.push(tag);}}}
+  let mut tags=vec![];if let Ok(values)=serde_json::from_str::<Value>(s(v,"tags_json")){for v in values.as_array().into_iter().flatten(){let raw=super::card::scalar_string(&serde_json::json!({"v":v}),"v");let raw=super::card::php_trim(&raw).trim_start_matches('#');let tag=cached_regex!(r"[^\p{L}\p{N}_-]+").replace_all(raw,"").to_ascii_lowercase();if !tag.is_empty()&&!tags.contains(&tag){tags.push(tag);}}}
   if !tags.is_empty(){out.push_str(&format!("<p class=\"meta\">#{}</p>",h(&tags.join(" #"))));}
   // Blog composer v2 stores the Rust render (crate::blog::markdown); older rows fall back.
   let body=if s(v,"body_html").is_empty(){markdown(s(v,"body_markdown"))}else{s(v,"body_html").to_string()};

@@ -112,9 +112,8 @@ fn plain_html(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let url_pattern = regex::Regex::new(r#"https://[^\s<>"']+"#).unwrap();
-    regex::Regex::new(r"\n{2,}")
-        .unwrap()
+    let url_pattern = cached_regex!(r#"https://[^\s<>"']+"#);
+    cached_regex!(r"\n{2,}")
         .split(text)
         .filter_map(|part| {
             let part = php_trim(part);
@@ -160,7 +159,7 @@ fn remote_account_id(actor: &str, row: Option<&Value>) -> String {
         }
     }
     if username.is_empty() {
-        if let Some(captures) = regex::Regex::new(r"(?i)/(?:users|@)([^/]+)/?$").unwrap().captures(actor) {
+        if let Some(captures) = cached_regex!(r"(?i)/(?:users|@)([^/]+)/?$").captures(actor) {
             let name = crate::hidden::raw_percent_decode(&captures[1]);
             if !name.is_empty() && !name.bytes().all(|byte| byte.is_ascii_digit()) && !crate::profile_identity::placeholder(&name) {
                 username = name;
@@ -384,7 +383,7 @@ fn from_local_row_depth(row: &Value, cache: &BookmarkCache, now: chrono::DateTim
         text.clear();
     }
     let outbox = s(row, "outbox_content");
-    let source_text = if php_trim(&crate::home_hydrate_ranked::html_entity_decode(&regex::Regex::new(r"<[^>]*>").unwrap().replace_all(outbox, ""))).is_empty() {
+    let source_text = if php_trim(&crate::home_hydrate_ranked::html_entity_decode(&cached_regex!(r"<[^>]*>").replace_all(outbox, ""))).is_empty() {
         text.as_str()
     } else {
         outbox
@@ -405,7 +404,7 @@ fn from_local_row_depth(row: &Value, cache: &BookmarkCache, now: chrono::DateTim
         "local" => "unlisted",
         other => other,
     };
-    let content = if !outbox.is_empty() && outbox.contains('<') && !php_trim(&regex::Regex::new(r"<[^>]*>").unwrap().replace_all(outbox, "")).is_empty() {
+    let content = if !outbox.is_empty() && outbox.contains('<') && !php_trim(&cached_regex!(r"<[^>]*>").replace_all(outbox, "")).is_empty() {
         outbox.to_owned()
     } else {
         let html = plain_html(&text);
@@ -754,7 +753,7 @@ pub(crate) fn keep_cold_bookmark_stub(status: &Value) -> bool {
     if uri.starts_with("at://") {
         return false;
     }
-    let plain = crate::home_hydrate_ranked::html_entity_decode(&regex::Regex::new(r"<[^>]*>").unwrap().replace_all(s(status, "content"), ""));
+    let plain = crate::home_hydrate_ranked::html_entity_decode(&cached_regex!(r"<[^>]*>").replace_all(s(status, "content"), ""));
     if plain.contains('↪') {
         return false;
     }

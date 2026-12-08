@@ -49,8 +49,7 @@ fn host_of(url: &str) -> String {
 fn host_re() -> &'static Regex {
     static HOST: OnceLock<Regex> = OnceLock::new();
     HOST.get_or_init(|| {
-        Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
-            .expect("host pattern")
+        regex::Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$").unwrap()
     })
 }
 

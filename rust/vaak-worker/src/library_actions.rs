@@ -465,7 +465,7 @@ mod tests {
         let begin = html.find("<div class=\"tweet-actions\">").unwrap();
         let end = html.rfind("</article>").unwrap();
         let php_actions = html[begin..end].trim();
-        let tokenize = |s: &str| regex::Regex::new(r"<[^>]+>|[^<]+").unwrap().find_iter(s).map(|m| m.as_str().trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        let tokenize = |s: &str| cached_regex!(r"<[^>]+>|[^<]+").find_iter(s).map(|m| m.as_str().trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
         assert_eq!(tokenize(&render_fedi_actions(&ctx, 1).unwrap()), tokenize(php_actions));
     }
     #[test]
