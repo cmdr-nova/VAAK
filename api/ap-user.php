@@ -424,7 +424,7 @@ if ($wantsAp) {
     if (ap_public_doc_respond_if_cached($actorCacheId, $accept)) {
         exit;
     }
-    $actor = ap_actor_as2_document($actorKey, $pem, false);
+    $actor = ap_actor_as2_document($actorKey, $pem);
     ap_public_doc_emit($actor, $accept, $actorCacheId, true);
     exit;
 }

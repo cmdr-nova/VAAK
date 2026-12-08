@@ -1,5 +1,6 @@
-# Nightly shadow ranker. Trains the owner model, writes the holdout
-# scorecard, and logs overlap@20. Does not change Home order.
+# Nightly shadow ranker. Trains a model for every active local account with
+# recent signals (--owner-id 0), writes each holdout scorecard, and logs
+# overlap@20. Home only uses it for owners in VAAK_HOME_SHADOW_ACTORS.
 #
 #   cp deploy/vaak-ml-shadow.{service,timer} /etc/systemd/system/
 #   systemctl daemon-reload

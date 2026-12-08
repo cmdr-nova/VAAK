@@ -1121,6 +1121,43 @@ pub async fn run(cfg: &Config, owner_user_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Nightly run for every active local account that has recent signals, so
+/// each owner gets a model and a scorecard (not just account 1). One owner's
+/// failure is logged and the rest still run.
+pub async fn run_all(cfg: &Config) -> Result<()> {
+    let owners = {
+        let db = db::connect(&cfg.database_url).await?;
+        let since = (Utc::now() - chrono::Duration::days(SIGNAL_LOOKBACK_DAYS)).to_rfc3339();
+        db.query(
+            "SELECT u.id::bigint
+             FROM ap_users u
+             WHERE u.disabled_at IS NULL
+               AND EXISTS (SELECT 1 FROM ap_user_signals s
+                           WHERE s.owner_user_id = u.id AND s.created_at >= $1)
+             ORDER BY u.id",
+            &[&since],
+        )
+        .await
+        .context("list owners with ranker signals")?
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .collect::<Vec<_>>()
+    };
+    let mut failed = 0usize;
+    for owner in &owners {
+        match evaluate(cfg, *owner, true, 20).await {
+            Ok(card) => print_report(&card),
+            Err(err) => {
+                failed += 1;
+                eprintln!("ml-shadow owner {owner} skipped: {err:#}");
+            }
+        }
+    }
+    println!("ml-shadow: {} owner(s), {} failed", owners.len(), failed);
+    anyhow::ensure!(owners.is_empty() || failed < owners.len(), "ml-shadow failed for every owner");
+    Ok(())
+}
+
 /// Compare the shadow model with the current heuristic actor ranking and
 /// print the holdout scorecard. This does not retrain or change Home order.
 pub async fn compare(cfg: &Config, owner_user_id: i64, limit: usize) -> Result<()> {

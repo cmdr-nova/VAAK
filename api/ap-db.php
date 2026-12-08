@@ -4997,7 +4997,7 @@ function ap_as2_federation_plaintext(string $text): string
 /**
  * AS2 Person document for any local actor_key (profile + public PEM).
  */
-function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $rich = true): array
+function ap_actor_as2_document(string $actorKey, string $publicKeyPem): array
 {
     $actorKey = strtolower(trim($actorKey));
     $p = ap_profile_get($actorKey);
@@ -5014,14 +5014,14 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $ric
             '@type' => '@id',
         ],
     ];
-    if ($rich) {
-        $ctxExtra['featuredCollections'] = [
-            '@id' => 'https://w3id.org/fep/7aa9#featuredCollections',
-            '@type' => '@id',
-        ];
-        $ctxExtra['FeaturedCollection'] = 'https://w3id.org/fep/7aa9#FeaturedCollection';
-        $ctxExtra['canFeature'] = 'https://w3id.org/fep/7aa9#canFeature';
-    }
+    // FEP-7aa9 featured Collections (starter packs): every local account
+    // serves /featuredCollections, so every actor advertises it.
+    $ctxExtra['featuredCollections'] = [
+        '@id' => 'https://w3id.org/fep/7aa9#featuredCollections',
+        '@type' => '@id',
+    ];
+    $ctxExtra['FeaturedCollection'] = 'https://w3id.org/fep/7aa9#FeaturedCollection';
+    $ctxExtra['canFeature'] = 'https://w3id.org/fep/7aa9#canFeature';
     // Wafrn-compatible Asks extension. Level 2 means authenticated users may
     // ask this actor; Wafrn uses level 1 for anonymous asks.
     $ctxExtra['AskQuestion'] = 'https://wafrn.net/ns#AskQuestion';
@@ -5092,12 +5092,8 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $ric
         ],
     ];
     if (!empty($p['asks_enabled'])) $actor['_wafrn_asks'] = '2';
-    if ($rich) {
-        $actor['featured'] = $id . '/collections/featured';
-        $actor['featuredCollections'] = $id . '/featuredCollections';
-    } else {
-        $actor['featured'] = $id . '/collections/featured';
-    }
+    $actor['featured'] = $id . '/collections/featured';
+    $actor['featuredCollections'] = $id . '/featuredCollections';
     $updatedIso = ap_actor_updated_iso((string) ($p['updated_at'] ?? ''));
     if ($updatedIso !== null) {
         $actor['updated'] = $updatedIso;
@@ -5183,7 +5179,7 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $ric
 
 function ap_cmdr_actor_document(string $publicKeyPem): array
 {
-    return ap_actor_as2_document('cmdr_nova', $publicKeyPem, true);
+    return ap_actor_as2_document('cmdr_nova', $publicKeyPem);
 }
 
 /**
@@ -9164,28 +9160,6 @@ function ap_outbox_list_public(int $limit = 20, array $excludeKinds = ['blog'], 
         }
     }
     return $out;
-}
-
-/**
- * count(ap_outbox_list($cap, $actorKey)) without loading the rows: the same
- * prefix match, capped the same way. Mastodon account entities use it for
- * statuses_count.
- */
-function ap_outbox_count_capped(string $actorKey, int $cap = 200): int
-{
-    $cap = max(1, min(200, $cap));
-    $actorKey = strtolower(trim($actorKey));
-    if ($actorKey === '') {
-        return 0;
-    }
-    $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
-    $stmt = ap_db()->prepare(
-        'SELECT COUNT(*) FROM (SELECT 1 FROM outbox_notes WHERE id LIKE ? LIMIT ?) t'
-    );
-    $stmt->bindValue(1, $prefix . '%');
-    $stmt->bindValue(2, $cap, PDO::PARAM_INT);
-    $stmt->execute();
-    return (int) $stmt->fetchColumn();
 }
 
 function ap_outbox_list(int $limit = 50, ?string $actorKey = null): array
@@ -16032,11 +16006,11 @@ function ap_masto_pin_federate(array $row, bool $pinned): void
             'to' => ['https://www.w3.org/ns/activitystreams#Public'],
             'cc' => [$actor . '/followers'],
         ];
-        // Match profile-update delivery: followers and cmdr_nova's known peers.
+        // Match profile-update delivery: followers plus known peer servers.
         // Unlisted pins reach followers only. Bridgy pin state is synced separately.
         $st = ap_db()->prepare('SELECT visibility FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1');
         $st->execute([(string) $row['note_id'], rtrim((string) $row['note_id'], '/') . '/']);
-        $extra = $st->fetchColumn() === 'public' && ($row['visibility'] ?? '') === 'public' && $actor === 'https://mkultra.monster/users/cmdr_nova'
+        $extra = $st->fetchColumn() === 'public' && ($row['visibility'] ?? '') === 'public'
             ? ap_known_shared_inboxes(40) : [];
         $targets = ap_delivery_targets_filtered(ap_followers_list($actor), $extra);
         $targets = array_values(array_filter($targets, static fn($url) => !str_contains((string) parse_url($url, PHP_URL_HOST), 'brid.gy')));

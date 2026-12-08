@@ -9988,9 +9988,8 @@ function ap_publish_profile_update(?string $actorKey = null, bool $background = 
     }
 
     require_once __DIR__ . '/ap-import-export.php';
-    $rich = ($actorKey === 'cmdr_nova');
     $actor = function_exists('ap_actor_as2_document')
-        ? ap_actor_as2_document($actorKey, $pem, $rich)
+        ? ap_actor_as2_document($actorKey, $pem)
         : ap_cmdr_actor_document($pem);
     // Respect intentional Move-out (movedTo on actor doc). Only strip when inactive.
     if (empty($actor['movedTo'])) {
@@ -10029,7 +10028,7 @@ function ap_publish_profile_update(?string $actorKey = null, bool $background = 
 
         $targets = ap_delivery_targets_filtered(
             ap_followers_list($actorId),
-            $actorKey === 'cmdr_nova' ? ap_known_shared_inboxes(40) : []
+            ap_known_shared_inboxes(40)
         );
 
         // Profile saves should not hold the browser open while every remote
