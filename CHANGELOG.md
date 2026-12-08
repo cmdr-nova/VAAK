@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.121.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.121.0) - 2026-12-08
+
+### ✨ Features
+* Make 3D models view-only (no download link) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/527
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.120.0...v0.121.0
+
 ## [0.120.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.120.0) - 2026-12-08
 
 ### ✨ Features
