@@ -200,7 +200,52 @@
       try { if (fetchAbort) fetchAbort.abort(); } catch (e) {}
       fetchAbort = null;
       try { if (io) io.disconnect(); } catch (e) {}
+      try { if (liveAbort) liveAbort.abort(); } catch (e) {}
+      if (window.vaakNotifLiveRefresh === refreshNewest) window.vaakNotifLiveRefresh = null;
     };
+    // Live updates: the badge poll (or the nudge stream) reports a new unread
+    // notification while this page is open. Fetch the newest page and put the
+    // cards this column does not hold yet on top. That fetch also marks them read.
+    let liveBusy = false;
+    let liveAgain = false;
+    let liveAbort = null;
+    async function refreshNewest() {
+      if (!stillOnMentions() || initialPending) return;
+      if (liveBusy) { liveAgain = true; return; }
+      liveBusy = true;
+      try {
+        liveAbort = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const res = await fetch('?view=mentions&partial=1'
+          + '&notification_filter=' + encodeURIComponent(filter)
+          + '&limit=' + encodeURIComponent(String(limit)), {
+          credentials: 'same-origin',
+          headers: { 'Accept': 'text/html', 'X-Requested-With': 'XMLHttpRequest' },
+          cache: 'no-store',
+          signal: liveAbort ? liveAbort.signal : undefined
+        });
+        if (!res.ok || !stillOnMentions()) return;
+        const html = await res.text();
+        if (!stillOnMentions() || initialPending) return;
+        const root = scrollRootFor(feed);
+        const before = items.offsetHeight;
+        const added = vaakMergeNewNotifications(items, html);
+        if (!added) return;
+        // Keep the card under the reader's eyes still when they have scrolled down.
+        const top = root ? root.scrollTop : (window.scrollY || 0);
+        const grew = items.offsetHeight - before;
+        if (top > 40 && grew > 0) {
+          if (root) root.scrollTop = top + grew; else window.scrollTo(0, top + grew);
+        }
+        if (typeof window.novaEnhanceTweetFolds === 'function') window.novaEnhanceTweetFolds(items);
+      } catch (e) {
+        // A failed refresh leaves the column as it was; the next signal retries.
+      } finally {
+        liveAbort = null;
+        liveBusy = false;
+        if (liveAgain) { liveAgain = false; refreshNewest(); }
+      }
+    }
+    window.vaakNotifLiveRefresh = refreshNewest;
     async function loadInitial() {
       if (!initialPending || loading || aborted) {
         // A restored column already has its first page. Drop a fill that
@@ -313,6 +358,51 @@
     io.observe(sentinel);
   }
   window.bindNotifScroll = bindNotifScroll;
+
+  // Newer-than comparison on digit-only notification ids (snowflakes).
+  function notifIdNewer(a, b) {
+    const x = String(a || '').replace(/\D+/g, '');
+    const y = String(b || '').replace(/\D+/g, '');
+    if (x.length !== y.length) return x.length > y.length;
+    return x > y;
+  }
+  // Put cards from a fresh first page that are newer than everything in the
+  // column on top. A card that shares a like/boost group with one already
+  // shown replaces it (the stack grew). Returns how many cards were added.
+  function vaakMergeNewNotifications(items, html) {
+    if (!items || !String(html || '').trim()) return 0;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    const fresh = Array.from(tmp.children).filter((el) => el.matches && el.matches('article[data-notif-id]'));
+    if (!fresh.length) return 0;
+    const shown = Array.from(items.children).filter((el) => el.matches && el.matches('article[data-notif-id]'));
+    if (!shown.length) {
+      // Only an empty column ("No notifications yet.") is replaced whole. Cards
+      // without ids (older markup) are left alone rather than duplicated.
+      if (items.querySelector('article')) return 0;
+      items.innerHTML = '';
+      fresh.forEach((el) => items.appendChild(el));
+      return fresh.length;
+    }
+    let newest = '';
+    shown.forEach((el) => { if (!newest || notifIdNewer(el.dataset.notifId, newest)) newest = el.dataset.notifId; });
+    const add = fresh.filter((el) => notifIdNewer(el.dataset.notifId, newest));
+    if (!add.length) return 0;
+    add.forEach((el) => {
+      const group = el.dataset.notifGroup || '';
+      if (!group) return;
+      shown.forEach((old) => {
+        if (old.dataset.notifGroup === group && old.parentNode === items) items.removeChild(old);
+      });
+    });
+    const anchor = items.firstChild;
+    add.forEach((el) => items.insertBefore(el, anchor));
+    return add.length;
+  }
+  window.vaakMergeNewNotifications = vaakMergeNewNotifications;
+  window.addEventListener('vaak:notif-activity', () => {
+    if (typeof window.vaakNotifLiveRefresh === 'function') window.vaakNotifLiveRefresh();
+  });
   // Hard Mentions page paints an empty shell (data-initial-pending=1); fill async
   // the same way soft-nav does so Accept/Deny PRG returns stay fast.
   (function bootMentionsShell() {
