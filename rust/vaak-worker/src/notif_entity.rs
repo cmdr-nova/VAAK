@@ -372,18 +372,12 @@ fn remote_account(actor: &str, facts: &PageFacts) -> Value {
         username = "user".into();
     }
     let mut acct = if host.is_empty() { username.clone() } else { format!("{username}@{host}") };
-    let avatar = peer_avatar(&actor)
-        .map(str::to_string)
-        .or_else(|| facts.avatars.get(&actor).and_then(|url| https_url(url)))
+    let avatar = facts.avatars.get(&actor).and_then(|url| https_url(url))
         .or_else(|| row.and_then(|item| https_url(&json_string(item, "icon_source_url"))))
         .unwrap_or_else(|| REMOTE_AVATAR.to_string());
-    let header = if peer_avatar(&actor).is_some() {
-        avatar.clone()
-    } else {
-        facts.headers.get(&actor).and_then(|url| https_url(url))
-            .or_else(|| row.and_then(|item| https_url(&json_string(item, "image_source_url"))))
-            .unwrap_or_else(|| avatar.clone())
-    };
+    let header = facts.headers.get(&actor).and_then(|url| https_url(url))
+        .or_else(|| row.and_then(|item| https_url(&json_string(item, "image_source_url"))))
+        .unwrap_or_else(|| avatar.clone());
     let mut web = actor.clone();
     let lower_user = username.to_ascii_lowercase();
     if host == "bsky.app" && !username.is_empty() && !crate::profile_identity::placeholder(&username) && !lower_user.starts_with("did:") {
@@ -424,15 +418,6 @@ fn remote_account(actor: &str, facts: &PageFacts) -> Value {
         "emojis": [],
         "fields": []
     })
-}
-
-fn peer_avatar(actor: &str) -> Option<&'static str> {
-    match trim_slash(actor).as_str() {
-        "https://waffles.baeddel.social/fediverse/blog/admin" | "https://app.wafrn.net/fediverse/blog/admin" => {
-            Some("https://mkultra.monster/img/avatar/wafrn-approvals.webp")
-        }
-        _ => None,
-    }
 }
 
 fn regex_users() -> &'static regex::Regex {

@@ -618,29 +618,26 @@ fn profile_fields(profile:&Value)->Result<Vec<Value>>{
     }Ok(fields)
 }
 impl Projector<'_>{
-    async fn remote_account_media(&mut self,actor:&str,override_peer:bool)->Result<(Option<String>,Option<String>)>{
+    async fn remote_account_media(&mut self,actor:&str)->Result<(Option<String>,Option<String>)>{
         // The remote account helper tries structural avatar aliases in order.
         let mut aliases=vec![actor.to_owned()];if let Some(c)=re!(r"^(https://[^/]+)/@([^/?#]+)$").captures(actor){aliases.push(format!("{}/users/{}",&c[1],&c[2]));}else if let Some(c)=re!(r"^(https://[^/]+)/users/([^/?#]+)$").captures(actor){aliases.push(format!("{}/@{}",&c[1],&c[2]));}
         let mut avatar=None;let mut header=None;let mut warm_actor=actor.to_owned();
-        let override_avatar:Option<String>=if override_peer&&matches!(actor,"https://waffles.baeddel.social/fediverse/blog/admin"|"https://app.wafrn.net/fediverse/blog/admin"){Some("https://mkultra.monster/img/avatar/wafrn-approvals.webp".into())}else{None};
-        if let Some(value)=override_avatar{avatar=Some(value.clone());header=Some(value)}else{
+        for alias in &aliases{
+            let media=self.rows("SELECT to_jsonb(m) FROM remote_media_cache m WHERE actor_id=$1::jsonb->>'actor' AND kind IN('avatar','header') ORDER BY kind",json!({"actor":alias})).await?;
+            for media in media{match s(&media,"kind"){"avatar" if avatar.is_none()=>{avatar=Some(s(&media,"public_url").to_owned());warm_actor=alias.clone()},"header" if header.is_none()=>{header=Some(s(&media,"public_url").to_owned());warm_actor=alias.clone()},_=>()}}
+            if avatar.is_some()&&header.is_some(){break}
+        }
+        if avatar.is_none()||header.is_none(){
             for alias in &aliases{
-                let media=self.rows("SELECT to_jsonb(m) FROM remote_media_cache m WHERE actor_id=$1::jsonb->>'actor' AND kind IN('avatar','header') ORDER BY kind",json!({"actor":alias})).await?;
-                for media in media{match s(&media,"kind"){"avatar" if avatar.is_none()=>{avatar=Some(s(&media,"public_url").to_owned());warm_actor=alias.clone()},"header" if header.is_none()=>{header=Some(s(&media,"public_url").to_owned());warm_actor=alias.clone()},_=>()}}
-                if avatar.is_some()&&header.is_some(){break}
-            }
-            if avatar.is_none()||header.is_none(){
-                for alias in &aliases{
-                    let actors=self.rows("SELECT to_jsonb(a) FROM remote_actors a WHERE actor_id IN($1::jsonb->>'actor',($1::jsonb->>'actor')||'/') LIMIT 1",json!({"actor":alias})).await?;
-                    if let Some(meta)=actors.first(){
-                        if avatar.is_none()&&truth(&meta["icon_source_url"]){avatar=crate::profile_enrichment::sanitize_profile_url(s(meta,"icon_source_url"))?;warm_actor=alias.clone();}
-                        if header.is_none()&&truth(&meta["image_source_url"]){header=crate::profile_enrichment::sanitize_profile_url(s(meta,"image_source_url"))?;warm_actor=alias.clone();}
-                        if avatar.is_some()&&(header.is_some()||truth(&meta["icon_source_url"])){break}
-                    }
+                let actors=self.rows("SELECT to_jsonb(a) FROM remote_actors a WHERE actor_id IN($1::jsonb->>'actor',($1::jsonb->>'actor')||'/') LIMIT 1",json!({"actor":alias})).await?;
+                if let Some(meta)=actors.first(){
+                    if avatar.is_none()&&truth(&meta["icon_source_url"]){avatar=crate::profile_enrichment::sanitize_profile_url(s(meta,"icon_source_url"))?;warm_actor=alias.clone();}
+                    if header.is_none()&&truth(&meta["image_source_url"]){header=crate::profile_enrichment::sanitize_profile_url(s(meta,"image_source_url"))?;warm_actor=alias.clone();}
+                    if avatar.is_some()&&(header.is_some()||truth(&meta["icon_source_url"])){break}
                 }
-                if header.is_none()&&avatar.is_some(){header=avatar.clone()}
-                self.effect(ProjectionEffect::MediaWarm(warm_actor));
             }
+            if header.is_none()&&avatar.is_some(){header=avatar.clone()}
+            self.effect(ProjectionEffect::MediaWarm(warm_actor));
         }
         Ok((avatar,header))
     }
@@ -651,10 +648,10 @@ impl Projector<'_>{
         let row=rows.first();let label=crate::profile_identity::label(actor,row);
         if row.is_none_or(|r|crate::profile_identity::placeholder(s(r,"username"))){self.effect(ProjectionEffect::ActorWarm(actor.into()));}
         let username=s(&label,"username");let host=s(&label,"host");let mut acct=s(&label,"acct").to_owned();
-        let(mut avatar,mut header)=self.remote_account_media(actor,true).await?;
+        let(mut avatar,mut header)=self.remote_account_media(actor).await?;
         let canonical=effects::aliases(self.db,&mut self.dependencies,actor).await?.first().map(|alias|alias.trim_end_matches('/').to_owned()).unwrap_or_else(||actor.into());
         if canonical!=actor{
-            let(next_avatar,next_header)=self.remote_account_media(&canonical,false).await?;
+            let(next_avatar,next_header)=self.remote_account_media(&canonical).await?;
             if next_avatar.as_ref().is_some_and(|u|!u.is_empty()&&u!="0"){avatar=next_avatar;}
             if next_header.as_ref().is_some_and(|u|!u.is_empty()&&u!="0"){header=next_header;}else if avatar.as_ref().is_some_and(|u|!u.is_empty()&&u!="https://mkultra.monster/img/avatar/default.webp"){header=avatar.clone();}
         }
@@ -925,7 +922,7 @@ impl Projector<'_>{
                 let rows=self.rows("SELECT to_jsonb(a) FROM remote_actors a WHERE actor_id IN($1::jsonb->>'actor',($1::jsonb->>'actor')||'/') LIMIT 1",json!({"actor":actor})).await?;
                 let row=rows.first();if row.is_none_or(|r|crate::profile_identity::placeholder(s(r,"username"))){self.effect(ProjectionEffect::ActorWarm(actor.clone()));}
                 let label=crate::profile_identity::label(&actor,row);
-                let mut icon=if matches!(actor.as_str(),"https://waffles.baeddel.social/fediverse/blog/admin"|"https://app.wafrn.net/fediverse/blog/admin"){"https://mkultra.monster/img/avatar/wafrn-approvals.webp".into()}else{row.map(|r|s(r,"icon_source_url").to_owned()).unwrap_or_default()};
+                let mut icon=row.map(|r|s(r,"icon_source_url").to_owned()).unwrap_or_default();
                 if icon.is_empty(){let media=self.rows("SELECT to_jsonb(m) FROM remote_media_cache m WHERE actor_id=$1::jsonb->>'actor' AND kind='avatar' LIMIT 1",json!({"actor":actor})).await?;if let Some(media)=media.first(){icon=s(media,"public_url").into();}}
                 (crate::library::card::php_trim(s(&label,"display_name")).to_owned(),s(&label,"handle").to_owned(),if icon.starts_with("https://"){icon}else{fallback.into()})
             }

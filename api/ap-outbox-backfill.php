@@ -5,6 +5,7 @@
  *   php ap-outbox-backfill.php https://example.com/users/alice
  *   php ap-outbox-backfill.php --all
  *   php ap-outbox-backfill.php --all --limit=8
+ *   php ap-outbox-backfill.php https://example.com/users/alice --limit=40 --pages=3
  */
 declare(strict_types=1);
 
@@ -23,6 +24,7 @@ require_once __DIR__ . '/ap-db.php';
 require_once __DIR__ . '/ap-inbox.php';
 
 $limit = 12;
+$pages = 1;
 $all = false;
 $actor = null;
 foreach (array_slice($argv, 1) as $arg) {
@@ -31,7 +33,11 @@ foreach (array_slice($argv, 1) as $arg) {
         continue;
     }
     if (str_starts_with($arg, '--limit=')) {
-        $limit = max(1, min(40, (int) substr($arg, 8)));
+        $limit = max(1, min(60, (int) substr($arg, 8)));
+        continue;
+    }
+    if (str_starts_with($arg, '--pages=')) {
+        $pages = max(1, min(5, (int) substr($arg, 8)));
         continue;
     }
     if (str_starts_with($arg, 'https://')) {
@@ -40,7 +46,7 @@ foreach (array_slice($argv, 1) as $arg) {
 }
 
 if (!$all && $actor === null) {
-    fwrite(STDERR, "Usage: php ap-outbox-backfill.php <actorUrl>|--all [--limit=N]\n");
+    fwrite(STDERR, "Usage: php ap-outbox-backfill.php <actorUrl>|--all [--limit=N] [--pages=N]\n");
     exit(1);
 }
 
@@ -60,7 +66,7 @@ $totalIn = 0;
 $totalSkip = 0;
 $fail = 0;
 foreach ($targets as $a) {
-    $res = ap_outbox_backfill_actor($a, $limit);
+    $res = ap_outbox_backfill_actor($a, $limit, $pages);
     $in = (int) ($res['imported'] ?? 0);
     $sk = (int) ($res['skipped'] ?? 0);
     $totalIn += $in;

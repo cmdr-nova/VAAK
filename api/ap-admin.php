@@ -37340,6 +37340,16 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                           ap_remote_media_warm_async($rpActor, $rpForceRefresh);
                       }
                   }
+                  // Posts here are only what reached this server (inbox
+                  // deliveries, pruned after 30 days). Pull their newest
+                  // public posts from their outbox in the background so the
+                  // next load shows what they actually posted lately. Once
+                  // per actor per 15 minutes; Refresh profile asks again
+                  // after a minute. Signed-in views only.
+                  if ($rpActor !== '' && empty($GLOBALS['vaak_guest_profile'])
+                      && function_exists('ap_outbox_backfill_async')) {
+                      ap_outbox_backfill_async($rpActor, 40, 3, $rpForceRefresh ? 60 : 900);
+                  }
                   if ($rpActor !== '') {
                       // Mastodon: /users/name vs /ap/users/{id} — posts often live under only one IRI
                       $rpAliases = function_exists('ap_masto_actor_id_aliases')
@@ -37367,7 +37377,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                              OR (spoiler_text IS NOT NULL AND spoiler_text != '')
                              OR (sensitive IS NOT NULL AND sensitive != 0)
                            )
-                           ORDER BY created_at DESC, id DESC LIMIT 30";
+                           ORDER BY created_at DESC, id DESC LIMIT 80";
                       if ($ors) {
                           if (function_exists('ap_db_execute_retry')) {
                               $st = ap_db_execute_retry($postsSql, $bind);
@@ -37383,7 +37393,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                       $rpPath = trim((string) (parse_url($rpActor, PHP_URL_PATH) ?? ''), '/');
                       if (is_string($rpHost) && ($rpPath === '' || $rpPath === $rpHost || $rpPath === 'actor')) {
                           $hostSql = "SELECT * FROM events WHERE type IN ('Create','Announce') AND actor_id LIKE ? AND (type = 'Announce' OR summary IS NOT NULL AND summary != '' OR media_urls IS NOT NULL AND media_urls != '' AND media_urls != '[]')
-                               ORDER BY id DESC LIMIT 30";
+                               ORDER BY id DESC LIMIT 80";
                           $like = ['https://' . strtolower($rpHost) . '/%'];
                           if (function_exists('ap_db_execute_retry')) {
                               $st = ap_db_execute_retry($hostSql, $like);
