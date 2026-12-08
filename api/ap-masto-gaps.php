@@ -13,6 +13,10 @@
  *   POST   /api/v1/follow_requests/:id/authorize, /reject
  *   POST   /api/v1/reports
  *   GET/POST/DELETE /api/v1/domain_blocks
+ *   GET    /api/v1/instance/rules, /instance/privacy_policy
+ *   GET    /api/v1/accounts/familiar_followers (shape only)
+ *   DELETE /api/v1/media/:id (unattached uploads)
+ *   GET/DELETE /api/v1/scheduled_statuses[/:id] (the VAAK post queue)
  *
  * Loaded by ap-mastodon.php; ap_masto_gap_routes() runs before the catch-all.
  */
@@ -206,7 +210,131 @@ function ap_masto_gap_routes(string $method, string $path): bool
         }
     }
 
+    if (in_array($path, ['/api/v1/instance/rules', '/api/v1/instance/privacy_policy'], true) && ($method === 'GET' || $method === 'HEAD')) {
+        if (!function_exists('ap_instance_rules_list')) {
+            require_once __DIR__ . '/ap-instance-docs.php';
+        }
+        if ($path === '/api/v1/instance/rules') {
+            ap_masto_json(ap_instance_rules_list());
+            return true;
+        }
+        $doc = ap_instance_doc_get('privacy');
+        ap_masto_json([
+            'updated_at' => (string) ($doc['updated_at'] ?? '') !== '' ? gmdate('Y-m-d\TH:i:s.000\Z', (int) strtotime((string) $doc['updated_at'])) : null,
+            'content' => ap_instance_docs_format_body((string) ($doc['body'] ?? '')),
+        ]);
+        return true;
+    }
+
+    if ($path === '/api/v1/accounts/familiar_followers' && $method === 'GET') {
+        ap_masto_require_token('read', 'read:follows', 'follow');
+        // VAAK has no copy of remote accounts' follower lists, so the answer
+        // is the right shape with no names rather than the catch-all `[]`.
+        $ids = $_GET['id'] ?? [];
+        $out = [];
+        foreach (array_slice(is_array($ids) ? $ids : [$ids], 0, 40) as $id) {
+            if (is_scalar($id) && (string) $id !== '') {
+                $out[] = ['id' => (string) $id, 'accounts' => []];
+            }
+        }
+        ap_masto_json($out);
+        return true;
+    }
+
+    if (preg_match('#^/api/v1/media/(\d+)$#', $path, $m) && $method === 'DELETE') {
+        ap_masto_require_token('write', 'write:media');
+        require_once __DIR__ . '/ap-r2.php';
+        $row = ap_media_by_local_id((int) $m[1]);
+        if (!is_array($row) || (int) ($row['owner_user_id'] ?? 0) !== ap_db_masto_owner_user_id()) {
+            ap_masto_json(['error' => 'Record not found'], 404);
+        }
+        require_once __DIR__ . '/ap-queue.php';
+        if (!empty($row['status_local_id']) || ap_queue_media_still_referenced((int) $m[1])) {
+            ap_masto_json(['error' => 'Media attachment is currently used by a status'], 422);
+        }
+        $entity = ap_masto_media_entity($row);
+        ap_queue_scrub_media_ids([(int) $m[1]]);
+        ap_masto_json($entity);
+        return true;
+    }
+
+    if (preg_match('#^/api/v1/scheduled_statuses(?:/(\d+))?$#', $path, $m)) {
+        $id = isset($m[1]) ? (int) $m[1] : 0;
+        require_once __DIR__ . '/ap-queue.php';
+        $ownerId = ap_db_masto_owner_user_id();
+        if ($method === 'GET') {
+            ap_masto_require_token('read', 'read:statuses');
+            if ($id > 0) {
+                $row = ap_queue_get($id);
+                if (!is_array($row) || !ap_queue_row_owned($row, $ownerId) || !in_array((string) ($row['state'] ?? ''), ['pending', 'failed'], true)) {
+                    ap_masto_json(['error' => 'Record not found'], 404);
+                }
+                ap_masto_json(ap_masto_gap_scheduled_entity($row));
+                return true;
+            }
+            $out = [];
+            foreach (ap_queue_list_pending(isset($_GET['limit']) ? max(1, min(40, (int) $_GET['limit'])) : 20, $ownerId) as $row) {
+                if (in_array((string) ($row['state'] ?? ''), ['pending', 'failed'], true)) {
+                    $out[] = ap_masto_gap_scheduled_entity($row);
+                }
+            }
+            ap_masto_json($out);
+            return true;
+        }
+        if ($id > 0 && in_array($method, ['DELETE', 'PUT'], true)) {
+            ap_masto_require_token('write', 'write:statuses');
+            $row = ap_queue_get($id);
+            if (!is_array($row) || !ap_queue_row_owned($row, $ownerId)) {
+                ap_masto_json(['error' => 'Record not found'], 404);
+            }
+            if ($method === 'PUT') {
+                // The queue spaces posts by the owner's posting window; a
+                // hand-picked time would be overwritten on the next recompute.
+                ap_masto_json(['error' => 'VAAK picks queue times from your posting window; reorder the post in the VAAK queue instead'], 422);
+            }
+            $res = ap_queue_cancel($id, $ownerId);
+            if (empty($res['ok'])) {
+                ap_masto_json(['error' => (string) ($res['error'] ?? 'Cannot cancel')], 422);
+            }
+            ap_masto_json(new stdClass());
+            return true;
+        }
+    }
+
     return false;
+}
+
+/** A queued post as a Mastodon ScheduledStatus. */
+function ap_masto_gap_scheduled_entity(array $row): array
+{
+    $mediaIds = json_decode((string) ($row['media_ids_json'] ?? '[]'), true);
+    $mediaIds = array_values(array_map('strval', array_filter(is_array($mediaIds) ? $mediaIds : [], 'is_numeric')));
+    $media = [];
+    if ($mediaIds !== [] && function_exists('ap_media_by_local_ids')) {
+        foreach (ap_media_by_local_ids(array_map('intval', $mediaIds)) as $m) {
+            $media[] = ap_masto_media_entity($m);
+        }
+    }
+    $at = trim((string) ($row['scheduled_at'] ?? ''));
+    $atTs = $at !== '' ? strtotime($at) : false;
+    return [
+        'id' => (string) (int) ($row['id'] ?? 0),
+        'scheduled_at' => $atTs !== false ? gmdate('Y-m-d\TH:i:s.000\Z', $atTs) : null,
+        'params' => [
+            'text' => (string) ($row['content'] ?? ''),
+            'visibility' => (string) ($row['visibility'] ?? 'public'),
+            'spoiler_text' => (string) ($row['spoiler_text'] ?? ''),
+            'sensitive' => !empty($row['sensitive']),
+            'media_ids' => $mediaIds !== [] ? $mediaIds : null,
+            'in_reply_to_id' => null,
+            'poll' => null,
+            'idempotency' => null,
+            'scheduled_at' => null,
+            'application_id' => null,
+            'with_rate_limit' => false,
+        ],
+        'media_attachments' => $media,
+    ];
 }
 
 /** The token's own actor URL (set by ap_masto_require_token). */
