@@ -234,10 +234,10 @@ function ap_blog_schedule_time(string $raw, int $tzOffsetMinutes, int $now): int
     return $ts;
 }
 
-/** Public HTML profile URL of a blog post. */
+/** Public VAAK profile URL of a blog post (has a logged-out view). */
 function ap_blog_public_url(string $actorKey, string $slug): string
 {
-    return 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '?tab=blog&post=' . rawurlencode($slug);
+    return 'https://mkultra.monster/vaak/users/' . rawurlencode($actorKey) . '?tab=blog&post=' . rawurlencode($slug);
 }
 
 /**

@@ -117,7 +117,7 @@ function chrome_vars(array $case): array
     $pinned = array_fill(0, (int) $case['pin_rows'], ['id' => 'pin']);
     $featured = array_fill(0, (int) $case['featured_rows'], ['actor_id' => 'https://mkultra.monster/users/other']);
     $blogs = array_fill(0, (int) $case['blog_rows'], ['slug' => 'note']);
-    $href = '/users/' . rawurlencode($key) . ($from !== '' ? ('?from=' . rawurlencode($from) . '&tab=') : '?tab=');
+    $href = '/vaak/users/' . rawurlencode($key) . ($from !== '' ? ('?from=' . rawurlencode($from) . '&tab=') : '?tab=');
     $back = match ($from) {
         'mentions' => ['?view=mentions', '← Notifications', 'mentions'],
         'search' => ['?view=search', '← Search', 'search'],

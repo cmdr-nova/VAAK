@@ -33268,7 +33268,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                   <?php if ($disabled): ?> · banned <?= h(relative_time((string) $localUser['disabled_at'])) ?><?php endif; ?>
                 </div>
                 <div class="tweet-actions" style="flex-wrap:wrap">
-                  <a href="/users/<?= h(rawurlencode($ukey)) ?>" target="_blank" rel="noopener noreferrer">View profile</a>
+                  <a href="/vaak/users/<?= h(rawurlencode($ukey)) ?>" target="_blank" rel="noopener noreferrer">View profile</a>
                   <?php if (!$isOperator): ?>
                     <form method="post" action="?view=users" style="display:inline" onsubmit="return confirm('<?= $disabled ? 'Unban' : 'Ban' ?> this local user?');">
                       <input type="hidden" name="action" value="<?= $disabled ? 'user_unban' : 'user_ban' ?>">
@@ -34487,7 +34487,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
 
           <div class="composer-actions">
             <span class="meta">Saves to the shared database and sends an ActivityPub <code>Update</code> (no <code>movedTo</code>). Handle stays <b><?= h($vaakUsername) ?></b>.</span>
-            <a class="btn btn-ghost" href="/users/<?= h(rawurlencode($vaakActorKey)) ?>">View public profile</a>
+            <a class="btn btn-ghost" href="/vaak/users/<?= h(rawurlencode($vaakActorKey)) ?>">View public profile</a>
             <button class="btn btn-primary" type="submit">Save profile</button>
           </div>
         </form>
@@ -34638,7 +34638,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             Every VAAK account can curate this list — it shows on <b>your</b> public profile’s
             <b>Featured</b> tab (Mastodon-style endorsements).
             Max <?= (int) $featuredMax ?> · we fetch their avatar when you add them.
-            · <a href="/users/<?= h(rawurlencode($vaakActorKey)) ?>?tab=featured" target="_blank" rel="noopener">Preview</a>
+            · <a href="/vaak/users/<?= h(rawurlencode($vaakActorKey)) ?>?tab=featured" target="_blank" rel="noopener">Preview</a>
           </div>
           <?php if ($featuredCards): ?>
             <div style="display:flex;flex-direction:column;gap:.65rem;margin-bottom:1rem">
@@ -37529,7 +37529,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               $rpTabHrefBase = ap_vaak_pretty_profile_path((string) $rpLocalKey, $rpFrom !== '' ? ['from' => $rpFrom] : []);
               $rpTabHref = $rpTabHrefBase . (str_contains($rpTabHrefBase, '?') ? '&' : '?') . 'tab=';
           } elseif ($rpIsLocal && $rpLocalKey) {
-              $rpTabHref = '/users/' . rawurlencode((string) $rpLocalKey)
+              $rpTabHref = '/vaak/users/' . rawurlencode((string) $rpLocalKey)
                   . ($rpFrom !== '' ? ('?from=' . rawurlencode($rpFrom) . '&tab=') : '?tab=');
           } else {
               $rpTabHref = '?view=remote_profile&actor=' . rawurlencode($rpActor)
@@ -38230,17 +38230,16 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                     ]);
                 }
                 $rpStatsTitle = $rpBskyStatsHandle ? ' title="Includes ActivityPub and connected Bluesky counts"' : '';
-                $rpFollowingHref = $rpIsOwn
-                    ? '?view=following'
-                    : ('/users/' . rawurlencode((string) $rpLocalKey) . '/following');
-                $rpFollowersHref = $rpIsOwn
-                    ? '?view=followers'
-                    : ('/users/' . rawurlencode((string) $rpLocalKey) . '/followers');
+                // Only your own lists have an in-app page. Other accounts' counts
+                // are plain numbers (the old /users/{key}/followers pages are gone).
+                $rpStatTag = $rpIsOwn ? 'a' : 'div';
+                $rpFollowingOpen = $rpIsOwn ? '<a href="?view=following"' : '<div';
+                $rpFollowersOpen = $rpIsOwn ? '<a href="?view=followers"' : '<div';
               ?>
               <div class="remote-profile-stats" aria-label="Profile stats">
                 <div><span class="n"><?= (int) $rpPostsStat ?></span><span class="l">Posts</span></div>
-                <a href="<?= h($rpFollowingHref) ?>"<?= $rpIsOwn ? '' : ' target="_blank" rel="noopener noreferrer"' ?><?= $rpStatsTitle ?>><span class="n"><?= (int) $rpFollowingStat ?></span><span class="l">Following</span></a>
-                <a href="<?= h($rpFollowersHref) ?>"<?= $rpIsOwn ? '' : ' target="_blank" rel="noopener noreferrer"' ?><?= $rpStatsTitle ?>><span class="n"><?= (int) $rpFollowersStat ?></span><span class="l">Followers</span></a>
+                <?= $rpFollowingOpen ?><?= $rpStatsTitle ?>><span class="n"><?= (int) $rpFollowingStat ?></span><span class="l">Following</span></<?= $rpStatTag ?>>
+                <?= $rpFollowersOpen ?><?= $rpStatsTitle ?>><span class="n"><?= (int) $rpFollowersStat ?></span><span class="l">Followers</span></<?= $rpStatTag ?>>
               </div>
             <?php endif; ?>
             <div class="tweet-actions remote-profile-actions" style="flex-wrap:wrap;align-items:center;gap:.45rem">
