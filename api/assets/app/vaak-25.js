@@ -2,12 +2,12 @@
    Posts can carry glTF models (.glb), the way Wafrn shares them: an
    ActivityPub Document with mediaType model/gltf-binary. Painters (PHP
    admin_media_model_cell_html, Rust library_card::model_cell) emit
-   <div class="media-model-card" data-model-src="…"> holding a plain link.
+   <div class="media-model-card" data-model-src="…"> holding a plain "3D model" label (no download link).
    When a card nears the screen this script loads Google's <model-viewer>
    (self-hosted, Apache-2.0, api/assets/model-viewer-4.4.0.min.js) once and
-   swaps the link for an interactive viewer. Model files load through
+   swaps the label for an interactive viewer. Model files load through
    /vaak/?model_file= because most media hosts send no CORS header; if that
-   answer fails the card keeps its link. Also loaded on public post pages. */
+   answer fails the card keeps its label. Also loaded on public post pages. */
 (function () {
   'use strict';
   if (window.vaakModelViewer) return;
@@ -68,13 +68,11 @@
         viewer.remove();
         fail(card, link);
       });
-      const badge = document.createElement('a');
+      // A label, not a link: models are view-only (no download button).
+      const badge = document.createElement('span');
       badge.className = 'media-model-badge';
-      badge.href = src;
-      badge.target = '_blank';
-      badge.rel = 'noopener noreferrer';
       badge.textContent = '3D';
-      badge.title = 'Open the model file';
+      badge.setAttribute('aria-hidden', 'true');
       if (link) link.remove();
       card.appendChild(viewer);
       card.appendChild(badge);

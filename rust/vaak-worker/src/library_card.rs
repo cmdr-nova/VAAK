@@ -247,7 +247,7 @@ pub(crate) fn is_model(url: &str, mime: &str) -> bool {
 /// PHP `admin_media_model_cell_html`: a link until vaak-25.js swaps in <model-viewer>.
 pub(crate) fn model_cell(url: &str, alt: &str) -> String {
     let label = if alt.is_empty() { "3D model" } else { alt };
-    format!("<div class=\"media-model-card\" data-model-src=\"{u}\" role=\"group\" aria-label=\"{}\"><a class=\"media-model-link\" href=\"{u}\" target=\"_blank\" rel=\"noopener noreferrer\">View 3D model</a></div>", esc(label), u = esc(url))
+    format!("<div class=\"media-model-card\" data-model-src=\"{u}\" role=\"group\" aria-label=\"{}\"><span class=\"media-model-link\">3D model</span></div>", esc(label), u = esc(url))
 }
 fn media_alt(att: &Value) -> String {
     let raw = ["description", "name", "alt"].into_iter().find_map(|key| att.get(key).and_then(Value::as_str)).unwrap_or("");
@@ -914,7 +914,7 @@ mod tests {
     #[test]
     fn glb_model_paints_same_card_as_php() {
         let row = media_row(&[serde_json::json!({"url":"https://new.media.wafrn.net/uploads/t.glb","type":"unknown"}), serde_json::json!({"url":"https://cdn.example/obj","mediaType":"model/gltf-binary","description":"Chair"})], false);
-        assert_eq!(row, "<div class=\"media-row media-count-2\"><div class=\"media-model-card\" data-model-src=\"https://new.media.wafrn.net/uploads/t.glb\" role=\"group\" aria-label=\"3D model\"><a class=\"media-model-link\" href=\"https://new.media.wafrn.net/uploads/t.glb\" target=\"_blank\" rel=\"noopener noreferrer\">View 3D model</a></div><div class=\"media-model-card\" data-model-src=\"https://cdn.example/obj\" role=\"group\" aria-label=\"Chair\"><a class=\"media-model-link\" href=\"https://cdn.example/obj\" target=\"_blank\" rel=\"noopener noreferrer\">View 3D model</a></div></div>");
+        assert_eq!(row, "<div class=\"media-row media-count-2\"><div class=\"media-model-card\" data-model-src=\"https://new.media.wafrn.net/uploads/t.glb\" role=\"group\" aria-label=\"3D model\"><span class=\"media-model-link\">3D model</span></div><div class=\"media-model-card\" data-model-src=\"https://cdn.example/obj\" role=\"group\" aria-label=\"Chair\"><span class=\"media-model-link\">3D model</span></div></div>");
         assert!(!image_poster("https://new.media.wafrn.net/uploads/t.glb"));
     }
     #[test]

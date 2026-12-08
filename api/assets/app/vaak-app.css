@@ -2838,7 +2838,7 @@
       display: inline-block; width: auto; height: auto;
       padding: .45rem .8rem; border: 1px solid var(--border); border-radius: 999px;
       background: rgba(0,0,0,.55); color: var(--text, #e8e8e8);
-      font-size: .85rem; text-decoration: none; cursor: pointer;
+      font-size: .85rem; text-decoration: none; cursor: default;
     }
     .media-model-card.is-loading::before {
       content: 'Loading 3D model…';
@@ -2854,7 +2854,7 @@
       display: inline-block; width: auto; height: auto;
       padding: .1rem .45rem; border-radius: 6px;
       background: rgba(0,0,0,.6); color: #fff; font: 600 .72rem/1.4 ui-monospace, monospace;
-      text-decoration: none; cursor: pointer;
+      text-decoration: none; cursor: default; pointer-events: none;
     }
     .quote-block .media-model-card,
     .quote-media .media-model-card,
