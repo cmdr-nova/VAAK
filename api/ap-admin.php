@@ -10180,6 +10180,36 @@ function admin_home_signal_actor_weights(int $ownerUserId): array
     }
 }
 
+/** The Home owner's own actor URL (no trailing slash), or ''. */
+function admin_home_owner_actor(int $ownerUserId): string
+{
+    static $cache = [];
+    if ($ownerUserId < 1 || !function_exists('ap_db_owner_actor_id_for_user_id')) {
+        return '';
+    }
+    return $cache[$ownerUserId] ??= ap_db_owner_actor_id_for_user_id($ownerUserId);
+}
+
+/**
+ * Drop the owner's own account from Home affinity weights: replying in one's
+ * own threads or liking one's own posts is not a taste signal.
+ *
+ * @param array<string,float|int> $weights
+ * @return array<string,float|int>
+ */
+function admin_home_strip_self_weights(array $weights, string $selfActor): array
+{
+    if ($selfActor === '') {
+        return $weights;
+    }
+    foreach (array_keys($weights) as $actor) {
+        if (strcasecmp(rtrim((string) $actor, '/'), $selfActor) === 0) {
+            unset($weights[$actor]);
+        }
+    }
+    return $weights;
+}
+
 /**
  * Nudge recent posts from authors the user repeatedly favourites.
  *
@@ -10197,6 +10227,8 @@ function admin_home_apply_favourite_rank(array $timeline, int $ownerUserId): arr
         // letting other recent actions provide a modest, bounded nudge.
         $weights[$actor] = min(64, (float) ($weights[$actor] ?? 0) + $weight);
     }
+    $selfActor = admin_home_owner_actor($ownerUserId);
+    $weights = admin_home_strip_self_weights($weights, $selfActor);
     $tagWeights = admin_home_favourite_tag_weights($ownerUserId);
     if ($weights === [] && $tagWeights === []) {
         return $timeline;
@@ -10204,6 +10236,13 @@ function admin_home_apply_favourite_rank(array $timeline, int $ownerUserId): arr
     $now = time();
     foreach ($timeline as &$item) {
         $actor = admin_home_item_preference_actor($item);
+        // The viewer's own posts, boosts and boosted-back posts keep their
+        // real time; a self "affinity" floated old own replies to the top.
+        $row = is_array($item['row'] ?? null) ? $item['row'] : [];
+        $doer = rtrim((string) ($row['actor_id'] ?? $row['attributedTo'] ?? ''), '/');
+        if ($selfActor !== '' && (strcasecmp($actor, $selfActor) === 0 || strcasecmp($doer, $selfActor) === 0)) {
+            continue;
+        }
         $count = $actor !== '' ? (float) ($weights[$actor] ?? 0) : 0.0;
         // Native Bluesky favourites may record a bsky.app profile URL while
         // cached posts identify the author by DID. Check both cheap aliases.
@@ -10369,6 +10408,8 @@ function admin_home_cached_recommendation_items(
         foreach (admin_home_signal_actor_weights($ownerUserId) as $actor => $weight) {
             $actorWeights[$actor] = min(64, (float) ($actorWeights[$actor] ?? 0) + (float) $weight);
         }
+        $selfActor = admin_home_owner_actor($ownerUserId);
+        $actorWeights = admin_home_strip_self_weights($actorWeights, $selfActor);
         $tagWeights = function_exists('admin_home_favourite_tag_weights')
             ? admin_home_favourite_tag_weights($ownerUserId)
             : [];
@@ -10409,6 +10450,7 @@ function admin_home_cached_recommendation_items(
             $maxAdded,
             $excludedEvents,
             $ownerUserId,
+            $selfActor,
             $coldStart
         ): bool {
             if ($added >= $maxAdded || !is_array($row)) {
@@ -10432,6 +10474,10 @@ function admin_home_cached_recommendation_items(
                 return false;
             }
             $actor = rtrim((string) ($row['actor_id'] ?? ''), '/');
+            // Never recommend the viewer's own posts back to them.
+            if ($selfActor !== '' && strcasecmp($actor, $selfActor) === 0) {
+                return false;
+            }
             if ($coldStart && $actor !== '' && isset($seenRecommendationActors[$actor])) {
                 return false;
             }

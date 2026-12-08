@@ -194,6 +194,29 @@ pub(crate) fn own_post_sort(created: i64, now: i64, algorithm_on: bool) -> i64 {
     }
 }
 
+/// Whether `actor` is the Home owner: their fediverse actor, their Bluesky
+/// DID or that DID's bsky.app profile URL. Case and a trailing `/` ignored.
+fn is_self_actor(actor: &str, self_actor: &str, own_did: Option<&str>) -> bool {
+    let actor = norm_author(actor);
+    if actor.is_empty() {
+        return false;
+    }
+    if actor == norm_author(self_actor) {
+        return true;
+    }
+    match own_did.map(norm_author).filter(|d| d.starts_with("did:")) {
+        Some(did) => actor == did || actor == format!("https://bsky.app/profile/{did}"),
+        None => false,
+    }
+}
+
+/// The viewer's own account never earns affinity on their own Home: replying
+/// in their own threads or liking their own posts is not a taste signal, and
+/// a self weight floated older own posts and replies back above new posts.
+fn strip_self_weights(weights: &mut HashMap<String, f64>, self_actor: &str, own_did: Option<&str>) {
+    weights.retain(|actor, _| !is_self_actor(actor, self_actor, own_did));
+}
+
 /// PHP `admin_tl_cache_key` for Home.
 fn cache_key_home(owner: i64, algorithm_on: bool, following_actor_ids: &[String]) -> String {
     let mut parts = following_actor_ids.to_vec();
@@ -2982,6 +3005,8 @@ async fn load_foaf_actor_weights(
 
 struct RecoState<'a> {
     timeline: &'a mut Vec<TimelineItem>,
+    /// The viewer: their own posts are never recommended back to them.
+    self_actor: &'a str,
     hidden: &'a hidden::HiddenSets,
     muted: &'a [String],
     seen_objects: HashSet<String>,
@@ -3019,7 +3044,7 @@ impl RecoState<'_> {
         if object.is_empty() || self.seen_objects.contains(&object) {
             return false;
         }
-        if actor.is_empty() || self.hidden.is_hidden(&actor) {
+        if actor.is_empty() || self.hidden.is_hidden(&actor) || is_self_actor(&actor, self.self_actor, None) {
             return false;
         }
         if text_matches_muted(&summary, self.muted) {
@@ -3110,6 +3135,7 @@ async fn apply_cached_recommendations(
     let since = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
     let mut state = RecoState {
         timeline,
+        self_actor: owner_actor,
         hidden,
         muted: &muted,
         seen_objects,
@@ -3264,12 +3290,18 @@ fn apply_favourite_rank(
     timeline: &mut Vec<TimelineItem>,
     actor_weights: &HashMap<String, f64>,
     tag_weights: &HashMap<String, i32>,
+    self_actor: &str,
 ) {
     if actor_weights.is_empty() && tag_weights.is_empty() {
         return;
     }
     let now = chrono::Utc::now().timestamp();
     for item in timeline.iter_mut() {
+        // The viewer's own posts, boosts and boosted-back posts keep their
+        // real time (own_post_sort lifts only the fresh ones).
+        if is_self_actor(&item.actor_id, self_actor, None) || is_self_actor(&item.pref_actor, self_actor, None) {
+            continue;
+        }
         let actor = if !item.pref_actor.is_empty() {
             item.pref_actor.as_str()
         } else {
@@ -3465,6 +3497,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let deprioritized = load_deprioritized_actors(&db, owner_user_id).await;
     apply_deprioritized_rank(&mut timeline, &deprioritized);
 
+    let own_did = load_own_did(&db, owner_user_id).await?;
     let mut actor_weights = HashMap::new();
     let mut tag_weights = HashMap::new();
     if algorithm_on {
@@ -3485,6 +3518,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             let entry = actor_weights.entry(actor).or_insert(0.0);
             *entry = (*entry + weight).min(64.0);
         }
+        strip_self_weights(&mut actor_weights, &actor_id, own_did.as_deref());
         tag_weights = load_favourite_tag_weights(&db, owner_user_id).await;
         stages.mark("weights");
         if let Err(e) = apply_cached_recommendations(
@@ -3515,7 +3549,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
                 );
             }
         }
-        apply_favourite_rank(&mut timeline, &actor_weights, &tag_weights);
+        apply_favourite_rank(&mut timeline, &actor_weights, &tag_weights, &actor_id);
         if burst_spread_enabled() {
             apply_burst_spread(&mut timeline, &actor_id);
         }
@@ -3544,7 +3578,6 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let mut ranked = rank_from_timeline_capped(timeline, None);
     stages.mark("rank");
 
-    let own_did = load_own_did(&db, owner_user_id).await?;
     let mut bsky = fetch_bsky_keys(&db, owner_user_id, own_did.as_deref()).await?;
     if !followed_tags.is_empty() {
         let mut existing: HashSet<String> = bsky.iter().map(|row| row.uri.clone()).collect();
@@ -5624,9 +5657,55 @@ mod tests {
         let mut tags = HashMap::new();
         tags.insert("art".into(), 4);
         let before = items[0].sort;
-        apply_favourite_rank(&mut items, &actors, &tags);
+        apply_favourite_rank(&mut items, &actors, &tags, "https://mkultra.monster/users/me");
         assert!(items[0].sort > before);
         assert!(items[0].sort - before <= 1800);
+    }
+
+    #[test]
+    fn own_posts_get_no_affinity_bonus() {
+        let me = "https://mkultra.monster/users/me";
+        let now = chrono::Utc::now().timestamp();
+        // Own reply from 3 hours ago, plus another account's boost of it.
+        let own = TimelineItem::outbox("n1".into(), now - 3 * 3600, me.into(), "hi #art".into());
+        let boosted_back = TimelineItem::event(
+            "2".into(),
+            now - 3 * 3600,
+            "https://example.com/u/a".into(),
+            format!("{me}/"),
+            "hi #art".into(),
+            "public".into(),
+            String::new(),
+            "Announce".into(),
+            "fediverse",
+        );
+        let mut items = vec![own, boosted_back];
+        let mut actors = HashMap::new();
+        actors.insert(me.to_string(), 24.0);
+        actors.insert("https://example.com/u/a".into(), 24.0);
+        let mut tags = HashMap::new();
+        tags.insert("art".into(), 4);
+        apply_favourite_rank(&mut items, &actors, &tags, me);
+        assert!(items.iter().all(|item| item.sort == now - 3 * 3600));
+        // An old own post is not lifted by own_post_sort either.
+        assert_eq!(own_post_sort(items[0].sort, now, true), now - 3 * 3600);
+    }
+
+    #[test]
+    fn self_weights_are_stripped() {
+        let me = "https://mkultra.monster/users/me";
+        let mut weights: HashMap<String, f64> = [
+            (format!("{me}/"), 9.0),
+            ("did:plc:abc".to_string(), 4.0),
+            ("https://bsky.app/profile/did:plc:abc".to_string(), 4.0),
+            ("https://example.com/u/a".to_string(), 3.0),
+        ]
+        .into_iter()
+        .collect();
+        strip_self_weights(&mut weights, me, Some("did:plc:abc"));
+        assert_eq!(weights.len(), 1);
+        assert!(weights.contains_key("https://example.com/u/a"));
+        assert!(!is_self_actor("", me, None));
     }
 
     #[test]
