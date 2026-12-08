@@ -254,6 +254,11 @@ try {
     }
     parity_check(!in_array($notes['quoted']['id'], array_slice($postIds, 0, 10), true), 'the quoted note itself is outside the first PHP page');
     parity_check(str_contains($ownerPosts['html'], 'QUOTED-BODY'), 'the quote card includes the quoted post');
+    // Guests get the same post card as members (not the old outbox card),
+    // minus anything that needs an account.
+    parity_check(str_contains($posts['html'], 'QUOTED-BODY'), 'a guest sees the same quote card as members');
+    parity_check(!str_contains($postsHtml, 'name="csrf"') && !str_contains($postsHtml, '<form'), 'guest posts carry no write forms');
+    parity_check(str_contains($posts['html'], 'class="post-action-menu"'), 'guest posts keep the read-only post menu');
     foreach (['PIN-FOLLOWERS', 'PIN-DIRECT', 'HIDDEN-PRIVATE'] as $marker) {
         parity_check(!str_contains($postsHtml, $marker), 'posts HTML omits ' . $marker);
     }

@@ -25,9 +25,13 @@ $admin = vaak_admin_shell_source($root . '/api/ap-admin.php');
 
 // Front controller: a logged-out full-page GET for a post boots the guest view,
 // before the partial/AJAX 401 path, and only for GET/HEAD with an object.
-$guestRoute = strpos($front, "=== 'status'\n        && trim((string) (\$_GET['object'] ?? '')) !== ''");
+$guestRoute = strpos($front, "=== 'status'\n        // Short remote/Bluesky paths");
 $partial401 = strpos($front, 'if ($isPartial || $isAjaxGet || $isFetch) {');
 guest_status_check($guestRoute !== false, 'index.php routes logged-out status links to the guest view');
+// Short /vaak/@user@host/{id} and /vaak/@handle/{rkey} links only carry hints
+// until ap-admin.php resolves them (cache-only for guests).
+guest_status_check(str_contains($front, "(trim((string) (\$_GET['object'] ?? '')) !== ''\n            || trim((string) (\$_GET['vaak_status_post_id'] ?? '')) !== ''))"), 'short remote post links open the guest view too');
+guest_status_check(str_contains($admin, "ap_vaak_resolve_remote_status_hints(empty(\$GLOBALS['vaak_guest_profile']));"), 'guests resolve short post links without fetching');
 guest_status_check($partial401 !== false && $guestRoute < $partial401, 'guest status route sits before the 401 path');
 $routeBlock = substr($front, (int) strrpos(substr($front, 0, (int) $guestRoute), 'if ($mode'), 600);
 guest_status_check(str_contains($routeBlock, '!$isPartial && !$isAjaxGet && !$isFetch'), 'partials and fetches still get 401');
