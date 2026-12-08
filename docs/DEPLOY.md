@@ -327,6 +327,16 @@ Production Caddy needs this next to the local status rewrite, or a reload of one
 rewrite @vaak_profile_ref /vaak/index.php?vaak_profile_ref={re.vaakprofile.1}&{http.request.uri.query}
 ```
 
+Remote and Bluesky posts work the same way: `/vaak/@{user}@{host}/{id}` and `/vaak/@{handle}/{rkey}`. `{id}` is the last segment of the object id, mapped back through the author's Create event (or Mastodon's `{actor}/statuses/{id}`), and a post only gets a short path when that maps back to the same object. The ref always holds `.`, `:` or `@`, so it never overlaps local `/vaak/@{key}/{id}` permalinks. Production Caddy uses `handle` blocks; add one beside the others:
+
+```
+@vaak_remote_status path_regexp vaakrstatus ^/vaak/@([A-Za-z0-9_-]*[.:@][A-Za-z0-9_.:@-]*)/([A-Za-z0-9_-]+)/?$
+handle @vaak_remote_status {
+	rewrite * /vaak/index.php?vaak_rstatus_ref={re.vaakrstatus.1}&vaak_rstatus_id={re.vaakrstatus.2}&{query}
+	… same php_fastcgi lines as the @vaak_local_status block …
+}
+```
+
 There is no nginx config in this repository. `NovaLandia/update_site.sh` is not in this repository. On the blog host it must exclude `api` and `vaak` without a trailing slash, and it must never delete those directories.
 
 ## Local checks

@@ -19,6 +19,8 @@ function rpp_check(bool $condition, string $message): void
 $GLOBALS['rpp_acct_cache'] = [];
 $GLOBALS['rpp_rows'] = [];
 $GLOBALS['rpp_resolve_calls'] = 0;
+$GLOBALS['rpp_events'] = [];
+$GLOBALS['rpp_bsky'] = [];
 function ap_remote_actor_acct_get(string $acct): ?string
 {
     return $GLOBALS['rpp_acct_cache'][strtolower($acct)] ?? null;
@@ -47,28 +49,71 @@ function ap_remote_actor_username_is_placeholder(?string $username): bool
 }
 final class RppStatement
 {
-    private ?array $row = null;
+    private array $out = [];
+    public function __construct(private string $sql)
+    {
+    }
     public function execute(array $params): bool
     {
-        $this->row = null;
-        foreach ($GLOBALS['rpp_rows'] as $row) {
-            if (in_array($row['actor_id'], $params, true)) {
-                $this->row = ['username' => $row['username'], 'host' => $row['host']];
-                break;
+        $this->out = [];
+        $sql = $this->sql;
+        if (str_contains($sql, 'FROM remote_actors')) {
+            foreach ($GLOBALS['rpp_rows'] as $row) {
+                if (in_array($row['actor_id'], $params, true)) {
+                    $this->out[] = ['username' => $row['username'], 'host' => $row['host']];
+                    break;
+                }
+            }
+        } elseif (str_contains($sql, 'object_id LIKE')) {
+            [$actor, $like] = $params;
+            $suffix = str_replace(['\\_', '\\%', '\\\\'], ['_', '%', '\\'], substr($like, 1));
+            foreach ($GLOBALS['rpp_events'] as $ev) {
+                if ($ev['actor_id'] === $actor && str_ends_with($ev['object_id'], $suffix)) {
+                    $this->out[] = [$ev['object_id']];
+                }
+            }
+        } elseif (str_contains($sql, 'SELECT actor_id FROM events')) {
+            foreach ($GLOBALS['rpp_events'] as $ev) {
+                if (in_array($ev['object_id'], $params, true)) {
+                    $this->out[] = [$ev['actor_id']];
+                    break;
+                }
+            }
+        } elseif (str_contains($sql, 'SELECT did FROM bsky_actor_profiles')) {
+            foreach ($GLOBALS['rpp_bsky'] as $p) {
+                if (in_array($p['actor_ref'], $params, true)) {
+                    $this->out[] = [$p['did']];
+                    break;
+                }
+            }
+        } elseif (str_contains($sql, 'SELECT profile_json FROM bsky_actor_profiles')) {
+            foreach ($GLOBALS['rpp_bsky'] as $p) {
+                if ($p['did'] === $params[0]) {
+                    $this->out[] = [json_encode(['handle' => $p['handle']])];
+                    break;
+                }
             }
         }
         return true;
     }
     public function fetch(): array|false
     {
-        return $this->row ?? false;
+        return $this->out[0] ?? false;
+    }
+    public function fetchColumn(): mixed
+    {
+        return isset($this->out[0]) ? array_values($this->out[0])[0] : false;
+    }
+    public function fetchAll(int $mode = 0): array
+    {
+        return array_map(static fn ($r) => array_values($r)[0], $this->out);
     }
 }
 final class RppDb
 {
     public function prepare(string $sql): RppStatement
     {
-        return new RppStatement();
+        return new RppStatement($sql);
     }
 }
 function ap_db(): RppDb
@@ -181,5 +226,86 @@ rpp_check(str_contains($index, 'ap_vaak_apply_remote_profile_request();'), 'fron
 $js09 = (string) file_get_contents($root . '/api/assets/app/vaak-09.js');
 rpp_check(str_contains($js09, "res.headers.get('X-VAAK-Profile-Href')"), 'soft-nav pushes the pretty path');
 rpp_check(str_contains($js09, "'&vaak_profile_ref=' + encodeURIComponent(target.ref)"), 'soft-nav opens a pretty link by ref');
+
+
+// Remote and Bluesky posts.
+$GLOBALS['rpp_rows'][] = ['actor_id' => 'https://mastodon.social/users/hellyeahbot', 'username' => 'hellyeahbot', 'host' => 'mastodon.social'];
+$GLOBALS['rpp_events'] = [
+    ['actor_id' => 'https://app.wafrn.net/fediverse/blog/meeeeeoooaaawawawa', 'object_id' => 'https://app.wafrn.net/fediverse/post/5b2c-aa_1'],
+    ['actor_id' => 'https://mastodon.social/users/hellyeahbot', 'object_id' => 'https://mastodon.social/users/hellyeahbot/statuses/117750603755956367'],
+    ['actor_id' => 'https://moved.example/users/old', 'object_id' => 'https://moved.example/a/77'],
+    ['actor_id' => 'https://moved.example/users/old', 'object_id' => 'https://moved.example/b/77'],
+];
+$GLOBALS['rpp_rows'][] = ['actor_id' => 'https://dup.example/users/d', 'username' => 'd', 'host' => 'dup.example'];
+$GLOBALS['rpp_events'][] = ['actor_id' => 'https://dup.example/users/d', 'object_id' => 'https://dup.example/a/9'];
+$GLOBALS['rpp_events'][] = ['actor_id' => 'https://dup.example/users/d', 'object_id' => 'https://dup.example/b/9'];
+$GLOBALS['rpp_bsky'] = [['actor_ref' => 'alice.bsky.social', 'did' => 'did:plc:alice', 'handle' => 'alice.bsky.social']];
+
+$mastoPost = 'https://mastodon.social/users/hellyeahbot/statuses/117750603755956367';
+rpp_check(
+    ap_vaak_remote_status_pretty_path($mastoPost, ['from' => 'home'])
+        === '/vaak/@hellyeahbot@mastodon.social/117750603755956367',
+    'the Mastodon post from the screenshot gets /vaak/@user@host/{id}'
+);
+rpp_check(
+    ap_vaak_remote_status_pretty_path('https://mastodon.social/users/hellyeahbot/statuses/1', ['from' => 'local'])
+        === '/vaak/@hellyeahbot@mastodon.social/1?from=local',
+    'an uncached Mastodon post still maps by its shape; other from kept'
+);
+rpp_check(
+    ap_vaak_remote_status_pretty_path('https://app.wafrn.net/fediverse/post/5b2c-aa_1')
+        === '/vaak/@meeeeeoooaaawawawa@app.wafrn.net/5b2c-aa_1',
+    'a Wafrn post maps through its Create event (underscore is not a wildcard)'
+);
+rpp_check(ap_vaak_remote_status_pretty_path('https://app.wafrn.net/fediverse/post/unknown') === null, 'an unknown non-Mastodon post keeps the query form');
+rpp_check(ap_vaak_remote_status_pretty_path('https://dup.example/a/9') === null, 'two posts ending in the same id keep the query form');
+rpp_check(ap_vaak_remote_status_pretty_path('https://mkultra.monster/users/cmdr_nova/notes/abc') === null, 'local notes keep their own permalink');
+rpp_check(
+    ap_vaak_remote_status_pretty_path('at://did:plc:alice/app.bsky.feed.post/3kabc')
+        === '/vaak/@alice.bsky.social/3kabc',
+    'a Bluesky at:// post uses the cached handle'
+);
+rpp_check(
+    ap_vaak_remote_status_pretty_path('https://bsky.app/profile/did:plc:nohandle/post/3kxyz')
+        === '/vaak/@did:plc:nohandle/3kxyz',
+    'no cached handle: the DID path'
+);
+
+rpp_check(ap_vaak_remote_status_ref_shape('shana_flux', 'abc') === null, 'local keys are not remote post refs');
+rpp_check(ap_vaak_remote_status_ref_shape('a@b.example', 'x/y') === null, 'ids are one segment');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/@hellyeahbot@mastodon.social/117750603755956367'];
+$_GET = [];
+ap_vaak_apply_remote_profile_request();
+rpp_check($_GET === [], 'a post path is not a profile path');
+ap_vaak_apply_remote_status_request();
+rpp_check(($_GET['view'] ?? '') === 'status' && ($_GET['vaak_status_acct'] ?? '') === 'hellyeahbot@mastodon.social'
+    && ($_GET['vaak_status_post_id'] ?? '') === '117750603755956367', 'post path hands acct + id to the app');
+ap_vaak_resolve_remote_status_hints(false);
+rpp_check(($_GET['object'] ?? '') === $mastoPost, 'acct + id resolve back to the same object');
+rpp_check(!isset($_GET['vaak_status_acct']) && !isset($_GET['vaak_status_post_id']), 'hints removed');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/@meeeeeoooaaawawawa@app.wafrn.net/5b2c-aa_1'];
+$_GET = [];
+ap_vaak_apply_remote_status_request();
+ap_vaak_resolve_remote_status_hints(false);
+rpp_check(($_GET['object'] ?? '') === 'https://app.wafrn.net/fediverse/post/5b2c-aa_1', 'Wafrn post path resolves');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/index.php?vaak_rstatus_ref=alice.bsky.social&vaak_rstatus_id=3kabc'];
+$_GET = ['vaak_rstatus_ref' => 'alice.bsky.social', 'vaak_rstatus_id' => '3kabc'];
+ap_vaak_apply_remote_status_request();
+ap_vaak_resolve_remote_status_hints(false);
+rpp_check(($_GET['object'] ?? '') === 'https://bsky.app/profile/did:plc:alice/post/3kabc', 'Bluesky handle path resolves to the DID URL');
+
+$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/vaak/@shana_flux/eb1e9cc40f1996e6'];
+$_GET = [];
+ap_vaak_apply_remote_status_request();
+rpp_check($_GET === [], 'local post permalinks are left to their own route');
+
+$admin = (string) file_get_contents($root . '/api/ap-admin.php');
+rpp_check(str_contains($admin, "header('X-VAAK-Status-Href: ' . \$shellStatusHref);"), 'status shell names its short path');
+rpp_check(str_contains($admin, '$earlyStatusCanon = ap_vaak_remote_status_pretty_path($earlyStatusObject, $earlyStatusQ);'), 'hard loads of a remote post redirect');
+$js09 = (string) file_get_contents($root . '/api/assets/app/vaak-09.js');
+rpp_check(str_contains($js09, "res.headers.get('X-VAAK-Status-Href')"), 'soft-nav pushes the post short path');
 
 echo "vaak-remote-profile-path-smoke: {$checks} checks ok\n";
