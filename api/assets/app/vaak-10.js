@@ -511,6 +511,9 @@
       if (!(form instanceof HTMLFormElement) || !form.hasAttribute('data-search-tag-follow')) return;
       ev.preventDefault();
       if (form.dataset.busy === '1') return;
+      // Background save with retries (vaak-24.js): the chip turns to
+      // "following" now, the follow itself runs behind it.
+      if (window.vaakBgSave && window.vaakBgSave.submit(form, ev.submitter || null)) return;
       form.dataset.busy = '1';
       const fd = new FormData(form);
       fd.set('ajax', '1');
