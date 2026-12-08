@@ -2168,6 +2168,29 @@ fn materialize_outbox(
 /// This keeps quote-boosts from degrading to a bare `quote_object` URL while
 /// remaining cache/DB-only and bounded to the current page.
 pub(crate) async fn hydrate_local_quote_targets(db: &Client, statuses: &mut [Value]) -> Result<()> {
+    hydrate_quote_targets_flat(db, statuses).await?;
+    // A boosted quote keeps its quote on the inner reblog. Without this pass
+    // a boost of a quote post never left the "Quoted post @quoted" stub,
+    // even after the quoted post or its author was cached.
+    let mut slots: Vec<usize> = Vec::new();
+    let mut inners: Vec<Value> = Vec::new();
+    for (i, st) in statuses.iter_mut().enumerate() {
+        if st.get("reblog").is_some_and(|r| r.is_object() && r.get("quote").is_some_and(Value::is_object)) {
+            slots.push(i);
+            inners.push(st["reblog"].take());
+        }
+    }
+    if inners.is_empty() {
+        return Ok(());
+    }
+    let result = hydrate_quote_targets_flat(db, &mut inners).await;
+    for (i, inner) in slots.into_iter().zip(inners) {
+        statuses[i]["reblog"] = inner;
+    }
+    result
+}
+
+async fn hydrate_quote_targets_flat(db: &Client, statuses: &mut [Value]) -> Result<()> {
     let mut targets = Vec::new();
     for st in statuses.iter() {
         if let Some(uri) = st.get("quote").and_then(|q| q.get("quoted_status"))
@@ -2355,10 +2378,11 @@ pub(crate) async fn hydrate_local_quote_targets(db: &Client, statuses: &mut [Val
             if !anon_targets.contains(&target) {
                 continue;
             }
-            let account = quote_author_candidates(&target)
-                .iter()
-                .find_map(|id| actors.get(id.as_str()))
-                .map(actor_to_account)
+            let candidates = quote_author_candidates(&target);
+            // Self-quote: the quoting post's own author, even when that actor
+            // row is not in the batch (Mastodon /ap/users/<id> URLs carry no name).
+            let account = self_quote_author(st, &candidates)
+                .or_else(|| candidates.iter().find_map(|id| actors.get(id.as_str())).map(actor_to_account))
                 .or_else(|| quote_author_from_url(&target));
             if let Some(account) = account {
                 st["quote"]["quoted_status"]["account"] = account.clone();
@@ -2482,6 +2506,20 @@ fn named_stub_quote_acct(st: &Value) -> Option<String> {
         return None;
     }
     Some(acct.to_string())
+}
+
+/// The quoting post's own account when the quote target's author URL is that
+/// account (a self-quote), so it paints with the real name and face even if
+/// the actor row was not loaded for this page.
+fn self_quote_author(st: &Value, candidates: &[String]) -> Option<Value> {
+    let account = st.get("account").filter(|a| a.is_object())?;
+    ["uri", "url", "id"]
+        .iter()
+        .filter_map(|k| account.get(*k).and_then(Value::as_str))
+        .map(|v| v.trim().trim_end_matches('/'))
+        .filter(|v| v.starts_with("https://"))
+        .any(|v| candidates.iter().any(|c| c.eq_ignore_ascii_case(v)))
+        .then(|| account.clone())
 }
 
 /// Same person: compare the full handle, ignoring case and a leading "@".
@@ -6887,6 +6925,22 @@ mod tests {
         assert_eq!(account["display_name"], "girlcock.club");
         assert_eq!(account["username"], "user");
         assert_eq!(account["uri"], actor.actor_id);
+    }
+
+    #[test]
+    fn self_quote_with_numeric_mastodon_ids_uses_the_quoting_account() {
+        // Mastodon 4.5 numeric ids: /ap/users/<id>/statuses/<id>, no name in the URL.
+        let target = "https://mcr.wtf/ap/users/117424487307797727/statuses/117684661768878265";
+        let candidates = quote_author_candidates(target);
+        assert_eq!(candidates, vec!["https://mcr.wtf/ap/users/117424487307797727".to_string()]);
+        let inner = json!({
+            "account": {"uri": "https://mcr.wtf/ap/users/117424487307797727", "acct": "GMP@mcr.wtf", "display_name": "GMP"},
+            "quote": {"quoted_status": {"source": "quote-summary", "uri": target, "account": {"acct": "quoted"}}}
+        });
+        assert!(quoted_author_is_anonymous(&inner));
+        assert_eq!(self_quote_author(&inner, &candidates).unwrap()["display_name"], "GMP");
+        let other = json!({"account": {"uri": "https://mcr.wtf/ap/users/1"}});
+        assert!(self_quote_author(&other, &candidates).is_none());
     }
 
     #[test]
