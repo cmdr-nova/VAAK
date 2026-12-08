@@ -147,7 +147,7 @@ function chrome_vars(array $case): array
         'asks' => array_fill(0, (int) $case['item_asks'], 1),
     ];
     if ($isLocal) {
-        $href = '/users/' . rawurlencode($key) . ($from !== '' ? ('?from=' . rawurlencode($from) . '&tab=') : '?tab=');
+        $href = '/vaak/users/' . rawurlencode($key) . ($from !== '' ? ('?from=' . rawurlencode($from) . '&tab=') : '?tab=');
     } else {
         $href = '?view=remote_profile&actor=' . rawurlencode($actor) . '&from=' . rawurlencode($from) . '&tab=';
     }

@@ -409,7 +409,7 @@ fn page(req: &EditorRequest, rows: &[Row], editing: Option<&Row>, bsky: bool, ba
     ));
     let slug_hint = if v.slug.is_empty() { "made from the title".to_string() } else { v.slug.clone() };
     o.push_str(&format!(
-        "<label for=\"blog-url\">URL</label><input id=\"blog-url\" name=\"blog_url_slug\" maxlength=\"80\" pattern=\"[A-Za-z0-9 -]*\" placeholder=\"made-from-the-title\" value=\"{}\"{} data-blog-url><p class=\"be-help\">mkultra.monster/users/{}?tab=blog&amp;post=<b data-blog-url-preview>{}</b>{}</p>",
+        "<label for=\"blog-url\">URL</label><input id=\"blog-url\" name=\"blog_url_slug\" maxlength=\"80\" pattern=\"[A-Za-z0-9 -]*\" placeholder=\"made-from-the-title\" value=\"{}\"{} data-blog-url><p class=\"be-help\">mkultra.monster/vaak/users/{}?tab=blog&amp;post=<b data-blog-url-preview>{}</b>{}</p>",
         esc(&v.slug),
         if published { " readonly" } else { "" },
         esc(key),

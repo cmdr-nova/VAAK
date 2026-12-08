@@ -1025,11 +1025,6 @@ function ap_bsky_own_mirror_note_id_for_uri(string $bskyUri): ?string
     return ap_bsky_vaak_mirror_note_id_for_uri($bskyUri);
 }
 
-function ap_bsky_is_vaak_mirror_segment(string $bskyUri): bool
-{
-    return ap_bsky_vaak_mirror_note_id_for_uri($bskyUri) !== null;
-}
-
 /**
  * Batch classify Bluesky URIs as VAAK mirror-thread segments (root or split
  * tail). One or two SQL round-trips; never calls XRPC.
@@ -14770,106 +14765,6 @@ function ap_bsky_import_pin_to_vaak(int $ownerUserId): array
         return ['ok' => false, 'error' => (string) ($res['error'] ?? 'pin failed')];
     }
     return ['ok' => true, 'pinned_local_id' => $localId, 'note_id' => $noteId, 'bsky_uri' => $uri];
-}
-
-/**
- * HTML-profile helper: Bluesky pin card when the pin is not a local VAAK note
- * (e.g. historical Wafrn dual-publish). Returns an outbox-shaped row or null.
- *
- * @return array<string,mixed>|null
- */
-function ap_bsky_html_pin_row_for_owner(int $ownerUserId): ?array
-{
-    // Once the user pins via VAAK, local masto_pins are the source of truth
-    // (and sync out to Bluesky). Don't also show the legacy Bluesky/Wafrn pin.
-    try {
-        $stc = ap_db()->prepare('SELECT 1 FROM masto_pins WHERE owner_user_id = ? LIMIT 1');
-        $stc->execute([$ownerUserId]);
-        if ($stc->fetchColumn()) {
-            return null;
-        }
-    } catch (Throwable $e) {
-        // continue — still try to mirror Bluesky pin for display
-    }
-    $pin = ap_bsky_get_profile_pinned_post($ownerUserId);
-    if ($pin === null) {
-        return null;
-    }
-    $uri = $pin['uri'];
-    // If we already have a local pin twin, HTML uses masto_pins — skip synthetic.
-    if (function_exists('ap_bsky_post_link_by_uri')) {
-        $link = ap_bsky_post_link_by_uri($uri);
-        $fedi = is_array($link) ? rtrim((string) ($link['fediverse_id'] ?? $link['ap_object_id'] ?? ''), '/') : '';
-        if ($fedi !== '' && str_starts_with($fedi, 'https://mkultra.monster/users/')) {
-            return null;
-        }
-    }
-    $tok = ap_bsky_access_token($ownerUserId, false);
-    if (empty($tok['ok'])) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-    }
-    if (empty($tok['ok']) || !preg_match('~^at://([^/]+)/([^/]+)/([^/]+)$~', $uri, $m)) {
-        return null;
-    }
-    $row = ap_bsky_session_row($ownerUserId);
-    $pds = rtrim((string) ($row['pds_host'] ?? AP_BSKY_DEFAULT_PDS), '/');
-    $got = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
-        'repo' => $m[1],
-        'collection' => $m[2],
-        'rkey' => $m[3],
-    ], null, (string) $tok['access'], 12);
-    if (empty($got['ok']) || !is_array($got['json']['value'] ?? null)) {
-        return null;
-    }
-    $val = $got['json']['value'];
-    $text = trim((string) ($val['text'] ?? ''));
-    $created = (string) ($val['createdAt'] ?? gmdate('c'));
-    $fedi = rtrim((string) ($val['fediverseId'] ?? ''), '/');
-    $thumb = '';
-    $embed = $val['embed'] ?? null;
-    if (is_array($embed)) {
-        $images = $embed['images'] ?? null;
-        if (!is_array($images) && isset($embed['media']) && is_array($embed['media'])) {
-            $images = $embed['media']['images'] ?? null;
-        }
-        if (is_array($images) && isset($images[0]) && is_array($images[0])) {
-            $img0 = $images[0];
-            // Record embeds store blob refs; prefer AppView CDN via getPostThread when needed.
-            if (!empty($img0['image']['ref']['$link'])) {
-                $thumb = ''; // filled below via public API if possible
-            }
-        }
-    }
-    // Public AppView gives ready CDN URLs for the pin card.
-    $thread = ap_bsky_xrpc('https://public.api.bsky.app', 'app.bsky.feed.getPostThread', 'GET', [
-        'uri' => $uri,
-        'depth' => '0',
-    ], null, null, 12);
-    if (!empty($thread['ok']) && is_array($thread['json']['thread']['post'] ?? null)) {
-        $post = $thread['json']['thread']['post'];
-        $emb = $post['embed'] ?? null;
-        if (is_array($emb) && !empty($emb['images'][0]['fullsize'])) {
-            $thumb = (string) $emb['images'][0]['fullsize'];
-        } elseif (is_array($emb) && !empty($emb['media']['images'][0]['fullsize'])) {
-            $thumb = (string) $emb['media']['images'][0]['fullsize'];
-        }
-        if ($text === '' && is_array($post['record'] ?? null)) {
-            $text = trim((string) ($post['record']['text'] ?? ''));
-        }
-    }
-    // Display-only mirror of the Bluesky pin — no outbound link to Bluesky/Wafrn.
-    // Remains until the user pins/unpins via VAAK (then masto_pins take over).
-    return [
-        'id' => 'bsky-pin:' . $uri,
-        'content' => $text !== '' ? htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : '',
-        'published' => $created,
-        'kind' => 'bsky_pin',
-        '_pinned' => true,
-        '_bsky_uri' => $uri,
-        '_thumb_url' => $thumb,
-        '_external_href' => '',
-        'visibility' => 'public',
-    ];
 }
 
 /** Bluesky post text limit (grapheme clusters). */

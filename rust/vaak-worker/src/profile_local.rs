@@ -488,9 +488,9 @@ fn tabs(w: &mut W, f: &Facts) {
     let prefix = if let Some(prefix) = &f.tab_href {
         prefix.clone()
     } else if f.from.is_empty() {
-        format!("/users/{}?tab=", query(&f.key))
+        format!("/vaak/users/{}?tab=", query(&f.key))
     } else {
-        format!("/users/{}?from={}&tab=", query(&f.key), query(&f.from))
+        format!("/vaak/users/{}?from={}&tab=", query(&f.key), query(&f.from))
     };
     w.indent(12);
     w.line(12, "<button type=\"button\" class=\"remote-profile-tabs-scroll-btn\" data-profile-tabs-scroll=\"left\" aria-label=\"Scroll profile tabs left\">&lt;</button>");
@@ -760,15 +760,16 @@ fn header(f: &Facts) -> String {
     w.indent(12);
     w.indent(14);
     let title = if f.stats_bsky { " title=\"Includes ActivityPub and connected Bluesky counts\"" } else { "" };
-    let (following_href, followers_href, external) = if f.is_own {
-        ("?view=following".to_owned(), "?view=followers".to_owned(), "")
-    } else {
-        (format!("/users/{}/following", query(&f.key)), format!("/users/{}/followers", query(&f.key)), " target=\"_blank\" rel=\"noopener noreferrer\"")
-    };
     w.line(14, "<div class=\"remote-profile-stats\" aria-label=\"Profile stats\">");
     w.line(16, &format!("<div><span class=\"n\">{}</span><span class=\"l\">Posts</span></div>", f.posts_stat));
-    w.line(16, &format!("<a href=\"{}\"{external}{title}><span class=\"n\">{}</span><span class=\"l\">Following</span></a>", esc(&following_href), f.following_stat));
-    w.line(16, &format!("<a href=\"{}\"{external}{title}><span class=\"n\">{}</span><span class=\"l\">Followers</span></a>", esc(&followers_href), f.followers_stat));
+    // Only your own lists have an in-app page; other accounts' counts are plain numbers.
+    if f.is_own {
+        w.line(16, &format!("<a href=\"?view=following\"{title}><span class=\"n\">{}</span><span class=\"l\">Following</span></a>", f.following_stat));
+        w.line(16, &format!("<a href=\"?view=followers\"{title}><span class=\"n\">{}</span><span class=\"l\">Followers</span></a>", f.followers_stat));
+    } else {
+        w.line(16, &format!("<div{title}><span class=\"n\">{}</span><span class=\"l\">Following</span></div>", f.following_stat));
+        w.line(16, &format!("<div{title}><span class=\"n\">{}</span><span class=\"l\">Followers</span></div>", f.followers_stat));
+    }
     w.line(14, "</div>");
     w.indent(12);
     w.line(12, "<div class=\"tweet-actions remote-profile-actions\" style=\"flex-wrap:wrap;align-items:center;gap:.45rem\">");

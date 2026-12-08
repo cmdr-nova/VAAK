@@ -84,7 +84,7 @@ $res = ap_blog_save(17, 'shana_flux', ap_blog_input([
 $check(!empty($res['ok']) && $res['status'] === 'published' && $res['notice'] === 'Blog post published.', 'v1 form publishes');
 [$kind, $p] = $last();
 $check($kind === 'publish' && $p['spoiler'] === 'Daily thoughts' && $p['sensitive'] === true && $p['visibility'] === 'public' && !$p['skip_bsky'], 'v1 teaser keeps CW title, public, Bluesky mirror');
-$check(str_starts_with($p['content'], 'Today It was good.') && str_contains($p['content'], "#daily #ai\n\nRead the full post: https://mkultra.monster/users/shana_flux?tab=blog&post=daily-thoughts-"), 'v1 teaser text: excerpt, tags, link');
+$check(str_starts_with($p['content'], 'Today It was good.') && str_contains($p['content'], "#daily #ai\n\nRead the full post: https://mkultra.monster/vaak/users/shana_flux?tab=blog&post=daily-thoughts-"), 'v1 teaser text: excerpt, tags, link');
 $row = ap_blog_post_get('shana_flux', (string) $res['slug'], false);
 $check(($row['status'] ?? '') === 'published' && ($row['note_id'] ?? '') !== '' && ($row['excerpt'] ?? '') === 'Today It was good.', 'v1 row stored as published with its note');
 $check((string) ap_db()->query("SELECT kind FROM outbox_notes WHERE id = " . ap_db()->quote((string) $row['note_id']))->fetchColumn() === 'blog', 'teaser outbox row marked blog');

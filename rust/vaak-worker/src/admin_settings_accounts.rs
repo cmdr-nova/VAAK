@@ -79,7 +79,7 @@ pub(super) async fn featured(db:&tokio_postgres::Client,cfg:&crate::config::Conf
  Ok(out)
 }
 pub(super) fn paint_featured(cards:Vec<Featured>,owner:&Owner)->Result<(String,usize,Value)>{
- let mut h=format!(r#"<div class="composer" style="margin-top:1.25rem"> <div class="meta" style="margin-bottom:.75rem"> <b style="color:var(--primary)">Featured accounts</b><br> Every VAAK account can curate this list — it shows on <b>your</b> public profile’s <b>Featured</b> tab (Mastodon-style endorsements). Max {FEATURED_MAX} · we fetch their avatar when you add them. · <a href="/users/{}?tab=featured" target="_blank" rel="noopener">Preview</a> </div> "#,esc(&query(&owner.actor_key)));
+ let mut h=format!(r#"<div class="composer" style="margin-top:1.25rem"> <div class="meta" style="margin-bottom:.75rem"> <b style="color:var(--primary)">Featured accounts</b><br> Every VAAK account can curate this list — it shows on <b>your</b> public profile’s <b>Featured</b> tab (Mastodon-style endorsements). Max {FEATURED_MAX} · we fetch their avatar when you add them. · <a href="/vaak/users/{}?tab=featured" target="_blank" rel="noopener">Preview</a> </div> "#,esc(&query(&owner.actor_key)));
  if cards.is_empty(){h.push_str(r#"<div class="meta" style="margin-bottom:.75rem">No featured accounts yet.</div> "#);}
  else{
   h.push_str(r#"<div style="display:flex;flex-direction:column;gap:.65rem;margin-bottom:1rem"> "#);
