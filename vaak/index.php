@@ -266,6 +266,10 @@ if (function_exists('ap_vaak_apply_short_status_request')) {
 if (function_exists('ap_vaak_apply_remote_profile_request')) {
     ap_vaak_apply_remote_profile_request();
 }
+// Remote and Bluesky posts: /vaak/@user@host/{id}, /vaak/@handle/{rkey}.
+if (function_exists('ap_vaak_apply_remote_status_request')) {
+    ap_vaak_apply_remote_status_request();
+}
 
 // A tiny JSON endpoint used only by the logged-out background preview.
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && ($_GET['mode'] ?? '') === 'public-feed') {

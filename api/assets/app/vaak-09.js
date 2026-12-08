@@ -1041,11 +1041,14 @@
     return parked;
   }
 
-  function pushSoftHistory(view, filter, extra) {
+  function pushSoftHistory(view, filter, extra, prettyHref) {
     extra = extra && typeof extra === 'object' ? extra : {};
-    const href = (typeof window.vaakSoftViewHref === 'function')
-      ? window.vaakSoftViewHref(view, filter, extra)
-      : '/vaak/?view=' + encodeURIComponent(view);
+    // A remote post's short path comes from the shell (X-VAAK-Status-Href).
+    const href = (prettyHref && /^\/vaak\/@[^\s]*$/.test(prettyHref))
+      ? prettyHref
+      : (typeof window.vaakSoftViewHref === 'function')
+        ? window.vaakSoftViewHref(view, filter, extra)
+        : '/vaak/?view=' + encodeURIComponent(view);
     history.pushState({ vaakSoft: view, filter: filter || '', extra: extra }, '', href);
   }
 
@@ -1345,7 +1348,9 @@
       const feedEl = main.querySelector('.feed');
       if (feedEl) { try { feedEl.scrollTop = 0; } catch (e) {} }
       updateChrome(view);
-      if (push !== false) pushSoftHistory(view, filter, extra);
+      if (push !== false) {
+        pushSoftHistory(view, filter, extra, view === 'status' ? (res.headers.get('X-VAAK-Status-Href') || '') : '');
+      }
       if (typeof window.novaEnhanceTweetFolds === 'function') {
         const foldRoot = document.getElementById('timeline-items') || main.querySelector('.feed');
         if (foldRoot) window.novaEnhanceTweetFolds(foldRoot);
@@ -1491,6 +1496,15 @@
         return;
       }
       softNavProfile(u.href, false);
+      return;
+    }
+    if (typeof window.vaakRemoteShortStatusPath === 'function' && window.vaakRemoteShortStatusPath(u)) {
+      const st = history.state && history.state.extra;
+      if (st && st.object && history.state.vaakSoft === 'status') {
+        softNavTo('status', false, '', st);
+      } else {
+        window.location.reload();
+      }
       return;
     }
     const shortStatus = typeof window.vaakShortStatusTarget === 'function' ? window.vaakShortStatusTarget(u) : null;

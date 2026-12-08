@@ -319,6 +319,30 @@ if ($view === 'remote_profile' && trim((string) ($_GET['actor'] ?? '')) === ''
     }
 }
 unset($_GET['vaak_profile_acct']);
+// /vaak/@user@host/{id} and /vaak/@handle/{rkey}: find the post's object id.
+if ($view === 'status' && function_exists('ap_vaak_resolve_remote_status_hints')) {
+    ap_vaak_resolve_remote_status_hints(empty($GLOBALS['vaak_guest_profile']));
+}
+// Hard loads of a remote post's ?view=status&object=… move to its short path.
+if (
+    $view === 'status' && empty($GLOBALS['vaak_guest_profile'])
+    && !isset($_GET['partial']) && !isset($_GET['ajax'])
+    && strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'GET'
+    && function_exists('ap_vaak_remote_status_pretty_path')
+) {
+    $earlyStatusPath = rtrim((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''), '/') ?: '/';
+    $earlyStatusObject = trim((string) ($_GET['object'] ?? ''));
+    if ($earlyStatusObject !== '' && ($earlyStatusPath === '/vaak' || str_starts_with($earlyStatusPath, '/vaak/index'))) {
+        $earlyStatusQ = $_GET;
+        unset($earlyStatusQ['view'], $earlyStatusQ['object'], $earlyStatusQ['next_path']);
+        $earlyStatusCanon = ap_vaak_remote_status_pretty_path($earlyStatusObject, $earlyStatusQ);
+        if ($earlyStatusCanon !== null) {
+            header('Cache-Control: private, no-store');
+            header('Location: ' . $earlyStatusCanon, true, 302);
+            exit;
+        }
+    }
+}
 // Canonicalize local on-VAAK profile URLs before any HTML is emitted.
 // vaak.monster → /users/{key}; mkultra.monster → /vaak/users/{key}.
 if (
@@ -31329,6 +31353,18 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
         header('Content-Type: text/html; charset=utf-8');
         header('Cache-Control: no-store');
         header('X-VAAK-View: ' . (!empty($GLOBALS['vaak_status_shell']) ? 'status' : 'remote_profile'));
+        if (!empty($GLOBALS['vaak_status_shell']) && function_exists('ap_vaak_remote_status_pretty_path')) {
+            // Soft-nav names a remote post by its short path, as it does a profile.
+            $shellStatusQ = [];
+            $shellStatusFrom = trim((string) ($_GET['from'] ?? ''));
+            if ($shellStatusFrom !== '') {
+                $shellStatusQ['from'] = $shellStatusFrom;
+            }
+            $shellStatusHref = ap_vaak_remote_status_pretty_path((string) ($_GET['object'] ?? ''), $shellStatusQ);
+            if (is_string($shellStatusHref) && str_starts_with($shellStatusHref, '/vaak/@')) {
+                header('X-VAAK-Status-Href: ' . $shellStatusHref);
+            }
+        }
         if (empty($GLOBALS['vaak_status_shell'])) {
             // Soft-nav pushes this into the address bar instead of the
             // ?view=remote_profile&actor=… link that was tapped.

@@ -72,7 +72,7 @@ same(href('bookmarks', '', { folder: '3', network: 'bsky' }), { view: 'bookmarks
 same(href('outbox'), { view: 'outbox' }, 'Your posts leaves the pretty profile path');
 
 // Both pushState sites must use the builder rather than editing location.
-const pushStart = source.indexOf('  function pushSoftHistory(view, filter, extra) {');
+const pushStart = source.indexOf('  function pushSoftHistory(view, filter, extra, prettyHref) {');
 const pushEnd = source.indexOf('\n  }\n', pushStart);
 const pushBody = source.slice(pushStart, pushEnd);
 check(pushStart >= 0 && /vaakSoftViewHref\(view, filter, extra\)/.test(pushBody)

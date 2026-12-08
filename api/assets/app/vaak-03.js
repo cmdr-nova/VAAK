@@ -123,6 +123,19 @@
       return null;
     }
   };
+  // Remote and Bluesky posts: /vaak/@user@host/{id}, /vaak/@handle/{rkey}.
+  // The ref always holds ".", ":" or "@" (local keys never do). Only the
+  // server maps these back to an object, so only history uses them: the
+  // object travels in history.state; without it the page has to load.
+  window.vaakRemoteShortStatusPath = function (url) {
+    try {
+      var u = (url && url.pathname != null) ? url : new URL(String(url || ''), window.location.href);
+      if (window.location && window.location.origin && u.origin !== window.location.origin) return false;
+      return /^\/vaak\/@[A-Za-z0-9_-]*[.:@%][A-Za-z0-9_.:@%-]*\/[A-Za-z0-9_-]+\/?$/.test(String(u.pathname || ''));
+    } catch (e) {
+      return false;
+    }
+  };
   window.vaakStatusRetryHtml = function (objectUrl, from) {
     var href = window.vaakStatusHref(objectUrl, from, { refresh_thread: '1' });
     return '<a href="' + href.replace(/&/g, '&amp;') + '">Retry</a>';

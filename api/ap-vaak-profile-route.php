@@ -472,3 +472,256 @@ function ap_vaak_remote_profile_pretty_path(string $actorId, array $query = []):
     $path = '/vaak/@' . $ref;
     return $q === [] ? $path : ($path . '?' . http_build_query($q));
 }
+
+/*
+ * Short paths for remote and Bluesky posts: /vaak/@{ref}/{id}
+ *
+ *   /vaak/@user@host/{id}     ActivityPub post. {id} is the last segment of
+ *                             the object id; the author's Create event (or
+ *                             Mastodon's {actor}/statuses/{id}) maps it back.
+ *   /vaak/@handle.tld/{rkey}  Bluesky post (DID when no handle is cached)
+ *
+ * The ref always holds ".", ":" or "@", so these never collide with local
+ * /vaak/@{key}/{id} permalinks. Caddy needs its own rewrite (docs/DEPLOY.md).
+ * A post gets a short path only when the path maps back to the same object.
+ */
+
+/** @return array{ref:string,id:string}|null */
+function ap_vaak_remote_status_ref_from_request(): ?array
+{
+    $ref = $_GET['vaak_rstatus_ref'] ?? null;
+    $id = $_GET['vaak_rstatus_id'] ?? null;
+    if (is_string($ref) && $ref !== '' && is_string($id) && $id !== '') {
+        return ap_vaak_remote_status_ref_shape($ref, $id);
+    }
+    $path = rawurldecode((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''));
+    if (!preg_match('#^/vaak/@([^/]+)/([^/]+)/?$#', $path, $m)) {
+        return null;
+    }
+    return ap_vaak_remote_status_ref_shape($m[1], $m[2]);
+}
+
+/** @return array{ref:string,id:string}|null */
+function ap_vaak_remote_status_ref_shape(string $ref, string $id): ?array
+{
+    $ref = ltrim(trim($ref), '@');
+    if (!preg_match('/^[A-Za-z0-9_\-]*[.:@][A-Za-z0-9_.:@\-]*$/', $ref)
+        || !preg_match('/^[A-Za-z0-9_\-]{1,128}$/', $id)) {
+        return null;
+    }
+    return ['ref' => $ref, 'id' => $id];
+}
+
+/**
+ * Turn /vaak/@{ref}/{id} into ?view=status before the app boots. Bluesky
+ * refs become the object here; an ActivityPub acct is resolved in ap-admin.
+ * Does not return when it redirects.
+ */
+function ap_vaak_apply_remote_status_request(): void
+{
+    $short = ap_vaak_remote_status_ref_from_request();
+    unset($_GET['vaak_rstatus_ref'], $_GET['vaak_rstatus_id']);
+    if ($short === null) {
+        return;
+    }
+    $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    $isRead = $method === 'GET' || $method === 'HEAD';
+    $explicit = strtolower(preg_replace('/[^a-z_]/', '', (string) ($_GET['view'] ?? '')) ?? '');
+    if ($explicit !== '' && $explicit !== 'status') {
+        if ($isRead) {
+            $location = '/vaak/';
+            if ($_GET !== []) {
+                $location .= '?' . http_build_query($_GET);
+            }
+            header('Cache-Control: private, no-store');
+            header('Location: ' . $location, true, 302);
+            exit;
+        }
+        return;
+    }
+    $_GET['view'] = 'status';
+    if (!isset($_GET['from']) || trim((string) $_GET['from']) === '') {
+        $_GET['from'] = 'home';
+    }
+    if (trim((string) ($_GET['object'] ?? '')) !== '') {
+        return;
+    }
+    $target = ap_vaak_profile_ref_target($short['ref']);
+    if ($target === null) {
+        return;
+    }
+    if ($target['kind'] === 'local') {
+        if ($isRead) {
+            header('Cache-Control: private, no-store');
+            header('Location: /vaak/@' . rawurlencode($target['key']) . '/' . rawurlencode($short['id']), true, 302);
+            exit;
+        }
+        $_GET['object'] = 'https://mkultra.monster/users/' . $target['key'] . '/notes/' . $short['id'];
+        return;
+    }
+    if ($target['kind'] === 'bsky') {
+        $_GET['vaak_status_bsky'] = $target['ref'];
+    } else {
+        $_GET['vaak_status_acct'] = $target['acct'];
+    }
+    $_GET['vaak_status_post_id'] = $short['id'];
+    if ($isRead && trim((string) ($_GET['next_path'] ?? '')) === '') {
+        $_GET['next_path'] = '/vaak/@' . $short['ref'] . '/' . $short['id'];
+    }
+}
+
+/** First matching row of a one-column query, or null. */
+function ap_vaak_route_db_value(string $sql, array $params): ?string
+{
+    if (!function_exists('ap_db')) {
+        return null;
+    }
+    try {
+        $st = ap_db()->prepare($sql);
+        $st->execute($params);
+        $v = $st->fetchColumn();
+        return ($v === false || $v === null) ? null : (string) $v;
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+/** Cached DID for a Bluesky handle, or null. */
+function ap_vaak_bsky_did_for_handle(string $handle): ?string
+{
+    $handle = strtolower($handle);
+    $did = ap_vaak_route_db_value(
+        'SELECT did FROM bsky_actor_profiles WHERE actor_ref IN (?, ?) AND did IS NOT NULL LIMIT 1',
+        [$handle, 'https://bsky.app/profile/' . $handle]
+    );
+    return ($did !== null && str_starts_with($did, 'did:')) ? $did : null;
+}
+
+/** Cached handle for a DID, only when that handle maps back to the DID. */
+function ap_vaak_bsky_handle_for_did(string $did): ?string
+{
+    $json = ap_vaak_route_db_value('SELECT profile_json FROM bsky_actor_profiles WHERE did = ? LIMIT 1', [$did]);
+    $profile = $json !== null ? json_decode($json, true) : null;
+    $handle = is_array($profile) ? strtolower(trim((string) ($profile['handle'] ?? ''))) : '';
+    $target = $handle !== '' ? ap_vaak_profile_ref_target($handle) : null;
+    if ($target === null || $target['kind'] !== 'bsky' || str_starts_with($handle, 'did:')) {
+        return null;
+    }
+    return ap_vaak_bsky_did_for_handle($handle) === $did ? $handle : null;
+}
+
+/**
+ * Object id for /vaak/@user@host/{id}: the author's Create event whose object
+ * ends in /{id} (one match only), else Mastodon's {actor}/statuses/{id}.
+ */
+function ap_vaak_remote_status_object_for(string $actorId, string $id): ?string
+{
+    $actorId = rtrim($actorId, '/');
+    if ($actorId === '' || !preg_match('/^[A-Za-z0-9_\-]{1,128}$/', $id) || !function_exists('ap_db')) {
+        return null;
+    }
+    try {
+        $like = '%/' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $id);
+        $st = ap_db()->prepare(
+            "SELECT DISTINCT object_id FROM events
+             WHERE actor_id = ? AND type = 'Create' AND object_id LIKE ? ESCAPE '\\'
+             LIMIT 2"
+        );
+        $st->execute([$actorId, $like]);
+        $rows = $st->fetchAll(PDO::FETCH_COLUMN);
+        $rows = array_values(array_unique(array_map(static fn ($v) => rtrim((string) $v, '/'), is_array($rows) ? $rows : [])));
+        if (count($rows) === 1 && str_starts_with($rows[0], 'https://')) {
+            return $rows[0];
+        }
+        if (count($rows) > 1) {
+            return null;
+        }
+    } catch (Throwable $e) {
+        // fall through to the Mastodon shape
+    }
+    return $actorId . '/statuses/' . $id;
+}
+
+/**
+ * Fill ?object= from the short-path hints ap_vaak_apply_remote_status_request
+ * left. Runs inside ap-admin.php (signed-in: may WebFinger an unknown acct).
+ */
+function ap_vaak_resolve_remote_status_hints(bool $allowFetch): void
+{
+    $id = (string) ($_GET['vaak_status_post_id'] ?? '');
+    $acct = (string) ($_GET['vaak_status_acct'] ?? '');
+    $bsky = (string) ($_GET['vaak_status_bsky'] ?? '');
+    unset($_GET['vaak_status_post_id'], $_GET['vaak_status_acct'], $_GET['vaak_status_bsky']);
+    if ($id === '' || trim((string) ($_GET['object'] ?? '')) !== '') {
+        return;
+    }
+    if ($bsky !== '') {
+        $did = str_starts_with($bsky, 'did:') ? $bsky : ap_vaak_bsky_did_for_handle($bsky);
+        $_GET['object'] = 'https://bsky.app/profile/' . ($did ?? $bsky) . '/post/' . $id;
+        return;
+    }
+    if ($acct !== '') {
+        $actor = ap_vaak_remote_profile_actor_for_acct($acct, $allowFetch);
+        $object = $actor !== null ? ap_vaak_remote_status_object_for($actor, $id) : null;
+        if ($object !== null) {
+            $_GET['object'] = $object;
+        }
+    }
+}
+
+/**
+ * Address-bar path for a remote or Bluesky post, or null to keep
+ * ?view=status&object=. Only when the path maps back to the same object.
+ *
+ * @param array<string, scalar|null> $query
+ */
+function ap_vaak_remote_status_pretty_path(string $objectUrl, array $query = []): ?string
+{
+    $objectUrl = rtrim(trim($objectUrl), '/');
+    if (str_starts_with($objectUrl, 'at://')
+        && preg_match('~^at://(did:[a-z]+:[A-Za-z0-9._:\-]+)/app\.bsky\.feed\.post/([A-Za-z0-9_\-]+)$~', $objectUrl, $at)) {
+        $objectUrl = 'https://bsky.app/profile/' . $at[1] . '/post/' . $at[2];
+    }
+    $path = null;
+    if (preg_match('~^https://bsky\.app/profile/([^/?#]+)/post/([A-Za-z0-9_\-]+)$~i', $objectUrl, $m)) {
+        $ident = rawurldecode($m[1]);
+        $target = ap_vaak_profile_ref_target($ident);
+        if ($target !== null && $target['kind'] === 'bsky') {
+            $ref = $target['ref'];
+            if (str_starts_with($ref, 'did:')) {
+                $ref = ap_vaak_bsky_handle_for_did($ref) ?? $ref;
+            }
+            $path = '/vaak/@' . $ref . '/' . $m[2];
+        }
+    } elseif (str_starts_with($objectUrl, 'https://')
+        && preg_match('~/([A-Za-z0-9_\-]{1,128})$~', $objectUrl, $m)) {
+        $host = strtolower((string) (parse_url($objectUrl, PHP_URL_HOST) ?? ''));
+        if ($host !== '' && !ap_vaak_profile_ref_local_host($host)) {
+            $author = ap_vaak_route_db_value(
+                "SELECT actor_id FROM events WHERE object_id IN (?, ?) AND type = 'Create' LIMIT 1",
+                [$objectUrl, $objectUrl . '/']
+            );
+            if ($author === null && preg_match('~^(https://.+)/statuses/[A-Za-z0-9_\-]+$~', $objectUrl, $ms)) {
+                $author = $ms[1];
+            }
+            $ref = $author !== null ? ap_vaak_remote_profile_ref_for_actor(rtrim($author, '/')) : null;
+            if ($ref !== null && ap_vaak_remote_status_object_for(rtrim((string) $author, '/'), $m[1]) === $objectUrl) {
+                $path = '/vaak/@' . $ref . '/' . $m[1];
+            }
+        }
+    }
+    if ($path === null) {
+        return null;
+    }
+    $q = [];
+    foreach ($query as $key => $value) {
+        if ($value === null || $value === '' || in_array($key, ['view', 'object'], true)) {
+            continue;
+        }
+        if ($key === 'from' && $value === 'home') {
+            continue;
+        }
+        $q[(string) $key] = $value;
+    }
+    return $q === [] ? $path : ($path . '?' . http_build_query($q));
+}
