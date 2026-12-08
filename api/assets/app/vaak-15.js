@@ -2736,9 +2736,19 @@
       // Original posts and quotes still join the live Home/Local/Federated
       // head. Other surfaces keep their previous reload when that insert
       // cannot run. Replies never reach this branch.
+      // Home paints the author's own post straight away from its own row;
+      // the slower head refresh is only the fallback when that cannot run
+      // (Local / Federated, or the single-card fetch missed).
       if (followup === 'refresh-timeline') {
-        Promise.resolve(window.novaRefreshTimelinePreservingPosition({ freshPost: true, published: data.published }))
-          .then((refreshed) => { if (refreshed === false) reloadAfterNostr(); }).catch(() => {});
+        const ownNoteId = String((data && data.note_id) || '');
+        const ownInsert = (ownNoteId && typeof window.novaInsertOwnPost === 'function')
+          ? Promise.resolve(window.novaInsertOwnPost(ownNoteId)).catch(() => false)
+          : Promise.resolve(false);
+        ownInsert.then((inserted) => {
+          if (inserted) return null;
+          return Promise.resolve(window.novaRefreshTimelinePreservingPosition({ freshPost: true, published: data.published }))
+            .then((refreshed) => { if (refreshed === false) reloadAfterNostr(); });
+        }).catch(() => {});
         return;
       }
       if (followup === 'poll-insert') {

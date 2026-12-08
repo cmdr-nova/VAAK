@@ -682,6 +682,67 @@ function check(ok, label) {
   await own.flush();
   check(own.newBtn().hidden === true && own.items.querySelectorAll('[data-status-id="777"]').length === 1, 'the following poll does not duplicate the own post');
 
+  // Home paints the author's own post from its own row, not from a head poll.
+  const ownHome = boot('home');
+  await ownHome.advance(5000);
+  ownHome.newer()[0].pending.resolve(ownHome.response('', 1000));
+  await ownHome.flush();
+  const ownNote = 'https://mkultra.monster/users/valerie/notes/instant';
+  const homeInsert = ownHome.win.novaInsertOwnPost(ownNote);
+  await ownHome.flush();
+  const ownFetch = ownHome.calls.at(-1);
+  check(ownFetch.url.includes('own_post=' + encodeURIComponent(ownNote)) && !ownFetch.url.includes('newer=1'), 'an own Home post is fetched alone, not through a head poll');
+  ownFetch.pending.resolve(ownHome.response('', 0, {
+    body: '<article class="tweet tweet-own" data-timeline-key="888" data-status-id="888" data-note-id="' + ownNote + '" data-sort="1791165500"></article>',
+  }));
+  check(await homeInsert === true, 'the own-post insert reports success');
+  check(ownHome.items.children[0] && ownHome.items.children[0].getAttribute('data-note-id') === ownNote, 'the own post lands at the top of Home right away');
+  check(ownHome.newBtn().hidden === true, 'the own post does not raise the new-posts bar');
+  check(ownHome.items.dataset.newest === '1000', 'the poll cursor stays put so posts that came in meanwhile are not skipped');
+  const homeNext = ownHome.win.novaPollTimeline();
+  await ownHome.flush();
+  check(ownHome.newer().at(-1).url.includes('since=1000'), 'the next head poll still starts from the old cursor');
+  ownHome.newer().at(-1).pending.resolve(ownHome.response('', 1791167301, {
+    body: '<article class="tweet" data-timeline-key="888" data-status-id="888" data-note-id="' + ownNote + '/" data-sort="1791167301"></article>'
+      + '<article class="tweet" data-status-id="889" data-note-id="https://mkultra.monster/users/friend/notes/x" data-sort="1791165400"></article>',
+  }));
+  await homeNext;
+  await ownHome.flush();
+  check(ownHome.items.querySelectorAll('[data-status-id="888"]').length === 1, 'the poll copy of the own post (ranked or not) is not painted again');
+  check(ownHome.newBtn().textContent === '1 new post', 'only the other new post is counted on the bar');
+
+  // A stream or poll that saw the post first parked it behind the bar.
+  const ownPend = boot('home');
+  await ownPend.advance(5000);
+  ownPend.newer()[0].pending.resolve(ownPend.response('', 1100, {
+    body: '<article class="tweet" data-status-id="901" data-note-id="https://mkultra.monster/users/valerie/notes/parked" data-sort="1100"></article>'
+      + '<article class="tweet" data-status-id="902" data-note-id="https://mkultra.monster/users/friend/notes/y" data-sort="1090"></article>',
+  }));
+  await ownPend.flush();
+  check(ownPend.newBtn().textContent === '2 new posts', 'setup: the own post is waiting behind the bar');
+  const pendInsert = ownPend.win.novaInsertOwnPost('https://mkultra.monster/users/valerie/notes/parked');
+  await ownPend.flush();
+  ownPend.calls.at(-1).pending.resolve(ownPend.response('', 0, {
+    body: '<article class="tweet" data-status-id="901" data-note-id="https://mkultra.monster/users/valerie/notes/parked" data-sort="1100"></article>',
+  }));
+  await pendInsert;
+  check(ownPend.items.querySelectorAll('[data-status-id="901"]').length === 1, 'the parked own post is shown');
+  check(ownPend.newBtn().textContent === '1 new post', 'the bar drops the own post and keeps the other one');
+  ownPend.newBtn().click();
+  check(ownPend.items.querySelectorAll('[data-status-id="901"]').length === 1 && ownPend.items.querySelectorAll('[data-status-id="902"]').length === 1, 'tapping the bar afterwards does not paint the own post twice');
+
+  // No card (not this account's post, a reply, a DM): the caller falls back.
+  const ownMiss = boot('home');
+  await ownMiss.advance(5000);
+  ownMiss.newer()[0].pending.resolve(ownMiss.response('', 1000));
+  await ownMiss.flush();
+  const missInsert = ownMiss.win.novaInsertOwnPost('https://mkultra.monster/users/valerie/notes/gone');
+  await ownMiss.flush();
+  ownMiss.calls.at(-1).pending.resolve({ ok: true, status: 204, headers: { get() { return null; } }, text: async () => '' });
+  check(await missInsert === false && ownMiss.items.children.length === 0, 'a 204 inserts nothing and reports failure');
+  const ownLocal = boot('local');
+  check(await ownLocal.win.novaInsertOwnPost(ownNote) === false && !ownLocal.calls.some((c) => c.url.includes('own_post=')), 'Local and Federated keep the head refresh');
+
   // Parking the column for Notifications must stop the head poll and keep the
   // pill. Coming back re-arms that same poll and still waits for a tap.
   const parked = boot('home');
