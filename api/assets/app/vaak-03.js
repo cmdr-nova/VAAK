@@ -271,7 +271,21 @@
       menu.removeAttribute('open');
       vaakRestorePostActionMenuBody(menu);
     });
+    // A soft-nav swaps the center column while a menu is open. Its <details>
+    // leaves with the old column, but the panel was portaled to <body>, so
+    // nothing above finds it and it stays on screen until a full reload.
+    document.querySelectorAll('.post-action-menu__body.is-portaled').forEach(function (body) {
+      var id = body.getAttribute('data-menu-id');
+      var owner = id ? document.querySelector('.post-action-menu[data-menu-id="' + id + '"]') : null;
+      if (owner && owner.open && owner.isConnected) return;
+      if (owner && owner.isConnected) {
+        vaakRestorePostActionMenuBody(owner);
+        return;
+      }
+      if (body.parentNode) body.parentNode.removeChild(body);
+    });
   }
+  window.vaakClosePostActionMenus = function () { vaakClosePostActionMenus(); };
 
   function vaakStickyTopInset() {
     var h = 8;

@@ -699,6 +699,7 @@
     busy = true;
     window.__vaakNavigationPending = true;
     if (typeof window.vaakCloseMobileNav === 'function') window.vaakCloseMobileNav();
+    if (typeof window.vaakClosePostActionMenus === 'function') window.vaakClosePostActionMenus();
     if (typeof window.vaakShowLoading === 'function') window.vaakShowLoading('Loading…');
     stopProfileScroll();
     if (typeof window.vaakAbortNotifScroll === 'function') {
@@ -1038,6 +1039,7 @@
       return;
     }
     if (typeof window.vaakCloseMobileNav === 'function') window.vaakCloseMobileNav();
+    if (typeof window.vaakClosePostActionMenus === 'function') window.vaakClosePostActionMenus();
 
     // Home ↔ Notifications (and the other parked columns) reuse the nodes
     // already on screen, including scroll position and the new-posts pill.
