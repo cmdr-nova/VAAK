@@ -36394,7 +36394,8 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                       && !$stGuest
                       && $stLocalStatus === null
                       && function_exists('ap_masto_ensure_remote_note_event')
-                      && (!is_array($stEvent) || !in_array($stType, ['create', 'update'], true))
+                      && (!is_array($stEvent) || !in_array($stType, ['create', 'update'], true)
+                          || (function_exists('ap_masto_event_needs_model_backfill') && ap_masto_event_needs_model_backfill($stEvent)))
                   ) {
                       $ensured = ap_masto_ensure_remote_note_event($stObject);
                       if (is_array($ensured)) {
@@ -40058,6 +40059,20 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
 if (!empty($GLOBALS['vaak_status_shell'])) {
     $statusShellHtml = (string) ob_get_clean();
     $statusShellSource = ap_masto_lookup_status_by_object_url((string) ($stObject ?? ''), 0, false, true);
+    // The page above may have fetched the post (Open quoted on a post VAAK
+    // never stored) under its canonical id, which can differ from the link.
+    // Recheck the link and the row the page painted before refusing.
+    if (!is_array($statusShellSource) && isset($shellObject) && $shellObject !== (string) ($stObject ?? '')) {
+        $statusShellSource = ap_masto_lookup_status_by_object_url($shellObject, 0, false, true);
+    }
+    if (!is_array($statusShellSource) && is_array($stEvent ?? null) && !empty($stEvent['object_id'])) {
+        $statusShellSource = ap_masto_lookup_status_by_object_url((string) $stEvent['object_id'], 0, false, true);
+    }
+    if (!is_array($statusShellSource) && (is_array($shellSource ?? null) || is_array($stEvent ?? null) || is_array($stLocalStatus ?? null))) {
+        error_log('[status-shell] refused: no source for object=' . substr((string) ($shellObject ?? ''), 0, 300)
+            . ' st=' . substr((string) ($stObject ?? ''), 0, 300)
+            . ' event=' . (is_array($stEvent ?? null) ? (string) ($stEvent['id'] ?? '?') . ':' . (string) ($stEvent['type'] ?? '') : 'none'));
+    }
     if (((is_array($shellSource ?? null) || is_array($stEvent ?? null) || is_array($stLocalStatus ?? null))
             && !is_array($statusShellSource))
         || (is_array($statusShellSource) && (!admin_direct_status_allowed($statusShellSource, admin_owner_user_id())

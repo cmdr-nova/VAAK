@@ -3739,6 +3739,20 @@ function ap_quote_target_warm_async(string $objectUrl): void
  *
  * @return array<string,mixed>|null events row
  */
+/**
+ * True for a stored remote Create that still shows Wafrn's 3D model notice but
+ * has no .glb in media_urls (ingested before VAAK kept model attachments).
+ */
+function ap_masto_event_needs_model_backfill(array $row): bool
+{
+    $summary = (string) ($row['summary'] ?? '');
+    if (!preg_match('/View this post on \S+ to see the 3D model/i', $summary)) {
+        return false;
+    }
+    $media = (string) ($row['media_urls'] ?? '');
+    return !preg_match('/\.(glb|gltf)(?:["?#]|$)/i', $media);
+}
+
 function ap_masto_ensure_remote_note_event(string $objectUrl): ?array
 {
     $objectUrl = rtrim(trim($objectUrl), '/');
@@ -3788,6 +3802,12 @@ function ap_masto_ensure_remote_note_event(string $objectUrl): ?array
     $existingSummary = is_array($existing) ? trim((string) ($existing['summary'] ?? '')) : '';
     $mediaEmpty = ($existingMedia === '' || $existingMedia === '[]' || $existingMedia === 'null');
     $needsContentBackfill = $isNoteRow && $existingSummary === '' && $mediaEmpty;
+    // Wafrn 3D model posts stored before VAAK kept .glb attachments: the row
+    // has Wafrn's "View this post … to see the 3D model" notice and no model.
+    // Fetch once more; ap_as2_text_summary drops the notice this time.
+    if ($isNoteRow && is_array($existing) && ap_masto_event_needs_model_backfill($existing)) {
+        $needsContentBackfill = true;
+    }
     // Announce/Like stubs are not enough — fetch the real Note when missing.
     if ($isNoteRow && !$needsReplyBackfill && !$needsPeerTubeMediaBackfill && !$needsContentBackfill) {
         return $existing;

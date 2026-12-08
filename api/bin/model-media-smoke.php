@@ -44,6 +44,10 @@ reference_load($api . '/ap-admin.php', [
     'admin_media_row_html',
 ]);
 
+reference_load($api . '/ap-inbox.php', ['ap_as2_strip_model_notice', 'ap_as2_text_summary']);
+reference_load($api . '/ap-masto-entities.php', ['ap_masto_event_needs_model_backfill']);
+reference_load($api . '/ap-bsky.php', ['ap_bsky_media_rows_have_model', 'ap_bsky_text_with_model_link']);
+
 /** Smallest valid glTF 2.0 binary: header + one JSON chunk. */
 function model_smoke_glb(): string
 {
@@ -125,6 +129,47 @@ $d = ap_model_request_decision('http://new.media.wafrn.net/t.glb', 7);
 $check(!$d['ok'] && $d['status'] === 400, 'plain http is refused');
 $d = ap_model_request_decision('https://user:pw@h.example/t.glb', 7);
 $check(!$d['ok'], 'credentials in the URL are refused');
+
+// Wafrn PR 1036: notice paragraph + 3DModelNotice tag.
+$notice = '<p><a href="https://app.wafrn.net/fediverse/post/01a2557c">View this post on app.wafrn.net to see the 3D model</a></p>';
+$noticeNote = $wafrnNote;
+$noticeNote['content'] = '<p>Here you go, 3d model</p>' . $notice;
+$noticeNote['tag'] = [['type' => 'Mention', 'href' => 'https://gabboman.xyz/u/g'], ['type' => '3DModelNotice', 'representation' => $notice]];
+$check(ap_as2_text_summary($noticeNote) === '<p>Here you go, 3d model</p>', 'Wafrn 3D model notice is dropped when VAAK keeps the model');
+$noModel = $noticeNote;
+$noModel['attachment'] = [];
+$check(str_contains((string) ap_as2_text_summary($noModel), 'to see the 3D model'), 'notice stays when there is no model to show');
+$check(ap_masto_event_needs_model_backfill(['summary' => "Here you go, 3d model\n\nView this post on app.wafrn.net to see the 3D model", 'media_urls' => '[]']), 'pre-#519 rows are flagged for refetch');
+$check(!ap_masto_event_needs_model_backfill(['summary' => 'View this post on app.wafrn.net to see the 3D model', 'media_urls' => '["https://new.media.wafrn.net/uploads/a.glb"]']), 'rows that kept the model are not refetched');
+$check(!ap_masto_event_needs_model_backfill(['summary' => 'just text', 'media_urls' => '[]']), 'ordinary rows are not refetched');
+
+// Outgoing posts carry the same notice + tag, so Wafrn strips it and
+// Mastodon users get a link.
+$outNote = ap_note_add_model_notice([
+    'content' => '<p>my ship</p>',
+    'tag' => [['type' => 'Hashtag', 'name' => '#3d']],
+    'attachment' => $as2,
+], 'https://mkultra.monster/users/cmdr_nova/notes/abc');
+$outNotice = '<p><a href="https://mkultra.monster/users/cmdr_nova/notes/abc">View this post on mkultra.monster to see the 3D model</a></p>';
+$check($outNote['content'] === '<p>my ship</p>' . $outNotice, 'outgoing model post gets the Wafrn notice');
+$check(end($outNote['tag']) === ['type' => '3DModelNotice', 'representation' => $outNotice], 'outgoing model post names the notice in a 3DModelNotice tag');
+$check(ap_as2_text_summary($outNote) === '<p>my ship</p>', 'VAAK strips its own notice on the way back in');
+$again = ap_note_add_model_notice($outNote, 'https://mkultra.monster/users/cmdr_nova/notes/abc');
+$check($again === $outNote, 'adding the notice twice changes nothing');
+$plain = ap_note_add_model_notice(['content' => '<p>x</p>', 'attachment' => [['type' => 'Image', 'mediaType' => 'image/webp', 'url' => 'https://m.example/a.webp']]], 'https://mkultra.monster/users/a/notes/b');
+$check($plain['content'] === '<p>x</p>' && !isset($plain['tag']), 'posts without a model are untouched');
+
+// Bluesky mirror: no model embed there, so the text links back to the VAAK post.
+$post = 'https://mkultra.monster/users/cmdr_nova/statuses/123';
+$check(ap_bsky_media_rows_have_model([['mime' => 'model/gltf-binary', 'public_url' => 'https://m.example/a.glb']]), 'bsky: model row detected by mime');
+$check(ap_bsky_media_rows_have_model([['mime' => '', 'url' => 'https://m.example/a.GLB?x=1']]), 'bsky: model row detected by extension');
+$check(!ap_bsky_media_rows_have_model([['mime' => 'image/png', 'public_url' => 'https://m.example/a.png']]), 'bsky: image row is not a model');
+$check(ap_bsky_text_with_model_link('hello', $post) === "hello\n\nView the 3D model on VAAK: " . $post, 'bsky: link appended after text');
+$check(ap_bsky_text_with_model_link('', $post) === 'View the 3D model on VAAK: ' . $post, 'bsky: model-only post becomes the link');
+$check(ap_bsky_text_with_model_link('see ' . $post, $post) === 'see ' . $post, 'bsky: link not doubled');
+$check(ap_bsky_text_with_model_link('hi', '') === 'hi', 'bsky: no link without a post URL');
+$bskySrc = (string) file_get_contents($api . '/ap-bsky.php');
+$check(str_contains($bskySrc, 'ap_bsky_media_rows_have_model($mediaRows)'), 'bsky: crosspost appends the model link');
 
 // Shell wiring.
 $admin = (string) file_get_contents($api . '/ap-admin.php');

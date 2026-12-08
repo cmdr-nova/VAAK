@@ -53,7 +53,8 @@ function ap_csp_policy(bool $frameNone = false): string
         'font-src' => "'self' data: https://cdn.jsdelivr.net",
         'img-src' => "'self' data: blob: https:",
         'media-src' => "'self' data: blob: https:",
-        'connect-src' => "'self' https:",
+        // blob: lets the 3D model viewer read textures packed inside .glb files.
+        'connect-src' => "'self' https: blob:",
         'frame-src' => "'self' https://www.youtube-nocookie.com https://www.youtube.com",
         'worker-src' => "'self' blob:",
         'manifest-src' => "'self'",

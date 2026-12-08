@@ -4391,10 +4391,58 @@ function ap_activity_touches_local(array $activity): bool
  * Mastodon-style Notes generally only have content, so keep their historical
  * behavior while preserving Lemmy's title instead of silently dropping it.
  */
+/**
+ * Wafrn appends `<p><a href="…">View this post on app.wafrn.net to see the 3D
+ * model</a></p>` to posts with a .glb model, for servers that cannot show one,
+ * and names that exact HTML in a `3DModelNotice` tag so servers that can show
+ * the model remove it again (Wafrn PR 1036). VAAK shows the model, so drop it
+ * whenever the attachment is one VAAK keeps.
+ */
+function ap_as2_strip_model_notice(array $obj, string $content): string
+{
+    if ($content === '' || !function_exists('ap_extract_media_urls')) {
+        return $content;
+    }
+    $tags = $obj['tag'] ?? [];
+    if (is_array($tags) && isset($tags['type'])) {
+        $tags = [$tags];
+    }
+    if (!is_array($tags)) {
+        return $content;
+    }
+    $notices = [];
+    foreach ($tags as $tag) {
+        if (is_array($tag) && ($tag['type'] ?? '') === '3DModelNotice'
+            && is_string($tag['representation'] ?? null) && $tag['representation'] !== '') {
+            $notices[] = $tag['representation'];
+        }
+    }
+    if ($notices === []) {
+        return $content;
+    }
+    $hasModel = false;
+    foreach (ap_extract_media_urls($obj) as $url) {
+        if (function_exists('ap_media_is_model') && ap_media_is_model($url)) {
+            $hasModel = true;
+            break;
+        }
+    }
+    if (!$hasModel) {
+        return $content;
+    }
+    foreach ($notices as $notice) {
+        $at = strpos($content, $notice);
+        if ($at !== false) {
+            $content = substr($content, 0, $at) . substr($content, $at + strlen($notice));
+        }
+    }
+    return trim($content);
+}
+
 function ap_as2_text_summary(array $obj): ?string
 {
     $content = isset($obj['content']) && is_string($obj['content'])
-        ? trim($obj['content'])
+        ? ap_as2_strip_model_notice($obj, trim($obj['content']))
         : '';
     $name = isset($obj['name']) && is_string($obj['name'])
         ? trim($obj['name'])
@@ -8569,6 +8617,7 @@ function ap_publish_status_text(
     $attachments = ap_media_as2_attachments($mediaRows);
     if ($attachments) {
         $note['attachment'] = $attachments;
+        $note = ap_note_add_model_notice($note, $noteId);
     }
 
     // Wafrn semantics: ActivityPub Note is canonical ("I'm actually me").
@@ -9189,6 +9238,7 @@ function ap_update_local_status(
     $attachments = ap_media_as2_attachments($mediaRows);
     if ($attachments) {
         $note['attachment'] = $attachments;
+        $note = ap_note_add_model_notice($note, $noteId);
     } else {
         unset($note['attachment']);
     }

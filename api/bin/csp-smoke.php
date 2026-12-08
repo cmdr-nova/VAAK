@@ -15,7 +15,7 @@ try {
     $policy = $app['Content-Security-Policy-Report-Only'] ?? '';
     csp_check(!isset($app['Content-Security-Policy']) && $policy !== '', 'app pages are report-only by default');
     foreach (["default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-ancestors 'self'", 'https://cdn.jsdelivr.net',
-        'https://www.youtube-nocookie.com', "worker-src 'self' blob:", 'report-uri /vaak/?csp_report=1', 'report-to vaak-csp'] as $needle) {
+        'https://www.youtube-nocookie.com', "worker-src 'self' blob:", "connect-src 'self' https: blob:", 'report-uri /vaak/?csp_report=1', 'report-to vaak-csp'] as $needle) {
         csp_check(str_contains($policy, $needle), 'policy has ' . $needle);
     }
     csp_check(!isset($app['X-Frame-Options']), 'app keeps the entry point X-Frame-Options');
