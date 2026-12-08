@@ -32,6 +32,11 @@ reference_load($api . '/ap-db.php', [
     'ap_vaak_own_media_host',
     'ap_media_is_model',
     'ap_extract_media_urls',
+    'ap_fix_utf8',
+    'ap_plain_unglue_mentions',
+    'ap_plain_expand_bare_mentions_from_urls',
+    'ap_plain_unglue_hashtags',
+    'ap_html_to_plain_text',
 ]);
 reference_load($api . '/ap-admin.php', [
     'h',
@@ -176,6 +181,12 @@ $check(str_contains($bskySrc, 'ap_bsky_media_rows_have_model($mediaRows)'), 'bsk
 
 // Guest local profile cards (PHP fallback of Rust profile_raw::raw_media).
 $check(str_contains($admin = (string) file_get_contents($api . '/ap-admin.php'), "|| admin_media_is_model(\$url, \$mt)\n                ) {"), 'guest profile cards keep 3D models');
+
+// Painters' HTML-to-text drops Wafrn's notice (remote profiles, quotes).
+$waffy = '<p>first 3d waffy <a class="hashtag" href="https://gabboman.xyz/tags/came">#came</a></p><p><a href="https://gabboman.xyz/fediverse/post/1">View this post on gabboman.xyz to see the 3D model</a></p>';
+$check(!str_contains(ap_html_to_plain_text($waffy), 'View this post'), 'html-to-plain drops the Wafrn model notice');
+$check(str_contains(ap_html_to_plain_text($waffy), 'first 3d waffy'), 'html-to-plain keeps the post text');
+$check(str_contains((string) file_get_contents($api . '/assets/app/vaak-03.js'), '[contenteditable="true"], .media-model-card, model-viewer'), 'quote cards ignore clicks in the 3D viewer');
 
 // Shell wiring.
 $admin = (string) file_get_contents($api . '/ap-admin.php');

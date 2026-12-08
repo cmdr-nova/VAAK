@@ -5716,6 +5716,15 @@ function ap_html_to_plain_text(string $html): string
     if ($html === '') {
         return '';
     }
+    // Wafrn's "View this post on HOST to see the 3D model" paragraph is for
+    // servers without a viewer; VAAK shows the model. Rust html_to_plain matches.
+    if (str_contains($html, 'to see the 3D model')) {
+        $html = preg_replace(
+            '#<p>\s*<a\b[^>]*>\s*View this post on [^<]{1,253} to see the 3D model\s*</a>\s*</p>#iu',
+            '',
+            $html
+        ) ?? $html;
+    }
     // If it doesn't look like HTML, still normalize mention glue below
     if (str_contains($html, '<')) {
         // Expand mention <a href>…</a> to @user@host BEFORE strip_tags so we don't

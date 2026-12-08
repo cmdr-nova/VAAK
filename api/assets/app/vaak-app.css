@@ -2832,6 +2832,10 @@
       background: radial-gradient(circle at 50% 40%, #1c1c1c, #070707 70%);
       overflow: hidden;
       cursor: grab;
+      /* Quote cards set pre-wrap; inherited into <model-viewer>'s shadow DOM
+         it turns template whitespace into lines that push the canvas down. */
+      white-space: normal;
+      line-height: normal;
     }
     .media-row .media-model-card .media-model-link,
     .media-model-card .media-model-link {
