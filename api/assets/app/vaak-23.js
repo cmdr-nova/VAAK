@@ -209,8 +209,14 @@
 
   const REPORT_TYPES = [['spam', 'Spam'], ['nudity', 'Nudity'], ['profanity', 'Hateful or abusive'], ['illegal', 'Illegal'], ['impersonation', 'Impersonation'], ['malware', 'Malware or scam'], ['other', 'Something else']];
 
+  // Inside a self-thread card the parent and the reply each have their own
+  // actions, so inline forms open under the post whose button was pressed.
+  function postBox(btn) {
+    return btn.closest('.tweet-thread-seg') || btn.closest('article');
+  }
+
   function openReport(btn, target) {
-    const card = btn.closest('article');
+    const card = postBox(btn);
     if (!card) return;
     const open = card.querySelector('form.nostr-report');
     if (open) { open.remove(); return; }
@@ -363,7 +369,7 @@
   }
 
   function openZap(btn, target) {
-    const card = btn.closest('article');
+    const card = postBox(btn);
     if (!card) return;
     const open = card.querySelector('form.nostr-zap, .nostr-zap-pay');
     if (open) { open.remove(); return; }
@@ -451,7 +457,7 @@
 
   // Reply and quote share one inline box under the card.
   function openCompose(btn, target, mode) {
-    const card = btn.closest('article');
+    const card = postBox(btn);
     if (!card) return;
     const open = card.querySelector('form.nostr-reply');
     if (open) {
@@ -650,7 +656,12 @@
         setReposted(target, res.purpose === 'repost');
         toast(res.purpose === 'repost' ? 'Reposted on Nostr and boosted on VAAK.' : 'Repost undone.', true);
       } else if (res.purpose === 'delete') {
-        const card = btn.closest('article');
+        const card = postBox(btn);
+        if (card && card.classList.contains('tweet-thread-seg')) {
+          const rail = card.nextElementSibling && card.nextElementSibling.classList.contains('tweet-thread-rail')
+            ? card.nextElementSibling : card.previousElementSibling;
+          if (rail && rail.classList.contains('tweet-thread-rail')) rail.remove();
+        }
         if (card) card.remove();
         toast('Deleted on Nostr.', true);
       } else if (res.purpose === 'mute') {
