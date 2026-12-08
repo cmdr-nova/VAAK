@@ -1586,6 +1586,41 @@
       const q = search.value.trim().toLowerCase();
       buttons.forEach((b) => { b.hidden = !!q && !b.dataset.search.includes(q); });
     });
+    // The pop-out form clips its overflow (and scrolls on phones), so fit the
+    // floating picker into the visible room above the toolbar, or below it
+    // when there is more room there, and never past the form's right edge.
+    function fitPicker() {
+      picker.classList.remove('opens-down');
+      picker.style.maxHeight = '';
+      picker.style.maxWidth = '';
+      if (getComputedStyle(picker).position !== 'absolute') return;
+      const wrap = picker.parentElement;
+      if (!wrap) return;
+      let clip = wrap.parentElement;
+      while (clip && clip !== document.body && clip !== document.documentElement) {
+        const cs = getComputedStyle(clip);
+        if (cs.overflowY !== 'visible' || cs.overflowX !== 'visible') break;
+        clip = clip.parentElement;
+      }
+      const viewH = window.innerHeight || document.documentElement.clientHeight;
+      const viewW = window.innerWidth || document.documentElement.clientWidth;
+      const box = (clip && clip !== document.body && clip !== document.documentElement)
+        ? clip.getBoundingClientRect()
+        : { top: 0, bottom: viewH, right: viewW };
+      const r = wrap.getBoundingClientRect();
+      const gap = 12;
+      const above = r.top - Math.max(box.top, 0) - gap;
+      const below = Math.min(box.bottom, viewH) - r.bottom - gap;
+      const want = picker.offsetHeight;
+      let room = above;
+      if (above < want && below > above) {
+        picker.classList.add('opens-down');
+        room = below;
+      }
+      if (room < want) picker.style.maxHeight = Math.max(96, Math.floor(room)) + 'px';
+      const across = Math.min(box.right, viewW) - r.left - 8;
+      if (across > 0 && across < picker.offsetWidth) picker.style.maxWidth = Math.floor(across) + 'px';
+    }
     toggle.addEventListener('click', (event) => {
       // Stop the same click from bubbling to the document "click outside"
       // closer — especially when the hit target is the inner <i> icon.
@@ -1594,6 +1629,7 @@
       picker.hidden = !open;
       toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
       if (open) {
+        try { fitPicker(); } catch (_) {}
         // Defer focus so this click cannot be treated as an outside dismiss.
         setTimeout(() => { try { search.focus(); } catch (_) {} }, 0);
       }

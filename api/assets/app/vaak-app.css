@@ -1127,11 +1127,19 @@
       border-radius: 12px;
       background: #0c0c0c;
     }
-    .compose-inline-panel .compose-emoji-wrap { position: relative; }
-    .compose-inline-panel .compose-emoji-picker {
+    /* Toolbar picker (inline feed composer and reply/quote pop-out): float it
+       above the icon row instead of pushing into the clipped form, where the
+       sticky Reply/Post bar used to cover it. JS trims it to the room left. */
+    .compose-inline-tools .compose-emoji-wrap { position: relative; }
+    .compose-inline-tools .compose-emoji-picker {
       position: absolute; left: 0; bottom: calc(100% + .5rem); z-index: 70;
+      margin: 0;
       width: min(23rem, calc(100vw - 2rem)); box-sizing: border-box;
       grid-template-columns: repeat(8, minmax(0, 1fr));
+      box-shadow: 0 12px 32px rgba(0,0,0,.45);
+    }
+    .compose-inline-tools .compose-emoji-picker.opens-down {
+      bottom: auto; top: calc(100% + .5rem);
     }
     .compose-emoji-search {
       grid-column: 1 / -1; width: 100%; box-sizing: border-box;
