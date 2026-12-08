@@ -32,8 +32,12 @@
   };
   // Soft-nav from pretty /users/{key} must not keep that pathname in history —
   // refresh would boot remote_profile again (ignoring ?view=home).
+  // Remote and Bluesky profiles live at /vaak/@user@host and /vaak/@handle
+  // (one segment; /vaak/@key/id is a post).
   window.vaakIsPrettyProfilePath = function (pathname) {
-    return /^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(String(pathname || ''));
+    const path = String(pathname || '');
+    return /^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(path)
+      || /^\/vaak\/@[A-Za-z0-9_.:@%-]+\/?$/.test(path);
   };
   window.vaakAppHistoryUrl = function (mutate) {
     const original = new URL(window.location.href);
@@ -119,6 +123,19 @@
       return null;
     }
   };
+  // Remote and Bluesky posts: /vaak/@user@host/{id}, /vaak/@handle/{rkey}.
+  // The ref always holds ".", ":" or "@" (local keys never do). Only the
+  // server maps these back to an object, so only history uses them: the
+  // object travels in history.state; without it the page has to load.
+  window.vaakRemoteShortStatusPath = function (url) {
+    try {
+      var u = (url && url.pathname != null) ? url : new URL(String(url || ''), window.location.href);
+      if (window.location && window.location.origin && u.origin !== window.location.origin) return false;
+      return /^\/vaak\/@[A-Za-z0-9_-]*[.:@%][A-Za-z0-9_.:@%-]*\/[A-Za-z0-9_-]+\/?$/.test(String(u.pathname || ''));
+    } catch (e) {
+      return false;
+    }
+  };
   window.vaakStatusRetryHtml = function (objectUrl, from) {
     var href = window.vaakStatusHref(objectUrl, from, { refresh_thread: '1' });
     return '<a href="' + href.replace(/&/g, '&amp;') + '">Retry</a>';
@@ -175,7 +192,7 @@
         var view = (sp.get('view') || '').replace(/[^a-z_]/g, '');
         if (view && view !== 'home') next = '&next=' + encodeURIComponent(view);
         var path = window.location.pathname || '';
-        if (/^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(path)) {
+        if (/^(\/vaak)?\/users\/[A-Za-z0-9_]+\/?$/.test(path) || /^\/vaak\/@[A-Za-z0-9_.:@%-]+\/?$/.test(path)) {
           nextPath = '&next_path=' + encodeURIComponent(path);
         } else if (/^\/vaak\/@[A-Za-z0-9_]+\/[A-Za-z0-9_-]+\/?$/.test(path)) {
           nextPath = '&next_path=' + encodeURIComponent(path + (window.location.search || ''));
@@ -271,7 +288,21 @@
       menu.removeAttribute('open');
       vaakRestorePostActionMenuBody(menu);
     });
+    // A soft-nav swaps the center column while a menu is open. Its <details>
+    // leaves with the old column, but the panel was portaled to <body>, so
+    // nothing above finds it and it stays on screen until a full reload.
+    document.querySelectorAll('.post-action-menu__body.is-portaled').forEach(function (body) {
+      var id = body.getAttribute('data-menu-id');
+      var owner = id ? document.querySelector('.post-action-menu[data-menu-id="' + id + '"]') : null;
+      if (owner && owner.open && owner.isConnected) return;
+      if (owner && owner.isConnected) {
+        vaakRestorePostActionMenuBody(owner);
+        return;
+      }
+      if (body.parentNode) body.parentNode.removeChild(body);
+    });
   }
+  window.vaakClosePostActionMenus = function () { vaakClosePostActionMenus(); };
 
   function vaakStickyTopInset() {
     var h = 8;
@@ -876,6 +907,7 @@
   // Bound fetch AND JSON decoding, coalesce triggers, and retain the last valid
   // state on errors. A deadline race also releases an uncooperative transport.
   let notifPollInFlight = null;
+  let notifLiveTip = '';
   let notifPollGeneration = 0;
   let notifPollSuspended = false;
   const notifOwnerKey = () => String(window.VAAK_ACTOR_KEY || window.VAAK_USERNAME || '');
@@ -918,6 +950,12 @@
         opts.phyrianPending = data.phyrian_pending;
       }
       applyInboxUnread(data.count, data.dm_count, opts);
+      // Notifications is open and something new arrived: let it paint the new
+      // cards. Once per unread tip, so a row a filter hides cannot refetch forever.
+      if (notifView && unreadTip && String(unreadTip) !== notifLiveTip) {
+        notifLiveTip = String(unreadTip);
+        try { window.dispatchEvent(new CustomEvent('vaak:notif-activity')); } catch (e) {}
+      }
     }).catch(() => {}).finally(() => {
       clearTimeout(timer);
       if (notifPollInFlight === flight) notifPollInFlight = null;

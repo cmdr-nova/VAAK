@@ -2120,6 +2120,9 @@
     }
     // A short permalink has no ?view=. The later listener loads the post.
     if (typeof window.vaakShortStatusTarget === 'function' && window.vaakShortStatusTarget(u)) return;
+    if (typeof window.vaakRemoteShortStatusPath === 'function' && window.vaakRemoteShortStatusPath(u)) return;
+    // Bluesky feed short paths: the soft-nav listener reopens the feed.
+    if (/^\/vaak\/(?:feed|list)\/@/.test(u.pathname)) return;
     const next = u.searchParams.get('view') || 'home';
     // Only swap in place when Home/Local/Federated is the live column. Back
     // from Bluesky or Your posts belongs to the soft-nav popstate handler,

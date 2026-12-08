@@ -62,7 +62,7 @@ pub(crate) async fn resolve_authenticated(db:&Client,session:&AuthenticatedProfi
  let identity=db.query_opt("SELECT actor_id,actor_key,COALESCE(is_admin,0)::bigint FROM ap_users WHERE id::bigint=$1 AND disabled_at IS NULL",&[&owner]).await?.context("inactive raw facts owner")?;
  let owner_actor:String=identity.get(0);let owner_key:String=identity.get(1);let is_admin=identity.get::<_,i64>(2)!=0;
  let note=text(raw,"id");if note.is_empty(){bail!("raw note identity absent")}
- let parsed=regex::Regex::new(r"^https://mkultra\.monster/users/([A-Za-z0-9_]+)(?:/|$)").unwrap();
+ let parsed=cached_regex!(r"^https://mkultra\.monster/users/([A-Za-z0-9_]+)(?:/|$)");
  let capture=parsed.captures(note).context("raw facts require a local selected note")?;
  if capture[1].to_ascii_lowercase()!=key||actor!=format!("https://mkultra.monster/users/{}",&capture[1]){bail!("raw displayed actor/key does not match note identity")}
  let now=chrono::Utc::now();let note_slash=format!("{}/",note.trim_end_matches('/'));
@@ -73,7 +73,7 @@ pub(crate) async fn resolve_authenticated(db:&Client,session:&AuthenticatedProfi
  let doc:Value=serde_json::from_str(text(raw,"raw_create_json")).unwrap_or(Value::Null);let obj=doc.get("object").unwrap_or(&doc);
  let imported=text(obj,"vaakOrigin")=="bluesky";let own_note=own_url(note,&owner_actor)&&!imported;
  let mut plain=crate::library::body::html_to_plain(text(raw,"content"));
- let mut spoiler=if card::boolean(obj,"summary"){card::php_trim(&crate::home_hydrate_ranked::html_entity_decode(&regex::Regex::new(r"(?s)<[^>]*>").unwrap().replace_all(text(obj,"summary"),""))).to_owned()}else{String::new()};
+ let mut spoiler=if card::boolean(obj,"summary"){card::php_trim(&crate::home_hydrate_ranked::html_entity_decode(&cached_regex!(r"(?s)<[^>]*>").replace_all(text(obj,"summary"),""))).to_owned()}else{String::new()};
  let mut sensitive=card::boolean(obj,"sensitive")||!spoiler.is_empty();let mut vis=text(raw,"visibility").to_owned();if vis.is_empty(){vis="public".into();}
  if let Some(row)=&masto_row{
   let body=text(row,"content_text");if !body.is_empty()&&!matches!(body,"(quote)"|"(media)"|"(poll)"){plain=body.into();}

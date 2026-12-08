@@ -4748,7 +4748,11 @@ function ap_profile_media_dir(): string
  * @param 'avatar'|'header' $kind
  * @return array{ok:bool,error?:string,url?:string,media_type?:string,path?:string}
  */
-function ap_profile_store_uploaded_image(array $file, string $kind): array
+/**
+ * $parsedBody: the file came from ap_masto_gap_parse_multipart (a PATCH body
+ * PHP 8.3 does not parse), so it is a temp file VAAK wrote, not a PHP upload.
+ */
+function ap_profile_store_uploaded_image(array $file, string $kind, bool $parsedBody = false): array
 {
     $kind = $kind === 'header' ? 'header' : 'avatar';
     $maxBytes = $kind === 'header' ? 5 * 1024 * 1024 : 2 * 1024 * 1024;
@@ -4763,7 +4767,11 @@ function ap_profile_store_uploaded_image(array $file, string $kind): array
 
     $tmp = (string) ($file['tmp_name'] ?? '');
     $size = (int) ($file['size'] ?? 0);
-    if ($tmp === '' || !is_uploaded_file($tmp)) {
+    $tmpOk = $parsedBody
+        ? ($tmp !== '' && is_file($tmp) && str_starts_with(basename($tmp), 'vaak-masto-up-')
+            && str_starts_with((string) realpath($tmp), (string) realpath(sys_get_temp_dir())))
+        : ($tmp !== '' && is_uploaded_file($tmp));
+    if (!$tmpOk) {
         return ['ok' => false, 'error' => 'Invalid upload.'];
     }
     if ($size <= 0 || $size > $maxBytes) {
@@ -4997,7 +5005,7 @@ function ap_as2_federation_plaintext(string $text): string
 /**
  * AS2 Person document for any local actor_key (profile + public PEM).
  */
-function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $rich = true): array
+function ap_actor_as2_document(string $actorKey, string $publicKeyPem): array
 {
     $actorKey = strtolower(trim($actorKey));
     $p = ap_profile_get($actorKey);
@@ -5014,14 +5022,14 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $ric
             '@type' => '@id',
         ],
     ];
-    if ($rich) {
-        $ctxExtra['featuredCollections'] = [
-            '@id' => 'https://w3id.org/fep/7aa9#featuredCollections',
-            '@type' => '@id',
-        ];
-        $ctxExtra['FeaturedCollection'] = 'https://w3id.org/fep/7aa9#FeaturedCollection';
-        $ctxExtra['canFeature'] = 'https://w3id.org/fep/7aa9#canFeature';
-    }
+    // FEP-7aa9 featured Collections (starter packs): every local account
+    // serves /featuredCollections, so every actor advertises it.
+    $ctxExtra['featuredCollections'] = [
+        '@id' => 'https://w3id.org/fep/7aa9#featuredCollections',
+        '@type' => '@id',
+    ];
+    $ctxExtra['FeaturedCollection'] = 'https://w3id.org/fep/7aa9#FeaturedCollection';
+    $ctxExtra['canFeature'] = 'https://w3id.org/fep/7aa9#canFeature';
     // Wafrn-compatible Asks extension. Level 2 means authenticated users may
     // ask this actor; Wafrn uses level 1 for anonymous asks.
     $ctxExtra['AskQuestion'] = 'https://wafrn.net/ns#AskQuestion';
@@ -5104,12 +5112,8 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $ric
             ? ap_ask_allow_from(is_array($askOwner) ? (int) ($askOwner['id'] ?? 0) : 0)
             : 'anyone';
     }
-    if ($rich) {
-        $actor['featured'] = $id . '/collections/featured';
-        $actor['featuredCollections'] = $id . '/featuredCollections';
-    } else {
-        $actor['featured'] = $id . '/collections/featured';
-    }
+    $actor['featured'] = $id . '/collections/featured';
+    $actor['featuredCollections'] = $id . '/featuredCollections';
     $updatedIso = ap_actor_updated_iso((string) ($p['updated_at'] ?? ''));
     if ($updatedIso !== null) {
         $actor['updated'] = $updatedIso;
@@ -5195,7 +5199,7 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem, bool $ric
 
 function ap_cmdr_actor_document(string $publicKeyPem): array
 {
-    return ap_actor_as2_document('cmdr_nova', $publicKeyPem, true);
+    return ap_actor_as2_document('cmdr_nova', $publicKeyPem);
 }
 
 /**
@@ -5239,10 +5243,13 @@ function ap_known_federating_hosts(): array
  *
  * @return list<string>
  */
-function ap_known_shared_inboxes(int $limit = 40): array
+function ap_known_shared_inboxes(int $limit = 40, ?array $onlyHosts = null): array
 {
     $limit = max(1, min(80, $limit));
-    $rows = ap_known_federating_hosts();
+    // $onlyHosts: map these hosts instead of the busiest federating ones.
+    $rows = $onlyHosts !== null
+        ? array_map(static fn ($h): array => ['host' => (string) $h], $onlyHosts)
+        : ap_known_federating_hosts();
     $inboxes = [];
     // Wafrn friend servers are delivered via ap_wafrn_friend_inboxes() (correct shared inbox path);
     // guessing https://HOST/inbox for them only produces HTTP 405.
@@ -5288,6 +5295,58 @@ function ap_known_shared_inboxes(int $limit = 40): array
         }
     }
     return array_keys($inboxes);
+}
+
+/**
+ * Hosts that already hold an object: everyone who liked, boosted, reacted to,
+ * replied to or quoted it. An edit or delete goes to these (plus followers)
+ * instead of the 40 busiest hosts, which mostly never saw the post, as
+ * Mastodon's StatusReachFinder does.
+ *
+ * @return list<string>
+ */
+function ap_object_reach_hosts(string $objectId, int $limit = 80): array
+{
+    $objectId = rtrim(trim($objectId), '/');
+    if ($objectId === '' || !str_starts_with($objectId, 'https://')) {
+        return [];
+    }
+    $hosts = [];
+    $queries = [
+        "SELECT DISTINCT host FROM events WHERE (object_id = ? OR object_id = ?) AND host IS NOT NULL AND host != ''",
+        "SELECT DISTINCT host FROM events WHERE (in_reply_to = ? OR in_reply_to = ?) AND host IS NOT NULL AND host != ''",
+        "SELECT DISTINCT host FROM events WHERE (quote_object = ? OR quote_object = ?) AND host IS NOT NULL AND host != ''",
+    ];
+    foreach ($queries as $sql) {
+        try {
+            $st = ap_db()->prepare($sql . ' LIMIT ' . max(1, $limit));
+            $st->execute([$objectId, $objectId . '/']);
+            foreach ($st->fetchAll() as $row) {
+                $h = strtolower(trim((string) ($row['host'] ?? '')));
+                if ($h !== '') {
+                    $hosts[$h] = true;
+                }
+            }
+        } catch (Throwable $e) {
+            // events.quote_object / in_reply_to are absent on very old databases.
+        }
+    }
+    return array_slice(array_keys($hosts), 0, $limit);
+}
+
+/**
+ * The object an Update, Delete or Undo is about (Undo: the undone activity's object).
+ */
+function ap_activity_target_object_id(array $activity): string
+{
+    $obj = $activity['object'] ?? null;
+    if (($activity['type'] ?? '') === 'Undo' && is_array($obj)) {
+        $obj = $obj['object'] ?? null;
+    }
+    if (is_array($obj)) {
+        $obj = $obj['id'] ?? null;
+    }
+    return is_string($obj) ? rtrim($obj, '/') : '';
 }
 
 /**
@@ -9176,28 +9235,6 @@ function ap_outbox_list_public(int $limit = 20, array $excludeKinds = ['blog'], 
         }
     }
     return $out;
-}
-
-/**
- * count(ap_outbox_list($cap, $actorKey)) without loading the rows: the same
- * prefix match, capped the same way. Mastodon account entities use it for
- * statuses_count.
- */
-function ap_outbox_count_capped(string $actorKey, int $cap = 200): int
-{
-    $cap = max(1, min(200, $cap));
-    $actorKey = strtolower(trim($actorKey));
-    if ($actorKey === '') {
-        return 0;
-    }
-    $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
-    $stmt = ap_db()->prepare(
-        'SELECT COUNT(*) FROM (SELECT 1 FROM outbox_notes WHERE id LIKE ? LIMIT ?) t'
-    );
-    $stmt->bindValue(1, $prefix . '%');
-    $stmt->bindValue(2, $cap, PDO::PARAM_INT);
-    $stmt->execute();
-    return (int) $stmt->fetchColumn();
 }
 
 function ap_outbox_list(int $limit = 50, ?string $actorKey = null): array
@@ -16044,11 +16081,11 @@ function ap_masto_pin_federate(array $row, bool $pinned): void
             'to' => ['https://www.w3.org/ns/activitystreams#Public'],
             'cc' => [$actor . '/followers'],
         ];
-        // Match profile-update delivery: followers and cmdr_nova's known peers.
+        // Match profile-update delivery: followers plus known peer servers.
         // Unlisted pins reach followers only. Bridgy pin state is synced separately.
         $st = ap_db()->prepare('SELECT visibility FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1');
         $st->execute([(string) $row['note_id'], rtrim((string) $row['note_id'], '/') . '/']);
-        $extra = $st->fetchColumn() === 'public' && ($row['visibility'] ?? '') === 'public' && $actor === 'https://mkultra.monster/users/cmdr_nova'
+        $extra = $st->fetchColumn() === 'public' && ($row['visibility'] ?? '') === 'public'
             ? ap_known_shared_inboxes(40) : [];
         $targets = ap_delivery_targets_filtered(ap_followers_list($actor), $extra);
         $targets = array_values(array_filter($targets, static fn($url) => !str_contains((string) parse_url($url, PHP_URL_HOST), 'brid.gy')));
@@ -16515,6 +16552,306 @@ function ap_events_store_quote_targets(int $eventId, string $type, string $objec
  *
  * @return array{favourites:int,reblogs:int,quotes:int,bookmarks:int}
  */
+/**
+ * Like and boost totals on a served Note, as Mastodon sends them
+ * (`likes`/`shares` collections with totalItems). Mastodon 4.3+ shows these
+ * counts on remote posts it fetches, so VAAK posts stopped reading as 0.
+ */
+function ap_note_with_interaction_counts(array $note): array
+{
+    $noteId = rtrim((string) ($note['id'] ?? ''), '/');
+    if ($noteId === '' || !in_array((string) ($note['type'] ?? ''), ['Note', 'Article', 'Question', 'Page'], true)) {
+        return $note;
+    }
+    $counts = ap_local_note_engagement_counts($noteId);
+    $note['likes'] = ['id' => $noteId . '/likes', 'type' => 'Collection', 'totalItems' => (int) ($counts['favourites'] ?? 0)];
+    $note['shares'] = ['id' => $noteId . '/shares', 'type' => 'Collection', 'totalItems' => (int) ($counts['reblogs'] ?? 0)];
+    $note = ap_note_with_poll_tally($note);
+    return ap_note_with_replies_collection($note);
+}
+
+/**
+ * Current vote counts on a local poll (Question). The stored Create keeps the
+ * choices as posted, with no totals; this fills `replies.totalItems` per
+ * choice, `votersCount` and `closed`, as Mastodon serves its own polls.
+ */
+function ap_note_with_poll_tally(array $note): array
+{
+    if ((string) ($note['type'] ?? '') !== 'Question') {
+        return $note;
+    }
+    $noteId = rtrim((string) ($note['id'] ?? ''), '/');
+    $key = isset($note['anyOf']) && is_array($note['anyOf']) ? 'anyOf' : (isset($note['oneOf']) && is_array($note['oneOf']) ? 'oneOf' : '');
+    if ($noteId === '' || $key === '') {
+        return $note;
+    }
+    try {
+        $st = ap_db()->prepare('SELECT * FROM masto_polls WHERE note_id = ? OR note_id = ? LIMIT 1');
+        $st->execute([$noteId, $noteId . '/']);
+        $row = $st->fetch();
+    } catch (Throwable $e) {
+        $row = false;
+    }
+    if (!is_array($row)) {
+        return $note;
+    }
+    $options = json_decode((string) ($row['options_json'] ?? '[]'), true);
+    $counts = [];
+    foreach (is_array($options) ? $options : [] as $opt) {
+        if (is_array($opt)) {
+            $counts[(string) ($opt['title'] ?? '')] = (int) ($opt['votes_count'] ?? 0);
+        }
+    }
+    foreach ($note[$key] as $i => $choice) {
+        if (!is_array($choice)) {
+            continue;
+        }
+        $title = (string) ($choice['name'] ?? '');
+        $note[$key][$i]['replies'] = ['type' => 'Collection', 'totalItems' => $counts[$title] ?? 0];
+    }
+    $note['votersCount'] = (int) ($row['voters_count'] ?? 0);
+    $expires = trim((string) ($row['expires_at'] ?? ''));
+    if ($expires !== '') {
+        try {
+            $end = new DateTimeImmutable($expires);
+            if ($end <= new DateTimeImmutable('now')) {
+                $note['closed'] = $end->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s\Z');
+            }
+        } catch (Throwable $e) {
+            // keep the poll open on an unreadable time
+        }
+    }
+    return $note;
+}
+
+/** True when an AS2 object is addressed to the public collection. */
+function ap_note_addressed_public(array $note): bool
+{
+    foreach (['to', 'cc'] as $field) {
+        $list = $note[$field] ?? [];
+        foreach (is_array($list) ? $list : [$list] as $aud) {
+            if (in_array($aud, ['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public'], true)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Direct public replies to a local note: local posts and remote replies VAAK
+ * stored, oldest first. Followers-only and direct replies are left out.
+ *
+ * @return array{total:int,items:list<string>}
+ */
+function ap_note_direct_reply_ids(string $noteId, int $limit = 40, int $offset = 0): array
+{
+    $noteId = rtrim(trim($noteId), '/');
+    if ($noteId === '' || !str_starts_with($noteId, 'https://')) {
+        return ['total' => 0, 'items' => []];
+    }
+    $variants = [$noteId, $noteId . '/'];
+    $seen = [];
+    try {
+        $st = ap_db()->prepare('SELECT id, published, to_json, cc_json FROM outbox_notes WHERE in_reply_to = ? OR in_reply_to = ?');
+        $st->execute($variants);
+        foreach ($st->fetchAll() as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $to = json_decode((string) ($row['to_json'] ?? '[]'), true);
+            $cc = json_decode((string) ($row['cc_json'] ?? '[]'), true);
+            if (!ap_note_addressed_public(['to' => is_array($to) ? $to : [], 'cc' => is_array($cc) ? $cc : []])) {
+                continue;
+            }
+            $id = rtrim((string) ($row['id'] ?? ''), '/');
+            if ($id !== '') {
+                $seen[$id] = (string) ($row['published'] ?? '');
+            }
+        }
+    } catch (Throwable $e) {
+        // keep what we have
+    }
+    try {
+        $st = ap_db()->prepare(
+            "SELECT object_id, MIN(actor_id) AS actor_id, MIN(created_at) AS created_at FROM events
+             WHERE (in_reply_to = ? OR in_reply_to = ?)
+               AND type = 'Create'
+               AND COALESCE(visibility, 'public') IN ('public', 'unlisted')
+               AND COALESCE(action_taken, '') NOT IN ('deleted', 'blocked', 'rejected')
+               AND object_id IS NOT NULL
+             GROUP BY object_id
+             LIMIT 500"
+        );
+        $st->execute($variants);
+        foreach ($st->fetchAll() as $row) {
+            $id = rtrim((string) ($row['object_id'] ?? ''), '/');
+            if ($id === '' || !str_starts_with($id, 'https://') || isset($seen[$id])) {
+                continue;
+            }
+            $actor = (string) ($row['actor_id'] ?? '');
+            if (ap_is_blocked_host((string) (parse_url($id, PHP_URL_HOST) ?: '')) || ($actor !== '' && ap_is_blocked_actor($actor))) {
+                continue;
+            }
+            $seen[$id] = (string) ($row['created_at'] ?? '');
+        }
+    } catch (Throwable $e) {
+        // keep what we have
+    }
+    asort($seen, SORT_STRING);
+    $ids = array_keys($seen);
+    return ['total' => count($ids), 'items' => array_slice($ids, max(0, $offset), max(1, min(80, $limit)))];
+}
+
+/**
+ * `replies` collection on a served public note, first page embedded, so
+ * Mastodon 4.4+ (FetchAllRepliesWorker) and others can load the whole thread
+ * from VAAK instead of only the replies their own server saw.
+ */
+function ap_note_with_replies_collection(array $note): array
+{
+    $noteId = rtrim((string) ($note['id'] ?? ''), '/');
+    if ($noteId === '' || !ap_note_addressed_public($note)) {
+        return $note;
+    }
+    $note['replies'] = ap_note_replies_collection_doc($noteId, 0);
+    return $note;
+}
+
+/**
+ * The replies Collection (page 0) or one CollectionPage (page >= 1),
+ * 40 per page.
+ */
+function ap_note_replies_collection_doc(string $noteId, int $page): array
+{
+    $noteId = rtrim($noteId, '/');
+    $base = $noteId . '/replies';
+    $per = 40;
+    $pageNo = max(1, min(50, $page));
+    $res = ap_note_direct_reply_ids($noteId, $per, ($pageNo - 1) * $per);
+    $pageDoc = [
+        'id' => $base . '?page=' . $pageNo,
+        'type' => 'CollectionPage',
+        'partOf' => $base,
+        'items' => $res['items'],
+    ];
+    if ($pageNo * $per < $res['total']) {
+        $pageDoc['next'] = $base . '?page=' . ($pageNo + 1);
+    }
+    if ($page >= 1) {
+        return $pageDoc;
+    }
+    return [
+        'id' => $base,
+        'type' => 'Collection',
+        'totalItems' => $res['total'],
+        'first' => $pageDoc,
+    ];
+}
+
+/**
+ * Outbox, followers and following as paged AS2 collections, the same for
+ * every local account. The outbox mixes posts and boosts newest first; the
+ * root carries page one plus `first`/`next`, pages are `?page=N`. Follower
+ * and following roots carry only totalItems and `first`, as Mastodon's do,
+ * instead of every follower URL in one document.
+ */
+function ap_actor_collection_doc(string $actorKey, string $actorId, string $col, int $page): array
+{
+    $actorId = rtrim($actorId, '/');
+    $base = $actorId . '/' . $col;
+    if ($col === 'outbox') {
+        $pageSize = 50;
+        $page = max(1, min(40, $page));
+        $want = $page * $pageSize;
+        $merged = [];
+        foreach (ap_outbox_shared_list_page($actorKey, $want, 0) as $n) {
+            $decoded = json_decode((string) ($n['raw_create_json'] ?? ''), true);
+            if (!is_array($decoded)) {
+                continue;
+            }
+            $decoded = ap_create_finalize($decoded);
+            unset($decoded['@context']);
+            $merged[] = ['published' => (string) ($decoded['published'] ?? $n['published'] ?? ''), 'activity' => $decoded];
+        }
+        $uid = 0;
+        try {
+            $st = ap_db()->prepare('SELECT id FROM ap_users WHERE actor_key = ?');
+            $st->execute([$actorKey]);
+            $uid = (int) $st->fetchColumn();
+        } catch (Throwable $e) {
+            $uid = 0;
+        }
+        $boostTotal = 0;
+        if ($uid > 0) {
+            $boostTotal = ap_masto_reblog_count_for_html_profile($uid);
+            foreach (ap_masto_reblog_rows_for_html_profile($uid, $want, 0) as $rb) {
+                $announce = ap_masto_announce_activity_from_row($rb);
+                if ($announce === null) {
+                    continue;
+                }
+                unset($announce['@context']);
+                $merged[] = ['published' => (string) ($announce['published'] ?? $rb['created_at'] ?? ''), 'activity' => $announce];
+            }
+        }
+        usort($merged, static fn (array $a, array $b): int => strcmp($b['published'], $a['published']));
+        $items = array_column(array_slice($merged, ($page - 1) * $pageSize, $pageSize), 'activity');
+        $total = ap_outbox_shared_count($actorKey) + $boostTotal;
+        $doc = [
+            '@context' => ['https://www.w3.org/ns/activitystreams', ap_quote_ld_context()],
+            'id' => $page > 1 ? $base . '?page=' . $page : $base,
+            'type' => $page > 1 ? 'OrderedCollectionPage' : 'OrderedCollection',
+            'totalItems' => max($total, count($items)),
+            'orderedItems' => $items,
+        ];
+        if ($page === 1) {
+            $doc['first'] = $base . '?page=1';
+        } else {
+            $doc['partOf'] = $base;
+            $doc['prev'] = $base . '?page=' . ($page - 1);
+        }
+        if ($page < 40 && $page * $pageSize < $total) {
+            $doc['next'] = $base . '?page=' . ($page + 1);
+        }
+        return $doc;
+    }
+    $rows = $col === 'followers' ? ap_followers_list($actorId) : ap_following_list($actorId);
+    $ids = [];
+    foreach ($rows as $r) {
+        $aid = rtrim((string) ($r['actor_id'] ?? ''), '/');
+        if ($aid !== '') {
+            $ids[] = $aid;
+        }
+    }
+    $ids = array_values(array_unique($ids));
+    $total = count($ids);
+    if ($page < 1) {
+        return [
+            '@context' => 'https://www.w3.org/ns/activitystreams',
+            'id' => $base,
+            'type' => 'OrderedCollection',
+            'totalItems' => $total,
+            'first' => $base . '?page=1',
+        ];
+    }
+    $pageSize = 40;
+    $doc = [
+        '@context' => 'https://www.w3.org/ns/activitystreams',
+        'id' => $base . '?page=' . $page,
+        'type' => 'OrderedCollectionPage',
+        'totalItems' => $total,
+        'partOf' => $base,
+        'orderedItems' => array_slice($ids, ($page - 1) * $pageSize, $pageSize),
+    ];
+    if ($page > 1) {
+        $doc['prev'] = $base . '?page=' . ($page - 1);
+    }
+    if ($page * $pageSize < $total) {
+        $doc['next'] = $base . '?page=' . ($page + 1);
+    }
+    return $doc;
+}
+
 function ap_local_note_engagement_counts(string $noteId, ?string $statusId = null): array
 {
     $empty = ['favourites' => 0, 'reblogs' => 0, 'quotes' => 0, 'bookmarks' => 0];

@@ -1362,8 +1362,7 @@ fn note_asked_prefix() -> &'static regex::Regex {
 fn ask_footer() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        regex::Regex::new(r"(?is)\s*To properly see this ask,\s*check the post in the original instance\.?\s*\z")
-            .unwrap()
+        regex::Regex::new(r"(?is)\s*To properly see this ask,\s*check the post in the original instance\.?\s*\z").unwrap()
     })
 }
 
@@ -1375,18 +1374,14 @@ fn whitespace() -> &'static regex::Regex {
 fn text_ask() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        regex::Regex::new(r"(?s)\A([^\n]{1,240}?)[ \t]+asked:[ \t]*([^\n]*)\n[ \t]*\n(.+)\z")
-            .unwrap()
+        regex::Regex::new(r"(?s)\A([^\n]{1,240}?)[ \t]+asked:[ \t]*([^\n]*)\n[ \t]*\n(.+)\z").unwrap()
     })
 }
 
 fn bridgy_convert() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)^https?://bsky\.brid\.gy/convert/ap/at(?::|%3A)(?://|%2F%2F)(did(?::|%3A)[A-Za-z0-9._:%-]+?)(?:/|%2F)app\.bsky\.feed\.post(?:/|%2F)([A-Za-z0-9]+)/?(?:[?#].*)?$",
-        )
-        .unwrap()
+        regex::Regex::new(r"(?i)^https?://bsky\.brid\.gy/convert/ap/at(?::|%3A)(?://|%2F%2F)(did(?::|%3A)[A-Za-z0-9._:%-]+?)(?:/|%2F)app\.bsky\.feed\.post(?:/|%2F)([A-Za-z0-9]+)/?(?:[?#].*)?$").unwrap()
     })
 }
 

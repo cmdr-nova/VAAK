@@ -125,7 +125,7 @@ fn label_count(n:i64)->String{if n>0{format!(" ({})",compact_count(n))}else{Stri
 pub(crate) fn linked_body(post:&Value,view:&str)->Result<String>{
     let text=s(&post["record"],"text");
     let mut fixed=String::new();let mut from=0;
-    for found in regex::Regex::new(r"www\.[^\s<]+").unwrap().find_iter(text){
+    for found in cached_regex!(r"www\.[^\s<]+").find_iter(text){
         let preceding=text[..found.start()].chars().next_back();
         if preceding.is_some_and(|c|c.is_alphanumeric()||"_./:@".contains(c)){continue;}
         fixed.push_str(&text[from..found.start()]);fixed.push_str("https://");fixed.push_str(found.as_str());from=found.end();
@@ -185,7 +185,7 @@ fn legacy_quote(post:&Value,facts:&CardFacts)->Result<Option<String>>{
     html.push_str(&format!("<div class=\"meta\" style=\"margin-top:.3rem\">{}</div>",esc(&acct)));
     if !text.is_empty(){html.push_str(&format!("<div style=\"margin-top:.25rem;white-space:pre-wrap\">{}</div>",linked_body(&serde_json::json!({"record":{"text":text}}),"bluesky")?));}
     if !media.is_empty(){html.push_str(&format!("<div class=\"quote-media\" style=\"margin-top:.45rem\">{}</div>",super::card::media_row(&media,facts.lazy_media)));}
-    else if regex::Regex::new(r"https?://|www\.").unwrap().is_match(&text){bail!("legacy quote OG budget requires PHP fallback");}
+    else if cached_regex!(r"https?://|www\.").is_match(&text){bail!("legacy quote OG budget requires PHP fallback");}
     if open{html.push_str(&format!("<div class=\"meta\" style=\"margin-top:.35rem\"><a href=\"{}\">Open quoted</a> · <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open original</a></div>",esc(&href),esc(&url)));}
     html.push_str("</div>");Ok(Some(html))
 }
@@ -358,8 +358,8 @@ mod tests {
         CardFacts { current_action_counts:None, bsky:Some(BskyFacts{mapped_own:ctx.get("mapped_own").filter(|v|v.is_object()).map(|v|super::super::own::OwnFacts{local_id:n(v,"local_id"),status_id:n(v,"local_id").to_string(),plain:s(v,"content_text").into(),spoiler:s(v,"spoiler_text").into(),sensitive:yes(v,"sensitive"),visibility:s(v,"visibility").into(),pinned:yes(v,"pinned"),counts:Counts::default()}),fedi_id:s(&post["record"],"fediverseId").into(),enabled:true,bookmark_status_id:format!("bsky:{}",hex::encode(Sha256::digest(uri.as_bytes())))[..37].into(),bookmark_object_id:https_uri(uri).unwrap(),self_did:s(&ctx["bsky_session"],"did").into(),..Default::default()}),owner_id:n(ctx,"owner_id"),owner_actor:s(ctx,"owner_actor").into(),return_view:s(ctx,"return_view").into(),auto_unblur_sensitive:yes(&ctx["profile"],"auto_unblur_sensitive"),resolved_avatar:s(ctx,"resolved_author_avatar").into(),csrf:s(ctx,"csrf_token").into(),favourited:false,bookmarked:false,boosted:false,own:None,rss_row:None,rss_quote_row:None,rss_quoted:false,emoji_by_actor:Default::default(),reply_mentions:Vec::new(),moderation:Default::default(),poll_row:None,ask_row:None,now:chrono::DateTime::from_timestamp(n(ctx,"rendered_at"),0).unwrap(),lazy_media:false }
     }
     fn tokens(html:&str)->Vec<String>{
-        let whitespace=regex::Regex::new(r"[ \t\r\n]+").unwrap();
-        regex::Regex::new(r"<[^>]+>|[^<]+").unwrap().find_iter(html).map(|m|{let value=super::super::card::php_trim(m.as_str());if value.starts_with('<'){whitespace.replace_all(value," ").into_owned()}else{value.to_owned()}}).filter(|s|!s.is_empty()).collect()
+        let whitespace=cached_regex!(r"[ \t\r\n]+");
+        cached_regex!(r"<[^>]+>|[^<]+").find_iter(html).map(|m|{let value=super::super::card::php_trim(m.as_str());if value.starts_with('<'){whitespace.replace_all(value," ").into_owned()}else{value.to_owned()}}).filter(|s|!s.is_empty()).collect()
     }
     #[test]
     fn canonical_connected_actions_and_legacy_card_match(){

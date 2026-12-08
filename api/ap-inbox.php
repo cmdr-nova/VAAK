@@ -2723,6 +2723,28 @@ function ap_route_verified_activity(array $activity, int $bytes): string
     }
 
     // Federated report (Mastodon Flag)
+    // Remote account blocked a local one: end the follow in both directions,
+    // as Mastodon does (block.rb). Undo{Block} needs nothing: no follow comes back.
+    if ($type === 'Block' && is_string($actorId) && $actorId !== '') {
+        $blockTarget = ap_resolve_local_follow_target($activity['object'] ?? null);
+        if ($blockTarget !== null) {
+            $localOwner = rtrim((string) ($blockTarget['actor_id'] ?? ''), '/');
+            if ($localOwner === '') {
+                $localOwner = 'https://mkultra.monster/users/' . (string) ($blockTarget['actor_key'] ?? '');
+            }
+            ap_follower_remove($actorId, $localOwner);
+            ap_following_remove($actorId, $localOwner);
+            if (function_exists('ap_follow_request_remove')) {
+                ap_follow_request_remove($localOwner, $actorId);
+            }
+            ap_metrics_record('Block', $actorId, $objectId, $localOwner, $bytes, 'local_block_in', null);
+            ap_log('block_in actor=' . ap_short($actorId) . ' target=' . ap_short($localOwner));
+            return 'local_block_in';
+        }
+        ap_metrics_record('Block', $actorId, $objectId, LOCAL_ACTOR, $bytes, 'log', null);
+        return 'block_ignored';
+    }
+
     if ($type === 'Flag' && is_string($actorId) && $actorId !== '') {
         require_once __DIR__ . '/ap-reports.php';
         $fres = ap_report_ingest($activity);
@@ -7281,10 +7303,25 @@ function ap_deliver_public_activity(array $activity, array $priorityExtra = [], 
     // related_to_local_activity?), so new posts and boosts reach followers,
     // relays, Bridgy and Wafrn friends only. VAAK_KNOWN_HOSTS_POSTS=1 restores
     // the old spray.
+    // Edits, deletes and undos go where the object already is: hosts that
+    // liked, boosted, replied to or quoted it (ap_object_reach_hosts), as
+    // Mastodon's StatusReachFinder does, instead of the 40 busiest hosts.
+    // A profile Update (object = actor) has no reach rows and keeps the busy
+    // hosts so stale caches still refresh. VAAK_KNOWN_HOSTS_EDITS=1 restores
+    // the busy-host spray for edits and deletes too.
     $actType = (string) ($activity['type'] ?? '');
-    $knownHosts = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true)
-        && getenv('VAAK_KNOWN_HOSTS_POSTS') !== '1'
-        ? [] : ap_known_shared_inboxes(40);
+    $isPostActivity = in_array($actType, ['Create', 'Announce', 'Quote', 'QuotePost'], true);
+    $targetObject = $isPostActivity ? '' : ap_activity_target_object_id($activity);
+    // Profile Updates and Moves are about the actor itself.
+    $isPostObject = $targetObject !== '' && $targetObject !== $actorUrl
+        && !preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+$#', $targetObject);
+    if ($isPostActivity) {
+        $knownHosts = getenv('VAAK_KNOWN_HOSTS_POSTS') === '1' ? ap_known_shared_inboxes(40) : [];
+    } elseif ($isPostObject && getenv('VAAK_KNOWN_HOSTS_EDITS') !== '1') {
+        $knownHosts = ap_known_shared_inboxes(80, ap_object_reach_hosts($targetObject));
+    } else {
+        $knownHosts = ap_known_shared_inboxes(40);
+    }
     foreach (ap_delivery_targets_filtered([], $knownHosts) as $inbox) {
         if (isset($prioritySet[$inbox])) {
             continue;
@@ -9344,11 +9381,178 @@ function ap_masto_poll_vote(int $pollLocalId, string $voterActorId, array $choic
     $row = ap_db()->prepare('SELECT * FROM masto_polls WHERE local_id = ?');
     $row->execute([$pollLocalId]);
     $fresh = $row->fetch();
+    try {
+        ap_poll_tally_after_vote($pollLocalId);
+    } catch (Throwable $e) {
+        error_log('[ap-poll-tally] ' . $e->getMessage());
+    }
     return [
         'ok' => true,
         'poll' => is_array($fresh) ? ap_masto_poll_entity($fresh) : null,
         'own_votes' => $indexes,
     ];
+}
+
+/** Seconds between tally Updates for one poll (Mastodon waits 3 minutes). */
+const AP_POLL_TALLY_GAP_SECS = 180;
+
+/**
+ * After a vote on a local poll, send the new counts to remote servers as
+ * Update(Question), at most once per AP_POLL_TALLY_GAP_SECS; later votes in
+ * that window are marked dirty and sent by ap_poll_tally_flush(). Without
+ * Redis every vote sends one.
+ */
+function ap_poll_tally_after_vote(int $pollLocalId): void
+{
+    if (getenv('VAAK_POLL_TALLY_UPDATES') === '0') {
+        return;
+    }
+    $redis = function_exists('ap_redis_client') ? ap_redis_client('cache') : null;
+    if ($redis instanceof Redis) {
+        try {
+            if (!$redis->set('vaak:poll_tally:recent:' . $pollLocalId, '1', ['nx', 'ex' => AP_POLL_TALLY_GAP_SECS])) {
+                $redis->zAdd('vaak:poll_tally:dirty', time(), (string) $pollLocalId);
+                return;
+            }
+        } catch (Throwable $e) {
+            // fall through and send now
+        }
+    }
+    ap_poll_tally_publish($pollLocalId, 'vote');
+}
+
+/**
+ * Cron step: send held-back tallies whose window has passed, and one final
+ * Update for polls that closed in the last 6 hours (once each, via Redis).
+ *
+ * @return array{dirty:int,closed:int}
+ */
+function ap_poll_tally_flush(int $limit = 10): array
+{
+    $out = ['dirty' => 0, 'closed' => 0];
+    if (getenv('VAAK_POLL_TALLY_UPDATES') === '0') {
+        return $out;
+    }
+    $redis = function_exists('ap_redis_client') ? ap_redis_client('cache') : null;
+    if (!$redis instanceof Redis) {
+        return $out;
+    }
+    $now = time();
+    try {
+        $due = $redis->zRangeByScore('vaak:poll_tally:dirty', '-inf', (string) ($now - AP_POLL_TALLY_GAP_SECS), ['limit' => [0, $limit]]);
+    } catch (Throwable $e) {
+        $due = [];
+    }
+    foreach (is_array($due) ? $due : [] as $member) {
+        $id = (int) $member;
+        $redis->zRem('vaak:poll_tally:dirty', (string) $member);
+        if ($id > 0) {
+            $redis->set('vaak:poll_tally:recent:' . $id, '1', ['ex' => AP_POLL_TALLY_GAP_SECS]);
+            if (ap_poll_tally_publish($id, 'held')) {
+                $out['dirty']++;
+            }
+        }
+    }
+    try {
+        $rows = ap_db()->query('SELECT local_id, expires_at, votes_count FROM masto_polls ORDER BY local_id DESC LIMIT 200')->fetchAll();
+    } catch (Throwable $e) {
+        $rows = [];
+    }
+    foreach ($rows as $row) {
+        if ($out['closed'] >= $limit) {
+            break;
+        }
+        try {
+            $end = (new DateTimeImmutable((string) ($row['expires_at'] ?? '')))->getTimestamp();
+        } catch (Throwable $e) {
+            continue;
+        }
+        if ($end > $now || $end < $now - 6 * 3600) {
+            continue;
+        }
+        $id = (int) ($row['local_id'] ?? 0);
+        if ($id <= 0 || !$redis->set('vaak:poll_tally:closed:' . $id, '1', ['nx', 'ex' => 7 * 86400])) {
+            continue;
+        }
+        $redis->zRem('vaak:poll_tally:dirty', (string) $id);
+        if (ap_poll_tally_publish($id, 'closed')) {
+            $out['closed']++;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Update(Question) for a local poll with current counts. The object is the
+ * stored one with no new `updated` time, so Mastodon refreshes the tally
+ * without marking the post edited.
+ */
+function ap_poll_tally_update_activity(int $pollLocalId): ?array
+{
+    $st = ap_db()->prepare('SELECT note_id FROM masto_polls WHERE local_id = ?');
+    $st->execute([$pollLocalId]);
+    $noteId = rtrim((string) ($st->fetchColumn() ?: ''), '/');
+    if ($noteId === '') {
+        return null;
+    }
+    $ob = ap_db()->prepare('SELECT raw_create_json FROM outbox_notes WHERE id = ? OR id = ?');
+    $ob->execute([$noteId, $noteId . '/']);
+    $create = json_decode((string) ($ob->fetchColumn() ?: ''), true);
+    $note = is_array($create) ? ($create['object'] ?? null) : null;
+    if (!is_array($note) || (string) ($note['type'] ?? '') !== 'Question') {
+        return null;
+    }
+    $actor = rtrim((string) ($note['attributedTo'] ?? $create['actor'] ?? ''), '/');
+    if ($actor === '') {
+        return null;
+    }
+    unset($note['@context']);
+    $note = ap_note_with_poll_tally($note);
+    return ap_as2_ensure_top_context([
+        'id' => $actor . '/updates/' . bin2hex(random_bytes(8)),
+        'type' => 'Update',
+        'actor' => $actor,
+        'published' => gmdate('Y-m-d\TH:i:s\Z'),
+        'to' => $note['to'] ?? ['https://www.w3.org/ns/activitystreams#Public'],
+        'cc' => $note['cc'] ?? [],
+        'object' => $note,
+    ]);
+}
+
+/** Send one tally Update to followers, hosts that touched the post and voters. */
+function ap_poll_tally_publish(int $pollLocalId, string $why): bool
+{
+    $update = ap_poll_tally_update_activity($pollLocalId);
+    if ($update === null) {
+        return false;
+    }
+    $noteId = (string) ($update['object']['id'] ?? '');
+    if (function_exists('ap_public_doc_invalidate_note')) {
+        ap_public_doc_invalidate_note($noteId, '');
+    }
+    $voterInboxes = [];
+    try {
+        $st = ap_db()->prepare('SELECT voters_json FROM masto_polls WHERE local_id = ?');
+        $st->execute([$pollLocalId]);
+        $voters = json_decode((string) ($st->fetchColumn() ?: '[]'), true);
+        $local = 'https://' . (string) (parse_url((string) $update['actor'], PHP_URL_HOST) ?: '') . '/';
+        foreach (array_slice(is_array($voters) ? $voters : [], -40) as $voter) {
+            $voter = (string) $voter;
+            if ($voter === '' || str_starts_with($voter, $local)) {
+                continue;
+            }
+            $inboxes = ap_actor_delivery_inboxes($voter);
+            if ($inboxes !== []) {
+                $voterInboxes[] = $inboxes[count($inboxes) - 1];
+            }
+        }
+    } catch (Throwable $e) {
+        // followers still get it
+    }
+    $fan = ap_deliver_public_activity($update, array_values(array_unique($voterInboxes)), true);
+    ap_log('poll_tally_update poll=' . $pollLocalId . ' why=' . $why . ' voters_inboxes=' . count($voterInboxes)
+        . ' delivered=' . (int) ($fan['delivered'] ?? 0) . ' queued=' . (int) ($fan['queued'] ?? 0));
+    return true;
 }
 
 /**
@@ -9988,9 +10192,8 @@ function ap_publish_profile_update(?string $actorKey = null, bool $background = 
     }
 
     require_once __DIR__ . '/ap-import-export.php';
-    $rich = ($actorKey === 'cmdr_nova');
     $actor = function_exists('ap_actor_as2_document')
-        ? ap_actor_as2_document($actorKey, $pem, $rich)
+        ? ap_actor_as2_document($actorKey, $pem)
         : ap_cmdr_actor_document($pem);
     // Respect intentional Move-out (movedTo on actor doc). Only strip when inactive.
     if (empty($actor['movedTo'])) {
@@ -10029,7 +10232,7 @@ function ap_publish_profile_update(?string $actorKey = null, bool $background = 
 
         $targets = ap_delivery_targets_filtered(
             ap_followers_list($actorId),
-            $actorKey === 'cmdr_nova' ? ap_known_shared_inboxes(40) : []
+            ap_known_shared_inboxes(40)
         );
 
         // Profile saves should not hold the browser open while every remote

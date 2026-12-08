@@ -450,7 +450,10 @@ fn meta_stamp(found: bool, now: i64) -> i64 {
     }
 }
 
-async fn sync_followee_meta(db: &Client, s: &Settings, now: i64, deadline: Instant) -> Result<usize> {
+/// `only_new`: just keys VAAK has never asked about (no nostr_profiles row),
+/// for the pass after notes, so a reposted or quoted stranger gets a name
+/// and avatar in the same run instead of showing as an npub until the next.
+async fn sync_followee_meta(db: &Client, s: &Settings, now: i64, deadline: Instant, only_new: bool) -> Result<usize> {
     let stale = now - META_REFRESH_SECS;
     // People who notified someone stay fresh too, once that table exists.
     let notifiers = if super::notif::ready(db).await { "UNION SELECT n.actor FROM nostr_notifs n" } else { "" };
@@ -487,10 +490,10 @@ async fn sync_followee_meta(db: &Client, s: &Settings, now: i64, deadline: Insta
              )
              SELECT w.pubkey FROM wanted w
              LEFT JOIN nostr_profiles p ON p.pubkey = w.pubkey
-             WHERE p.pubkey IS NULL OR p.meta_fetched_at < $1 {zap_backfill}
+             WHERE p.pubkey IS NULL OR (NOT $3 AND (p.meta_fetched_at < $1 {zap_backfill}))
              ORDER BY COALESCE(p.meta_fetched_at, 0), w.pubkey
              LIMIT $2"),
-            &[&stale, &META_AUTHORS_PER_RUN],
+            &[&stale, &META_AUTHORS_PER_RUN, &only_new],
         )
         .await
         .context("nostr stale profiles")?;
@@ -513,7 +516,12 @@ async fn sync_followee_meta(db: &Client, s: &Settings, now: i64, deadline: Insta
     let missing: Vec<String> = keys.iter().filter(|k| !newest.contains_key(&((*k).clone(), 0))).cloned().collect();
     if !missing.is_empty() && Instant::now() < deadline {
         let own = own_relays(db, &missing).await?;
-        let plan = plan_relays(&own, &[], META_CHASE_RELAYS, 2);
+        let hints = repost_hint_relays(db, &missing).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "nostr repost relay hints failed");
+            HashMap::new()
+        });
+        let own = chase_relays(own, &newest, &hints);
+        let plan = plan_relays(&own, &[], META_CHASE_RELAYS, 3);
         let jobs = plan
             .iter()
             .filter(|(url, _)| !s.index_relays.contains(url))
@@ -539,6 +547,64 @@ async fn sync_followee_meta(db: &Client, s: &Settings, now: i64, deadline: Insta
         upsert_meta(db, key, profile, newest.get(&(key.clone(), 10002)), meta_stamp(profile.is_some(), now)).await?;
     }
     Ok(keys.len())
+}
+
+/// Relays that point at a key whose profile is missing: relay hints in
+/// reposts of its notes (`e`/`p` tags), the relays those reposts came from,
+/// and the reposters' write relays. Someone who boosts a stranger usually
+/// shares relays with them, which the index relays often do not carry
+/// (regional relays especially).
+async fn repost_hint_relays(db: &Client, keys: &[String]) -> Result<HashMap<String, Vec<String>>> {
+    let rows = db
+        .query(
+            "SELECT t.pubkey, h.url, COUNT(*) AS n
+             FROM nostr_events t
+             JOIN nostr_events r ON r.reply_to = t.id AND r.kind = 6
+             LEFT JOIN nostr_profiles rp ON rp.pubkey = r.pubkey
+             CROSS JOIN LATERAL (
+                 SELECT r.relay AS url
+                 UNION ALL SELECT tag->>2 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.tags) = 'array' THEN r.tags ELSE '[]'::jsonb END) tag
+                     WHERE jsonb_typeof(tag) = 'array' AND tag->>0 IN ('e', 'p') AND COALESCE(tag->>2, '') <> ''
+                 UNION ALL SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(rp.write_relays) = 'array' THEN rp.write_relays ELSE '[]'::jsonb END)
+             ) h
+             WHERE t.pubkey = ANY($1) AND t.kind = 1 AND COALESCE(h.url, '') <> ''
+             GROUP BY t.pubkey, h.url
+             ORDER BY t.pubkey, n DESC
+             LIMIT 2000",
+            &[&keys],
+        )
+        .await
+        .context("nostr repost relay hints")?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for r in rows {
+        let key: String = r.get(0);
+        let url: String = r.get(1);
+        out.entry(key).or_default().push(url);
+    }
+    Ok(out)
+}
+
+/// Relays to chase a missing profile on: the key's own relays, a relay
+/// list (kind 10002) the index relays returned this run, then repost hints.
+/// Normalized and de-duplicated, in that order.
+fn chase_relays(
+    own: Vec<(String, Vec<String>)>,
+    newest: &HashMap<(String, i64), Event>,
+    hints: &HashMap<String, Vec<String>>,
+) -> Vec<(String, Vec<String>)> {
+    own.into_iter()
+        .map(|(key, relays)| {
+            let listed = newest.get(&(key.clone(), 10002)).map(|ev| ev.write_relays()).unwrap_or_default();
+            let hinted = hints.get(&key).cloned().unwrap_or_default();
+            let mut out: Vec<String> = Vec::new();
+            for url in relays.into_iter().chain(listed).chain(hinted).filter_map(|u| relay::normalize_relay_url(&u)) {
+                if !out.contains(&url) {
+                    out.push(url);
+                }
+            }
+            (key, out)
+        })
+        .collect()
 }
 
 /// Store one fetched note, if it is not stored already.
@@ -922,13 +988,19 @@ pub async fn run_once(cfg: &Config, budget_secs: u64) -> Result<String> {
     relay_book::apply(&db, &mut s, now).await?;
     let mut log = Vec::new();
     sync_links(&mut db, &s, now, deadline, &mut log).await?;
-    let meta = sync_followee_meta(&db, &s, now, deadline).await?;
+    let meta = sync_followee_meta(&db, &s, now, deadline, false).await?;
     let notes = sync_notes(&mut db, &s, now, deadline).await?;
     // Quoted notes nobody follows the author of, so the quote paints as a
     // card. A failure here never holds up the rest of the run.
     let (quotes, quoters) = super::quote::warm(&db, &s, now, deadline).await.unwrap_or_else(|e| {
         tracing::warn!(error = %format!("{e:#}"), "nostr quote warm failed");
         (super::quote::Report::default(), HashSet::new())
+    });
+    // Authors first seen this run (reposted or quoted strangers): read their
+    // profiles now, before Home is rewarmed, so cards show names, not npubs.
+    let meta_new = sync_followee_meta(&db, &s, now, deadline, true).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "nostr new-author profiles failed");
+        0
     });
     let mut fresh = notes.fresh_authors.clone();
     fresh.extend(quoters);
@@ -955,7 +1027,7 @@ pub async fn run_once(cfg: &Config, budget_secs: u64) -> Result<String> {
     let cleaned = cleanup(&db, &s, now).await?;
     relay_book::prune(&db, now).await?;
     Ok(format!(
-        "nostr-sync {}meta={meta} authors={} relays={}/{} stored={} rejected={} {}rewarm={rewarmed} notifs={}/{} ingest={} {} {} cleaned={cleaned} ms={}",
+        "nostr-sync {}meta={meta} meta_new={meta_new} authors={} relays={}/{} stored={} rejected={} {}rewarm={rewarmed} notifs={}/{} ingest={} {} {} cleaned={cleaned} ms={}",
         if log.is_empty() { String::new() } else { format!("{} ", log.join(" ")) },
         notes.authors,
         notes.relays_ok,
@@ -993,6 +1065,23 @@ mod tests {
         assert_eq!(home_owners_following(&db, &fresh).await.unwrap(), vec![1]);
         let both: HashSet<String> = ["aa".to_string(), "bb".to_string()].into_iter().collect();
         assert_eq!(home_owners_following(&db, &both).await.unwrap(), vec![1, 4]);
+    }
+
+    #[test]
+    fn missing_profiles_are_chased_on_relay_lists_and_repost_hints() {
+        let ev = crate::nostr::event::tests::signed(7, 10, 10002, vec![
+            vec!["r".into(), "wss://listed.example".into()],
+            vec!["r".into(), "wss://own.example/".into()],
+        ], "");
+        let key = ev.pubkey.clone();
+        let mut newest = HashMap::new();
+        newest.insert((key.clone(), 10002), ev);
+        let mut hints = HashMap::new();
+        hints.insert(key.clone(), vec!["wss://yabu.example".to_string(), "not a relay".to_string()]);
+        let out = chase_relays(vec![(key.clone(), vec!["wss://own.example".into()])], &newest, &hints);
+        assert_eq!(out, vec![(key, vec!["wss://own.example".to_string(), "wss://listed.example".to_string(), "wss://yabu.example".to_string()])]);
+        let bare = chase_relays(vec![("k".into(), vec![])], &HashMap::new(), &HashMap::new());
+        assert_eq!(bare, vec![("k".to_string(), vec![])]);
     }
 
     fn a(name: &str, relays: &[&str]) -> (String, Vec<String>) {

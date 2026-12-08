@@ -131,99 +131,9 @@ if (preg_match('#^/users/cmdr_nova/(outbox|followers|following)$#', $path, $m)) 
         ap_vaak_redirect_classic_profile('cmdr_nova');
     }
 
-    if ($col === 'outbox') {
-        // Merge Creates (notes) + Announces (boosts) by published time so remote
-        // profile timelines show boosts — Creates alone made @cmdr_nova look boost-less.
-        // Include public + unlisted; exclude followers-only (private).
-        $merged = [];
-        // Only this actor's notes — shared outbox_notes table also holds invitee posts
-        $cmdrOutboxRows = function_exists('ap_outbox_shared_list_page')
-            ? ap_outbox_shared_list_page('cmdr_nova', 80, 0)
-            : ap_outbox_list(80, 'cmdr_nova');
-        foreach ($cmdrOutboxRows as $n) {
-            if (!function_exists('ap_outbox_shared_list_page')) {
-                $vis = (string) ($n['visibility'] ?? 'public');
-                if (function_exists('ap_visibility_in_ap_outbox') && !ap_visibility_in_ap_outbox($vis)) {
-                    continue;
-                }
-            }
-            $decoded = json_decode((string) ($n['raw_create_json'] ?? ''), true);
-            if (!is_array($decoded)) {
-                continue;
-            }
-            $decoded = ap_create_finalize($decoded);
-            unset($decoded['@context']);
-            $published = (string) ($decoded['published'] ?? $n['published'] ?? '');
-            $merged[] = ['published' => $published, 'activity' => $decoded];
-        }
-        if (function_exists('ap_masto_reblog_rows') && function_exists('ap_masto_announce_activity_from_row')) {
-            $cmdrUid = function_exists('ap_db_cmdr_nova_user_id') ? ap_db_cmdr_nova_user_id() : 1;
-            $reblogRows = function_exists('ap_masto_reblog_rows_for_html_profile')
-                ? ap_masto_reblog_rows_for_html_profile($cmdrUid, 5000, 0)
-                : ap_masto_reblog_rows(80, null, $cmdrUid);
-            foreach ($reblogRows as $rb) {
-                $announce = ap_masto_announce_activity_from_row($rb);
-                if ($announce === null) {
-                    continue;
-                }
-                unset($announce['@context']);
-                $merged[] = [
-                    'published' => (string) ($announce['published'] ?? $rb['created_at'] ?? ''),
-                    'activity' => $announce,
-                ];
-            }
-        }
-        usort($merged, static function (array $a, array $b): int {
-            return strcmp((string) ($b['published'] ?? ''), (string) ($a['published'] ?? ''));
-        });
-        $items = [];
-        foreach ($merged as $row) {
-            $items[] = $row['activity'];
-            if (count($items) >= 50) {
-                break;
-            }
-        }
-        $doc = [
-            '@context' => [
-                'https://www.w3.org/ns/activitystreams',
-                ap_quote_ld_context(),
-            ],
-            'id' => CMDR_ACTOR_ID . '/outbox',
-            'type' => 'OrderedCollection',
-            'totalItems' => count($items),
-            'orderedItems' => $items,
-        ];
-    } elseif ($col === 'followers') {
-        $rows = ap_followers_list(CMDR_ACTOR_ID);
-        $items = [];
-        foreach ($rows as $r) {
-            if (!empty($r['actor_id'])) {
-                $items[] = $r['actor_id'];
-            }
-        }
-        $doc = [
-            '@context' => 'https://www.w3.org/ns/activitystreams',
-            'id' => CMDR_ACTOR_ID . '/followers',
-            'type' => 'OrderedCollection',
-            'totalItems' => count($items),
-            'orderedItems' => $items,
-        ];
-    } else {
-        $rows = ap_following_list(CMDR_ACTOR_ID);
-        $items = [];
-        foreach ($rows as $r) {
-            if (!empty($r['actor_id'])) {
-                $items[] = $r['actor_id'];
-            }
-        }
-        $doc = [
-            '@context' => 'https://www.w3.org/ns/activitystreams',
-            'id' => CMDR_ACTOR_ID . '/following',
-            'type' => 'OrderedCollection',
-            'totalItems' => count($items),
-            'orderedItems' => $items,
-        ];
-    }
+    // Same paged collections as every other account (ap_actor_collection_doc).
+    $page = isset($_GET['page']) ? max(1, (int) $_GET['page']) : ($col === 'outbox' ? 1 : 0);
+    $doc = ap_actor_collection_doc('cmdr_nova', CMDR_ACTOR_ID, $col, $page);
     ap_cmdr_json($doc, $accept);
     exit;
 }
@@ -425,6 +335,12 @@ if (preg_match('#^/users/cmdr_nova/announces/([a-f0-9]+)$#', $path, $am)) {
     exit;
 }
 
+// Replies collection of a public note (Mastodon thread backfill)
+if (preg_match('#^/users/cmdr_nova/notes/([a-f0-9]+)/replies$#', $path, $rm)) {
+    ap_public_doc_serve_note_replies(CMDR_ACTOR_ID . '/notes/' . $rm[1], $accept);
+    exit;
+}
+
 // Individual Note / Create objects (shared links from Ice Cubes / Mastodon quotes)
 if (preg_match('#^/users/cmdr_nova/(notes|creates)/([a-f0-9]+)$#', $path, $nm)) {
     $kind = $nm[1];
@@ -495,6 +411,7 @@ if (preg_match('#^/users/cmdr_nova/(notes|creates)/([a-f0-9]+)$#', $path, $nm)) 
                 }
             }
             // Standalone Note: quote policy + top-level @context only (no nested ctx)
+            $note = ap_note_with_interaction_counts($note);
             $note = ap_note_ensure_quote_policy($note);
             $note = ap_as2_ensure_top_context($note);
             $shared = ap_public_doc_is_shared_visibility((string) ($row['visibility'] ?? 'public'));

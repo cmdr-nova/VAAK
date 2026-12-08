@@ -1774,16 +1774,38 @@ pub fn content_addresses_local(content: &str, local_actor_id: &str) -> bool {
     if plain.is_empty() {
         return false;
     }
-    let at = format!(
+    let Some(patterns) = local_address_patterns(key, &host) else {
+        return false;
+    };
+    patterns.0.is_match(&plain) || patterns.1.is_match(&plain)
+}
+
+/// The two mention patterns for one local account, compiled once per account
+/// instead of once per notification. Only local accounts reach here, so the
+/// map stays small; it is cleared if it ever passes 256 entries.
+fn local_address_patterns(key: &str, host: &str) -> Option<std::sync::Arc<(regex::Regex, regex::Regex)>> {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<(String, String), std::sync::Arc<(regex::Regex, regex::Regex)>>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let id = (key.to_string(), host.to_string());
+    if let Some(hit) = CACHE.lock().ok().and_then(|m| m.get(&id).cloned()) {
+        return Some(hit);
+    }
+    let at = regex::Regex::new(&format!(
         r"(?i)(^|[^A-Za-z0-9_])@{}(@{})?\b",
         regex::escape(key),
-        regex::escape(&host)
-    );
-    if regex::Regex::new(&at).is_ok_and(|re| re.is_match(&plain)) {
-        return true;
+        regex::escape(host)
+    ))
+    .ok()?;
+    let acct = regex::Regex::new(&format!(r"(?i)acct:{}@{}\b", regex::escape(key), regex::escape(host))).ok()?;
+    let pair = std::sync::Arc::new((at, acct));
+    if let Ok(mut m) = CACHE.lock() {
+        if m.len() >= 256 {
+            m.clear();
+        }
+        m.insert(id, pair.clone());
     }
-    let acct = format!(r"(?i)acct:{}@{}\b", regex::escape(key), regex::escape(&host));
-    regex::Regex::new(&acct).is_ok_and(|re| re.is_match(&plain))
+    Some(pair)
 }
 
 fn strip_tags_light(s: &str) -> String {

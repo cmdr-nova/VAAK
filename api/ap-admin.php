@@ -309,6 +309,77 @@ if (!empty($GLOBALS['vaak_guest_profile'])) {
     $view = !empty($GLOBALS['vaak_guest_status']) ? 'status' : 'remote_profile';
     $_GET['view'] = $view;
 }
+// /vaak/@user@host names an acct. Find its actor id (cache, remote_actors,
+// then WebFinger) before anything reads ?actor=.
+if ($view === 'remote_profile' && trim((string) ($_GET['actor'] ?? '')) === ''
+    && is_string($_GET['vaak_profile_acct'] ?? null) && function_exists('ap_vaak_remote_profile_actor_for_acct')) {
+    $prettyAcctActor = ap_vaak_remote_profile_actor_for_acct((string) $_GET['vaak_profile_acct'], true);
+    if ($prettyAcctActor !== null) {
+        $_GET['actor'] = $prettyAcctActor;
+    }
+}
+unset($_GET['vaak_profile_acct']);
+// /vaak/dms/@user@host and /vaak/feed|list/@creator/{rkey}: find peer / feed.
+if (($view === 'dms' || $view === 'bluesky') && empty($GLOBALS['vaak_guest_profile'])
+    && function_exists('ap_vaak_resolve_pretty_app_hints')) {
+    ap_vaak_resolve_pretty_app_hints((int) $vaakOwnerId);
+}
+// Hard loads of a DM thread or a Bluesky custom feed move to their short path.
+if (
+    ($view === 'dms' || $view === 'bluesky') && empty($GLOBALS['vaak_guest_profile'])
+    && !isset($_GET['partial']) && !isset($_GET['ajax'])
+    && strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'GET'
+    && function_exists('ap_vaak_pretty_feed_path')
+) {
+    $earlyAppPath = rtrim((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''), '/') ?: '/';
+    if ($earlyAppPath === '/vaak' || str_starts_with($earlyAppPath, '/vaak/index')) {
+        $earlyAppQ = $_GET;
+        unset($earlyAppQ['view'], $earlyAppQ['next_path']);
+        $earlyAppCanon = null;
+        if ($view === 'dms' && trim((string) ($_GET['peer'] ?? '')) !== '') {
+            unset($earlyAppQ['peer']);
+            // Only a plain thread open; New message, requests and the rest keep their query.
+            if ($earlyAppQ === []) {
+                $earlyAppCanon = ap_vaak_pretty_dm_path((string) $_GET['peer']);
+            }
+        } elseif ($view === 'bluesky' && str_starts_with(trim((string) ($_GET['feed'] ?? '')), 'at://')) {
+            unset($earlyAppQ['feed']);
+            $earlyAppCanon = ap_vaak_pretty_feed_path((string) $_GET['feed']);
+            if ($earlyAppCanon !== null && $earlyAppQ !== []) {
+                $earlyAppCanon .= '?' . http_build_query($earlyAppQ);
+            }
+        }
+        if ($earlyAppCanon !== null) {
+            header('Cache-Control: private, no-store');
+            header('Location: ' . $earlyAppCanon, true, 302);
+            exit;
+        }
+    }
+}
+// /vaak/@user@host/{id} and /vaak/@handle/{rkey}: find the post's object id.
+if ($view === 'status' && function_exists('ap_vaak_resolve_remote_status_hints')) {
+    ap_vaak_resolve_remote_status_hints(empty($GLOBALS['vaak_guest_profile']));
+}
+// Hard loads of a remote post's ?view=status&object=… move to its short path.
+if (
+    $view === 'status' && empty($GLOBALS['vaak_guest_profile'])
+    && !isset($_GET['partial']) && !isset($_GET['ajax'])
+    && strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'GET'
+    && function_exists('ap_vaak_remote_status_pretty_path')
+) {
+    $earlyStatusPath = rtrim((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''), '/') ?: '/';
+    $earlyStatusObject = trim((string) ($_GET['object'] ?? ''));
+    if ($earlyStatusObject !== '' && ($earlyStatusPath === '/vaak' || str_starts_with($earlyStatusPath, '/vaak/index'))) {
+        $earlyStatusQ = $_GET;
+        unset($earlyStatusQ['view'], $earlyStatusQ['object'], $earlyStatusQ['next_path']);
+        $earlyStatusCanon = ap_vaak_remote_status_pretty_path($earlyStatusObject, $earlyStatusQ);
+        if ($earlyStatusCanon !== null) {
+            header('Cache-Control: private, no-store');
+            header('Location: ' . $earlyStatusCanon, true, 302);
+            exit;
+        }
+    }
+}
 // Canonicalize local on-VAAK profile URLs before any HTML is emitted.
 // vaak.monster → /users/{key}; mkultra.monster → /vaak/users/{key}.
 if (
@@ -365,6 +436,24 @@ if (
         ) {
             header('Location: ' . $earlyCanon, true, 302);
             exit;
+        }
+    } elseif ($earlyActor !== '' && function_exists('ap_vaak_remote_profile_pretty_path')) {
+        // Remote and Bluesky profiles: /vaak/@user@host or /vaak/@handle.
+        $earlyReqPath = rtrim((string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?: ''), '/') ?: '/';
+        if ($earlyReqPath === '/vaak' || str_starts_with($earlyReqPath, '/vaak/index')) {
+            $earlyRemoteQ = [];
+            foreach (['tab', 'post', 'from', 'refresh', 'compose', 'edit_note', 'reply_to', 'quote_object', 'draft_id', 'mention', 'cw', 'sensitive', 'to'] as $earlyCanonKey) {
+                $earlyCanonVal = trim((string) ($_GET[$earlyCanonKey] ?? ''));
+                if ($earlyCanonVal !== '') {
+                    $earlyRemoteQ[$earlyCanonKey] = $earlyCanonVal;
+                }
+            }
+            $earlyRemoteCanon = ap_vaak_remote_profile_pretty_path($earlyActor, $earlyRemoteQ);
+            if ($earlyRemoteCanon !== null) {
+                header('Cache-Control: private, no-store');
+                header('Location: ' . $earlyRemoteCanon, true, 302);
+                exit;
+            }
         }
     }
 }
@@ -831,6 +920,12 @@ if (
         echo json_encode(['ok' => false, 'error' => 'Session expired — refresh and try again.'], JSON_UNESCAPED_SLASHES);
         exit;
     }
+    // The vision call can take many seconds and never writes the session.
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
     $dataUrl = '';
     $mime = 'image/jpeg';
     if (!empty($_FILES['image']['tmp_name']) && is_uploaded_file((string) $_FILES['image']['tmp_name'])) {
@@ -1087,6 +1182,38 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         }
         $error = $csrfError;
         $action = '';
+    }
+    // Most POST actions only read the session (who is signed in, the CSRF
+    // token). Holding PHP's session file lock through a slow one (avatar
+    // resolve, hover lookups, likes, follows, posting) made every other
+    // request from the same browser wait in session_start: a Settings or
+    // Admin click queued behind a 20 s background POST. Release the lock now
+    // unless the action writes the session (account switching, password,
+    // two-factor, account delete, Phyrian flash on Mentions).
+    $vaakSessionWriteActions = [
+        'switch_account_add', 'switch_account', 'switch_account_remove',
+        'set_app_password', 'change_password',
+        '2fa_begin_setup', '2fa_confirm_setup', '2fa_disable', 'delete_account',
+        'phyrian_accept', 'phyrian_deny',
+    ];
+    if ($action !== '' && !in_array($action, $vaakSessionWriteActions, true)) {
+        if (function_exists('ap_auth_session_write_close')) {
+            ap_auth_session_write_close();
+        } elseif (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+    }
+    // Background saves (vaak-24.js): failure notices for Notifications, and a
+    // claim per job so a retry never runs the same action twice.
+    if ($action === 'bg_failure_add' || $action === 'bg_failure_dismiss' || $action === 'bg_failure_list') {
+        require_once __DIR__ . '/ap-bg-saves.php';
+        vaak_bg_failure_action($action, (int) admin_owner_user_id(), $_POST);
+    }
+    if ($action !== '' && isset($_POST['bg_job']) && is_string($_POST['bg_job'])) {
+        require_once __DIR__ . '/ap-bg-saves.php';
+        if (!in_array($action, vaak_bg_excluded_actions(), true)) {
+            vaak_bg_job_claim((int) admin_owner_user_id(), $_POST['bg_job']);
+        }
     }
     // Nostr like/reply/follow from Home cards: JSON in and out, signed by the
     // browser's signer extension (ap_nostr_action, nostr/act.rs).
@@ -2761,7 +2888,7 @@ $vaakAdminOnlyActions = [
         if (!empty($fan['ok'])) {
             $notice = 'Profile Update pushed (no movedTo). Delivered to ' . (int) ($fan['delivered'] ?? 0)
                 . ' inbox(es)' . (!empty($fan['queued']) ? ', ' . (int) $fan['queued'] . ' more queued' : '') . ' — followers'
-                . ($vaakActorKey === 'cmdr_nova' ? ' + known remote shared inboxes' : '')
+                . ' + known remote shared inboxes'
                 . '. Remotes that still show “moved” should clear after they process the Update or re-fetch the actor.';
         } else {
             $error = $fan['error'] ?? 'Profile re-push failed.';
@@ -6038,7 +6165,9 @@ function admin_favourite_fedi_fragment(int $ownerUserId, int $offset = 0, int $l
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'favourites_nostr') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     if (!function_exists('ap_nostr_favourites_tab_visible') || !ap_nostr_favourites_tab_visible((int) $vaakOwnerId, !empty($vaakIsAdmin))) {
@@ -6940,7 +7069,9 @@ function admin_follow_page_fragment(string $view, int $ownerUserId, string $acto
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_page') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $frag = admin_bookmark_mixed_fragment(
@@ -6959,7 +7090,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_page') {
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'search_page') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $searchFrag = admin_search_page_fragment(
@@ -6979,7 +7112,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'search_page') {
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_fedi') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $frag = admin_bookmark_network_fragment(
@@ -6998,7 +7133,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_fedi') {
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_bsky') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $frag = admin_bookmark_network_fragment(
@@ -7017,7 +7154,9 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'bookmarks_bsky') {
 if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['followers_page', 'following_page'], true)) {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     $which = (string) $_GET['ajax'] === 'following_page' ? 'following' : 'followers';
@@ -7041,7 +7180,9 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['followers_page', 
 if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'favourites_bsky') {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
-    if (session_status() === PHP_SESSION_ACTIVE) {
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
     [$offset, $limit] = admin_library_page_bounds((int) ($_GET['offset'] ?? 0), (int) ($_GET['limit'] ?? 20));
@@ -7994,7 +8135,11 @@ function admin_trends_sidebar_html(string $viewForTrends, bool $allowStale = tru
     try {
         $viewer = function_exists('ap_auth_current_user') ? ap_auth_current_user() : null;
     } finally {
-        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        if (function_exists('ap_auth_session_write_close')) {
+            ap_auth_session_write_close();
+        } elseif (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
     }
     $viewerId = is_array($viewer) ? (int) ($viewer['id'] ?? 0) : 0;
     // Global raw trend data remains cached; HTML must be authorized anew each request.
@@ -8017,7 +8162,11 @@ function admin_trends_sidebar_html(string $viewForTrends, bool $allowStale = tru
     try {
         $currentViewer = function_exists('ap_auth_current_user') ? ap_auth_current_user() : null;
     } finally {
-        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        if (function_exists('ap_auth_session_write_close')) {
+            ap_auth_session_write_close();
+        } elseif (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
     }
     if ((int) ($currentViewer['id'] ?? 0) !== $viewerId) return '';
     if (!admin_trends_display_state($currentViewer)['enabled']) { $meta = ['disabled' => true]; return ''; }
@@ -10162,6 +10311,36 @@ function admin_home_signal_actor_weights(int $ownerUserId): array
     }
 }
 
+/** The Home owner's own actor URL (no trailing slash), or ''. */
+function admin_home_owner_actor(int $ownerUserId): string
+{
+    static $cache = [];
+    if ($ownerUserId < 1 || !function_exists('ap_db_owner_actor_id_for_user_id')) {
+        return '';
+    }
+    return $cache[$ownerUserId] ??= ap_db_owner_actor_id_for_user_id($ownerUserId);
+}
+
+/**
+ * Drop the owner's own account from Home affinity weights: replying in one's
+ * own threads or liking one's own posts is not a taste signal.
+ *
+ * @param array<string,float|int> $weights
+ * @return array<string,float|int>
+ */
+function admin_home_strip_self_weights(array $weights, string $selfActor): array
+{
+    if ($selfActor === '') {
+        return $weights;
+    }
+    foreach (array_keys($weights) as $actor) {
+        if (strcasecmp(rtrim((string) $actor, '/'), $selfActor) === 0) {
+            unset($weights[$actor]);
+        }
+    }
+    return $weights;
+}
+
 /**
  * Nudge recent posts from authors the user repeatedly favourites.
  *
@@ -10179,6 +10358,8 @@ function admin_home_apply_favourite_rank(array $timeline, int $ownerUserId): arr
         // letting other recent actions provide a modest, bounded nudge.
         $weights[$actor] = min(64, (float) ($weights[$actor] ?? 0) + $weight);
     }
+    $selfActor = admin_home_owner_actor($ownerUserId);
+    $weights = admin_home_strip_self_weights($weights, $selfActor);
     $tagWeights = admin_home_favourite_tag_weights($ownerUserId);
     if ($weights === [] && $tagWeights === []) {
         return $timeline;
@@ -10186,6 +10367,13 @@ function admin_home_apply_favourite_rank(array $timeline, int $ownerUserId): arr
     $now = time();
     foreach ($timeline as &$item) {
         $actor = admin_home_item_preference_actor($item);
+        // The viewer's own posts, boosts and boosted-back posts keep their
+        // real time; a self "affinity" floated old own replies to the top.
+        $row = is_array($item['row'] ?? null) ? $item['row'] : [];
+        $doer = rtrim((string) ($row['actor_id'] ?? $row['attributedTo'] ?? ''), '/');
+        if ($selfActor !== '' && (strcasecmp($actor, $selfActor) === 0 || strcasecmp($doer, $selfActor) === 0)) {
+            continue;
+        }
         $count = $actor !== '' ? (float) ($weights[$actor] ?? 0) : 0.0;
         // Native Bluesky favourites may record a bsky.app profile URL while
         // cached posts identify the author by DID. Check both cheap aliases.
@@ -10351,6 +10539,8 @@ function admin_home_cached_recommendation_items(
         foreach (admin_home_signal_actor_weights($ownerUserId) as $actor => $weight) {
             $actorWeights[$actor] = min(64, (float) ($actorWeights[$actor] ?? 0) + (float) $weight);
         }
+        $selfActor = admin_home_owner_actor($ownerUserId);
+        $actorWeights = admin_home_strip_self_weights($actorWeights, $selfActor);
         $tagWeights = function_exists('admin_home_favourite_tag_weights')
             ? admin_home_favourite_tag_weights($ownerUserId)
             : [];
@@ -10391,6 +10581,7 @@ function admin_home_cached_recommendation_items(
             $maxAdded,
             $excludedEvents,
             $ownerUserId,
+            $selfActor,
             $coldStart
         ): bool {
             if ($added >= $maxAdded || !is_array($row)) {
@@ -10414,6 +10605,10 @@ function admin_home_cached_recommendation_items(
                 return false;
             }
             $actor = rtrim((string) ($row['actor_id'] ?? ''), '/');
+            // Never recommend the viewer's own posts back to them.
+            if ($selfActor !== '' && strcasecmp($actor, $selfActor) === 0) {
+                return false;
+            }
             if ($coldStart && $actor !== '' && isset($seenRecommendationActors[$actor])) {
                 return false;
             }
@@ -27307,6 +27502,11 @@ if (isset($_GET['partial'], $_GET['shell'])
     header('Cache-Control: no-store');
     header('X-VAAK-View: bluesky');
     $shellFeed = trim((string) ($_GET['feed'] ?? 'following'));
+    $shellFeedHref = function_exists('ap_vaak_pretty_feed_path') ? ap_vaak_pretty_feed_path($shellFeed) : null;
+    if ($shellFeedHref !== null) {
+        // Soft-nav puts /vaak/feed/@creator/{rkey} in the address bar.
+        header('X-VAAK-View-Href: ' . $shellFeedHref);
+    }
     echo '<div class="topbar topbar-timeline"><h1>Home</h1><div class="topbar-actions">';
     echo admin_timeline_tabs_html('bluesky');
     echo '<a class="btn btn-ghost" href="?view=bluesky&amp;feed=' . h(rawurlencode($shellFeed !== '' ? $shellFeed : 'following'))
@@ -30688,91 +30888,120 @@ function admin_notifications_page(int $limit, ?string $maxId, array $types = [])
 function admin_render_notification_stream(array $rows, array $followingIds, array $followerIds): void
 {
     foreach (admin_group_notification_rows($rows) as $n) {
-        $count = (int) ($n['_group_count'] ?? 1);
-        if ($count <= 1) {
-            admin_render_notification_card($n, $followingIds, $followerIds);
+        ob_start();
+        try {
+            admin_render_notification_stream_card($n, $followingIds, $followerIds);
+        } finally {
+            echo admin_notification_card_tag((string) ob_get_clean(), $n);
+        }
+    }
+}
+
+/**
+ * Stamp a card with its newest notification id and like/boost group so an open
+ * Notifications page can put only newer cards on top (vaak-09.js
+ * vaakMergeNewNotifications). Same attributes as the Rust painter.
+ */
+function admin_notification_card_tag(string $html, array $n): string
+{
+    $rawId = (string) ($n['id'] ?? '');
+    $id = str_starts_with($rawId, 'phyrian') ? '' : (preg_replace('/\D+/', '', $rawId) ?: '');
+    $at = strpos($html, '<article ');
+    if ($id === '' || $at === false) {
+        return $html;
+    }
+    $group = admin_notification_group_key($n);
+    $attrs = 'data-notif-id="' . $id . '"' . ($group !== null ? ' data-notif-group="' . h($group) . '"' : '');
+    return substr($html, 0, $at) . '<article ' . $attrs . ' ' . substr($html, $at + strlen('<article '));
+}
+
+/** One grouped or single notification card (see admin_render_notification_stream). */
+function admin_render_notification_stream_card(array $n, array $followingIds, array $followerIds): void
+{
+    $count = (int) ($n['_group_count'] ?? 1);
+    if ($count <= 1) {
+        admin_render_notification_card($n, $followingIds, $followerIds);
+        return;
+    }
+    $type = (string) ($n['type'] ?? 'favourite');
+    $accounts = is_array($n['_group_accounts'] ?? null) ? $n['_group_accounts'] : [];
+    $status = is_array($n['status'] ?? null) ? $n['status'] : [];
+    $statusUrl = (string) ($status['url'] ?? $status['uri'] ?? '');
+    $groupSats = (int) ($n['_group_zap_sats'] ?? 0);
+    $label = $groupSats > 0
+        ? 'zapped your post · ' . admin_zap_sats_label($groupSats)
+        : ($type === 'reblog' ? 'boosted your ' : 'liked your ') . admin_liked_subject_noun($statusUrl);
+    echo '<article class="tweet tweet-notif tweet-notif-grouped">';
+    echo '<div class="tweet-hd" style="align-items:center">';
+    echo '<div class="notification-avatar-stack" style="display:flex;align-items:center;min-width:3rem">';
+    $shown = 0;
+    foreach ($accounts as $acct) {
+        if (!is_array($acct)) {
             continue;
         }
-        $type = (string) ($n['type'] ?? 'favourite');
-        $accounts = is_array($n['_group_accounts'] ?? null) ? $n['_group_accounts'] : [];
-        $status = is_array($n['status'] ?? null) ? $n['status'] : [];
-        $statusUrl = (string) ($status['url'] ?? $status['uri'] ?? '');
-        $groupSats = (int) ($n['_group_zap_sats'] ?? 0);
-        $label = $groupSats > 0
-            ? 'zapped your post · ' . admin_zap_sats_label($groupSats)
-            : ($type === 'reblog' ? 'boosted your ' : 'liked your ') . admin_liked_subject_noun($statusUrl);
-        echo '<article class="tweet tweet-notif tweet-notif-grouped">';
-        echo '<div class="tweet-hd" style="align-items:center">';
-        echo '<div class="notification-avatar-stack" style="display:flex;align-items:center;min-width:3rem">';
-        $shown = 0;
-        foreach ($accounts as $acct) {
-            if (!is_array($acct)) {
-                continue;
-            }
-            $ref = function_exists('admin_account_actor_ref') ? admin_account_actor_ref($acct) : (string) ($acct['uri'] ?? $acct['url'] ?? '');
-            $href = $ref !== '' ? '?view=remote_profile&actor=' . rawurlencode($ref) . '&from=mentions' : '';
-            $avatar = admin_avatar_img($ref !== '' ? $ref : null);
-            echo $href !== '' ? '<a href="' . h($href) . '" aria-label="Open profile" style="margin-right:-.35rem">' . $avatar . '</a>' : $avatar;
-            if (++$shown >= 6) {
-                break;
-            }
+        $ref = function_exists('admin_account_actor_ref') ? admin_account_actor_ref($acct) : (string) ($acct['uri'] ?? $acct['url'] ?? '');
+        $href = $ref !== '' ? '?view=remote_profile&actor=' . rawurlencode($ref) . '&from=mentions' : '';
+        $avatar = admin_avatar_img($ref !== '' ? $ref : null);
+        echo $href !== '' ? '<a href="' . h($href) . '" aria-label="Open profile" style="margin-right:-.35rem">' . $avatar . '</a>' : $avatar;
+        if (++$shown >= 6) {
+            break;
         }
-        echo '</div><div class="tweet-hd-main"><div class="meta" style="color:var(--primary)">'
-            . h($count . ' people ' . $label) . '</div><div class="meta">'
-            . h(relative_time((string) ($n['created_at'] ?? ''))) . '</div></div></div>';
-
-        $snippet = trim(admin_html_to_plain((string) ($status['content'] ?? '')));
-        if (in_array($snippet, ['(media)', '(attachment)', '(poll)', '(quote)'], true)) {
-            $snippet = '';
-        }
-        $media = [];
-        foreach (($status['media_attachments'] ?? []) as $attachment) {
-            if (!is_array($attachment)) {
-                continue;
-            }
-            $url = (string) ($attachment['url'] ?? $attachment['preview_url'] ?? '');
-            if (!str_starts_with($url, 'https://')) {
-                continue;
-            }
-            $media[] = [
-                'url' => $url,
-                'mediaType' => in_array(strtolower((string) ($attachment['type'] ?? '')), ['video', 'gifv'], true) ? 'video/mp4' : null,
-                'preview_url' => (string) ($attachment['preview_url'] ?? ''),
-            ];
-            if (count($media) >= 4) {
-                break;
-            }
-        }
-        // Prefer nested shared status card; fall back to thin Your-post preview.
-        $embedded = admin_notif_try_embed_status_card($status !== [] ? $status : null, $followingIds);
-        if (!$embedded && ($snippet !== '' || $media !== [] || $statusUrl !== '')) {
-            if ($snippet !== '') {
-                if (function_exists('mb_substr') && function_exists('mb_strlen')) {
-                    $snippet = mb_strlen($snippet) > 280 ? (mb_substr($snippet, 0, 280) . '…') : $snippet;
-                } else {
-                    $snippet = strlen($snippet) > 280 ? (substr($snippet, 0, 280) . '…') : $snippet;
-                }
-            }
-            $previewLabel = $snippet !== ''
-                ? $snippet
-                : ($media !== [] ? '📷 media post' : 'your post');
-            echo '<div class="quote-block" style="margin-top:.55rem"><span class="qt-label">Your post</span><br>';
-            if ($statusUrl !== '') {
-                echo '<a class="notification-snippet" href="' . h(admin_status_href($statusUrl, 'mentions')) . '">'
-                    . h($previewLabel) . '</a>';
-            } else {
-                echo '<span class="notification-snippet">' . h($previewLabel) . '</span>';
-            }
-            if ($media !== []) {
-                echo '<div class="notification-media">' . admin_media_row_html($media) . '</div>';
-            }
-            echo '</div>';
-        }
-        if ($statusUrl !== '' && !$embedded) {
-            echo '<div class="tweet-actions">' . admin_post_navigation_menu_html(admin_status_href($statusUrl, 'mentions')) . '</div>';
-        }
-        echo '</article>';
     }
+    echo '</div><div class="tweet-hd-main"><div class="meta" style="color:var(--primary)">'
+        . h($count . ' people ' . $label) . '</div><div class="meta">'
+        . h(relative_time((string) ($n['created_at'] ?? ''))) . '</div></div></div>';
+
+    $snippet = trim(admin_html_to_plain((string) ($status['content'] ?? '')));
+    if (in_array($snippet, ['(media)', '(attachment)', '(poll)', '(quote)'], true)) {
+        $snippet = '';
+    }
+    $media = [];
+    foreach (($status['media_attachments'] ?? []) as $attachment) {
+        if (!is_array($attachment)) {
+            continue;
+        }
+        $url = (string) ($attachment['url'] ?? $attachment['preview_url'] ?? '');
+        if (!str_starts_with($url, 'https://')) {
+            continue;
+        }
+        $media[] = [
+            'url' => $url,
+            'mediaType' => in_array(strtolower((string) ($attachment['type'] ?? '')), ['video', 'gifv'], true) ? 'video/mp4' : null,
+            'preview_url' => (string) ($attachment['preview_url'] ?? ''),
+        ];
+        if (count($media) >= 4) {
+            break;
+        }
+    }
+    // Prefer nested shared status card; fall back to thin Your-post preview.
+    $embedded = admin_notif_try_embed_status_card($status !== [] ? $status : null, $followingIds);
+    if (!$embedded && ($snippet !== '' || $media !== [] || $statusUrl !== '')) {
+        if ($snippet !== '') {
+            if (function_exists('mb_substr') && function_exists('mb_strlen')) {
+                $snippet = mb_strlen($snippet) > 280 ? (mb_substr($snippet, 0, 280) . '…') : $snippet;
+            } else {
+                $snippet = strlen($snippet) > 280 ? (substr($snippet, 0, 280) . '…') : $snippet;
+            }
+        }
+        $previewLabel = $snippet !== ''
+            ? $snippet
+            : ($media !== [] ? '📷 media post' : 'your post');
+        echo '<div class="quote-block" style="margin-top:.55rem"><span class="qt-label">Your post</span><br>';
+        if ($statusUrl !== '') {
+            echo '<a class="notification-snippet" href="' . h(admin_status_href($statusUrl, 'mentions')) . '">'
+                . h($previewLabel) . '</a>';
+        } else {
+            echo '<span class="notification-snippet">' . h($previewLabel) . '</span>';
+        }
+        if ($media !== []) {
+            echo '<div class="notification-media">' . admin_media_row_html($media) . '</div>';
+        }
+        echo '</div>';
+    }
+    if ($statusUrl !== '' && !$embedded) {
+        echo '<div class="tweet-actions">' . admin_post_navigation_menu_html(admin_status_href($statusUrl, 'mentions')) . '</div>';
+    }
+    echo '</article>';
 }
 
 /**
@@ -31024,6 +31253,12 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       <a class="<?= $view === 'mentions' ? 'active' : '' ?>" href="/vaak/?view=mentions" id="nav-notifications" data-vaak-soft-nav="mentions">
         <span class="ico">＠</span><span class="label">Notifications</span>
         <span class="nav-badge" id="notif-badge"<?= $notifUnreadNav > 0 ? '' : ' hidden' ?>><?= h($notifBadgeLabel) ?></span>
+        <?php
+          // Background saves that failed five times (vaak-24.js, ap-bg-saves.php).
+          require_once __DIR__ . '/ap-bg-saves.php';
+          $bgFailedNav = vaak_bg_failure_count((int) $vaakOwnerId);
+        ?>
+        <span class="nav-badge nav-badge-alert" id="notif-bgfail-badge" title="A change could not be saved" aria-label="<?= (int) $bgFailedNav ?> changes could not be saved"<?= $bgFailedNav > 0 ? '' : ' hidden' ?>>!</span>
       </a>
       <?php
         $asksUnreadNav = 0;
@@ -31190,6 +31425,39 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
         header('Content-Type: text/html; charset=utf-8');
         header('Cache-Control: no-store');
         header('X-VAAK-View: ' . (!empty($GLOBALS['vaak_status_shell']) ? 'status' : 'remote_profile'));
+        if (!empty($GLOBALS['vaak_status_shell']) && function_exists('ap_vaak_remote_status_pretty_path')) {
+            // Soft-nav names a remote post by its short path, as it does a profile.
+            $shellStatusQ = [];
+            $shellStatusFrom = trim((string) ($_GET['from'] ?? ''));
+            if ($shellStatusFrom !== '') {
+                $shellStatusQ['from'] = $shellStatusFrom;
+            }
+            $shellStatusHref = ap_vaak_remote_status_pretty_path((string) ($_GET['object'] ?? ''), $shellStatusQ);
+            if (is_string($shellStatusHref) && str_starts_with($shellStatusHref, '/vaak/@')) {
+                header('X-VAAK-Status-Href: ' . $shellStatusHref);
+            }
+        }
+        if (empty($GLOBALS['vaak_status_shell'])) {
+            // Soft-nav pushes this into the address bar instead of the
+            // ?view=remote_profile&actor=… link that was tapped.
+            $shellActor = rtrim(trim((string) ($_GET['actor'] ?? '')), '/');
+            $shellQ = [];
+            foreach (['tab', 'post', 'from'] as $shellKey) {
+                $shellVal = trim((string) ($_GET[$shellKey] ?? ''));
+                if ($shellVal !== '') {
+                    $shellQ[$shellKey] = $shellVal;
+                }
+            }
+            $shellHref = null;
+            if ($shellActor !== '' && admin_local_actor_key_from_id($shellActor) !== null) {
+                $shellHref = admin_profile_app_href($shellActor, (string) ($shellQ['from'] ?? 'home'), array_diff_key($shellQ, ['from' => 1]));
+            } elseif ($shellActor !== '' && function_exists('ap_vaak_remote_profile_pretty_path')) {
+                $shellHref = ap_vaak_remote_profile_pretty_path($shellActor, $shellQ);
+            }
+            if (is_string($shellHref) && str_starts_with($shellHref, '/vaak/')) {
+                header('X-VAAK-Profile-Href: ' . $shellHref);
+            }
+        }
     }
     // Keep the center column buffered until canonical cards finish. Their
     // action bars can reopen the session for CSRF after the early write-close.
@@ -32132,7 +32400,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           $dmUnread = ap_dm_unread_count() + ($dmBskyOn ? ap_bsky_chat_unread_count((int) $vaakOwnerId) : 0);
           $dmThreadOpen = $dmPeer !== '' || $dmBskyConvoId !== '';
         ?>
-        <div class="dm-workspace<?= $dmThreadOpen ? ' is-peer-open' : '' ?><?= $dmComposeNew ? ' is-compose-open' : '' ?>" id="dm-workspace" data-dm-peer="<?= h($dmPeer) ?>" data-dm-bsky="<?= h($dmBskyConvoId) ?>" data-dm-bsky-on="<?= $dmBskyOn ? '1' : '0' ?>">
+        <div class="dm-workspace<?= $dmThreadOpen ? ' is-peer-open' : '' ?><?= $dmComposeNew ? ' is-compose-open' : '' ?>" id="dm-workspace" data-dm-peer="<?= h($dmPeer) ?>" data-dm-href="<?= h(($dmThreadOpen && !$dmComposeNew && $dmPeer !== '' && function_exists('ap_vaak_pretty_dm_path')) ? (string) ap_vaak_pretty_dm_path($dmPeer) : '') ?>" data-dm-bsky="<?= h($dmBskyConvoId) ?>" data-dm-bsky-on="<?= $dmBskyOn ? '1' : '0' ?>">
           <aside class="dm-sidebar" aria-label="Direct message conversations">
             <div class="dm-sidebar-head">
               <div class="dm-sidebar-title">Messages <span class="nav-badge dm-conversation-badge" id="dm-sidebar-unread"<?= $dmUnread > 0 ? '' : ' hidden' ?>><?= $dmUnread > 99 ? '99+' : (string) (int) $dmUnread ?></span></div>
@@ -33721,6 +33989,10 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
 
       <?php elseif ($view === 'profile' || $view === 'atmosphere'): ?>
         <?php
+          if ($view === 'profile' && function_exists('ap_settings_native_prefetch')) {
+              // Seven native sections on this tab: ask the worker for all of them at once.
+              ap_settings_native_prefetch(['settings_follow_requests', 'settings_profile', 'settings_links', 'settings_featured', 'settings_mutes', 'settings_lists', 'settings_ai'], !empty($vaakIsAdmin));
+          }
           $atts = is_array($profile['attachment'] ?? null) ? $profile['attachment'] : [];
           while (count($atts) < 8) {
               $atts[] = ['name' => '', 'value' => ''];
@@ -34334,7 +34606,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           <input type="hidden" name="action" value="repush_profile">
           <div class="meta" style="margin-bottom:.75rem">
             <b style="color:var(--primary)">Re-push profile Update</b><br>
-            Fans out a fresh actor document for <code>@<?= h($vaakActorKey) ?></code> to your followers<?= $vaakActorKey === 'cmdr_nova' ? ' and known shared inboxes' : '' ?>.
+            Fans out a fresh actor document for <code>@<?= h($vaakActorKey) ?></code> to your followers and known shared inboxes.
             <?php
               $activeMove = function_exists('ap_move_active_target') ? ap_move_active_target(vaak_actor_key()) : null;
             ?>
@@ -40117,6 +40389,8 @@ $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
 <!-- Fediverse favourites scroll: window.vaakBootFavouritesFedi -->
 <script src="<?= h(admin_static_asset_url('app/vaak-22.js')) ?>"></script>
 <script src="<?= h(admin_static_asset_url('app/vaak-23.js')) ?>"></script>
+<!-- Background saves with retry + failure notices: window.vaakBgSave -->
+<script src="<?= h(admin_static_asset_url('app/vaak-24.js')) ?>"></script>
 <script>
 // Desktop: the body never scrolls above the phone breakpoint (.feed is the
 // scroller), so a wheel over the empty page margins did nothing. Forward it

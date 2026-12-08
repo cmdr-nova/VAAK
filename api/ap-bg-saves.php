@@ -1,0 +1,243 @@
+<?php
+declare(strict_types=1);
+
+/**
+ * Background saves (api/assets/app/vaak-24.js).
+ *
+ * The shell sends ordinary form POSTs in the background instead of showing the
+ * page-level "Saving…" pill, and retries them when the network or the server
+ * fails. Two small server pieces make that safe:
+ *
+ *  - Job claims: every background POST carries bg_job (a random id). The first
+ *    request to arrive claims it in Redis; a retry of a job that already ran
+ *    answers "done" without running the action twice (a retry can follow a
+ *    request that reached the server but whose answer never got back).
+ *  - Failure notices: after five failed tries the browser files a notice here.
+ *    Notifications shows it with a Try again button, on every device.
+ *
+ * Redis is optional: without it claims are skipped (retries may repeat an
+ * action, as a manual resubmit would) and notices stay in the browser only.
+ */
+
+require_once __DIR__ . '/ap-redis.php';
+
+const VAAK_BG_JOB_TTL_RUNNING = 180;
+const VAAK_BG_JOB_TTL_DONE = 86400;
+const VAAK_BG_FAIL_TTL = 30 * 86400;
+const VAAK_BG_FAIL_MAX = 20;
+const VAAK_BG_FAIL_FIELDS_MAX_BYTES = 16384;
+
+/**
+ * Actions the browser never runs in the background (vaak-24.js keeps the same
+ * list): they show something once, sign in or out, move accounts, or hand
+ * the page to another site.
+ */
+function vaak_bg_excluded_actions(): array
+{
+    return [
+        'switch_account', 'switch_account_add', 'switch_account_remove',
+        'change_password', 'set_app_password', 'delete_account',
+        '2fa_begin_setup', '2fa_confirm_setup', '2fa_disable',
+        'create_api_key', 'bsky_connect', 'bsky_create_account', 'bsky_disconnect',
+        'move_out', 'move_prepare_target', 'ie_import', 'ie_follow_continue',
+        'save_nostr', 'save_nostr_bunker', 'downrank_term_preview',
+        'sl_link_start', 'phyrian_bridge_start', 'phyrian_sl_start',
+        'blog_save', 'blog_delete', 'draft_publish',
+        'bg_failure_add', 'bg_failure_dismiss', 'bg_failure_list',
+    ];
+}
+
+function vaak_bg_job_id_ok(string $id): bool
+{
+    return (bool) preg_match('/^[A-Za-z0-9_-]{12,64}$/', $id);
+}
+
+function vaak_bg_job_key(int $ownerUserId, string $id): string
+{
+    return 'vaak:bgjob:v1:' . $ownerUserId . ':' . $id;
+}
+
+/**
+ * Claim a background job before its action runs. Answers and exits when the
+ * job already ran ("done") or another request is running it ("running", the
+ * browser tries again later). Otherwise marks it running and, when this
+ * request ends, done (or frees it after a fatal error / 5xx so a retry runs).
+ */
+function vaak_bg_job_claim(int $ownerUserId, string $id): void
+{
+    if ($ownerUserId < 1 || !vaak_bg_job_id_ok($id)) {
+        return;
+    }
+    $redis = ap_redis_client('cache');
+    if (!$redis) {
+        return;
+    }
+    $key = vaak_bg_job_key($ownerUserId, $id);
+    try {
+        $claimed = $redis->set($key, 'running', ['nx', 'ex' => VAAK_BG_JOB_TTL_RUNNING]);
+        if (!$claimed) {
+            $state = (string) $redis->get($key);
+            vaak_bg_job_answer($state === 'done' ? 'done' : 'running');
+        }
+    } catch (Throwable $e) {
+        ap_redis_fail('cache', $e, 'bg_job_claim');
+        return;
+    }
+    register_shutdown_function(static function () use ($key): void {
+        $redis = ap_redis_client('cache');
+        if (!$redis) {
+            return;
+        }
+        $fatal = error_get_last();
+        $failed = (is_array($fatal) && in_array((int) ($fatal['type'] ?? 0), [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true))
+            || (int) http_response_code() >= 500;
+        try {
+            if ($failed) {
+                $redis->del($key);
+            } else {
+                $redis->set($key, 'done', ['ex' => VAAK_BG_JOB_TTL_DONE]);
+            }
+        } catch (Throwable $e) {
+            ap_redis_fail('cache', $e, 'bg_job_finish');
+        }
+    });
+}
+
+function vaak_bg_job_answer(string $state): never
+{
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-VAAK-Bg: ' . $state);
+    http_response_code($state === 'done' ? 200 : 409);
+    echo json_encode(['ok' => $state === 'done', 'bg' => $state]);
+    exit;
+}
+
+function vaak_bg_fail_key(int $ownerUserId): string
+{
+    return 'vaak:bgfail:v1:' . $ownerUserId;
+}
+
+/** @return list<array<string,mixed>> */
+function vaak_bg_failures(int $ownerUserId): array
+{
+    if ($ownerUserId < 1) {
+        return [];
+    }
+    $list = ap_redis_json_get(vaak_bg_fail_key($ownerUserId));
+    if (!is_array($list)) {
+        return [];
+    }
+    return array_values(array_filter($list, static fn($row): bool => is_array($row) && isset($row['id'])));
+}
+
+function vaak_bg_failure_count(int $ownerUserId): int
+{
+    return count(vaak_bg_failures($ownerUserId));
+}
+
+/** Same-origin admin URLs only: "?view=…" or "/vaak/?…". */
+function vaak_bg_url_ok(string $url): bool
+{
+    if ($url === '' || strlen($url) > 2048) {
+        return false;
+    }
+    return (bool) preg_match('#^(?:/vaak/)?\?[^\s\\\\]*$#', $url);
+}
+
+/**
+ * Clean one failure notice from the browser. Fields are the form's own
+ * name/value pairs (no csrf, no bg_job); the browser replays them on Try
+ * again with a fresh token.
+ *
+ * @return array<string,mixed>|null
+ */
+function vaak_bg_failure_clean(array $in): ?array
+{
+    $id = (string) ($in['id'] ?? '');
+    $url = (string) ($in['url'] ?? '');
+    if (!vaak_bg_job_id_ok($id) || !vaak_bg_url_ok($url)) {
+        return null;
+    }
+    $fieldsJson = (string) ($in['fields'] ?? '');
+    if ($fieldsJson === '' || strlen($fieldsJson) > VAAK_BG_FAIL_FIELDS_MAX_BYTES) {
+        return null;
+    }
+    $rawFields = json_decode($fieldsJson, true);
+    if (!is_array($rawFields)) {
+        return null;
+    }
+    $fields = [];
+    $action = '';
+    foreach ($rawFields as $pair) {
+        if (!is_array($pair) || count($pair) !== 2) {
+            return null;
+        }
+        [$name, $value] = array_values($pair);
+        if (!is_string($name) || !is_string($value) || $name === '' || strlen($name) > 200) {
+            return null;
+        }
+        if ($name === 'csrf' || $name === 'bg_job') {
+            continue;
+        }
+        if ($name === 'action') {
+            $action = $value;
+        }
+        $fields[] = [$name, $value];
+    }
+    if ($action === '' || in_array($action, vaak_bg_excluded_actions(), true)) {
+        return null;
+    }
+    $label = trim(preg_replace('/\s+/u', ' ', (string) ($in['label'] ?? '')) ?? '');
+    if ($label === '') {
+        $label = 'Saving that change';
+    }
+    $error = trim(preg_replace('/\s+/u', ' ', (string) ($in['error'] ?? '')) ?? '');
+    return [
+        'id' => $id,
+        'url' => $url,
+        'action' => $action,
+        'label' => mb_substr($label, 0, 120),
+        'error' => mb_substr($error, 0, 300),
+        'fields' => $fields,
+        'attempts' => max(1, min(99, (int) ($in['attempts'] ?? 5))),
+        'failed_at' => gmdate('c'),
+    ];
+}
+
+/** JSON endpoints for failure notices. Answers and exits. */
+function vaak_bg_failure_action(string $action, int $ownerUserId, array $post): never
+{
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    if ($ownerUserId < 1) {
+        http_response_code(401);
+        echo json_encode(['ok' => false, 'error' => 'login_required']);
+        exit;
+    }
+    $key = vaak_bg_fail_key($ownerUserId);
+    $list = vaak_bg_failures($ownerUserId);
+    $stored = true;
+    if ($action === 'bg_failure_add') {
+        $row = vaak_bg_failure_clean($post);
+        if ($row === null) {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'invalid']);
+            exit;
+        }
+        $list = array_values(array_filter($list, static fn(array $r): bool => (string) $r['id'] !== $row['id']));
+        array_unshift($list, $row);
+        $list = array_slice($list, 0, VAAK_BG_FAIL_MAX);
+        $stored = ap_redis_json_set($key, $list, VAAK_BG_FAIL_TTL);
+    } elseif ($action === 'bg_failure_dismiss') {
+        $id = (string) ($post['id'] ?? '');
+        $list = array_values(array_filter($list, static fn(array $r): bool => (string) $r['id'] !== $id));
+        if ($list === []) {
+            ap_redis_delete($key);
+        } else {
+            $stored = ap_redis_json_set($key, $list, VAAK_BG_FAIL_TTL);
+        }
+    }
+    echo json_encode(['ok' => true, 'stored' => $stored, 'failures' => $list], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}

@@ -751,15 +751,7 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
         // curl with CURL_IPRESOLVE_V4 finds no address either.
         return report(state, inbox, &kind, 0, None, "Could not resolve host");
     }
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
-        .http1_only()
-        .timeout(timeout_for(&host))
-        .connect_timeout(timeout_for(&host).max(Duration::from_secs(1)))
-        .resolve_to_addrs(&host.to_ascii_lowercase(), &v4)
-        .build()
-    {
+    let client = match delivery_client(&host, &v4) {
         Ok(c) => c,
         Err(e) => return report(state, inbox, &kind, 0, None, &e.to_string()),
     };
@@ -786,6 +778,54 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
             report(state, inbox, &kind, 0, None, &err)
         }
     }
+}
+
+/// How long a host's pooled client is kept after its last use. Mastodon's
+/// request pool drops idle connections after 30 s (`request_pool.rb`).
+const CLIENT_IDLE: Duration = Duration::from_secs(90);
+/// Rebuild a host's client at least this often, so a DNS change is picked up.
+const CLIENT_MAX_AGE: Duration = Duration::from_secs(600);
+
+struct PooledClient {
+    addrs: Vec<SocketAddr>,
+    built: Instant,
+    used: Instant,
+    client: reqwest::Client,
+}
+
+static CLIENTS: std::sync::LazyLock<Mutex<HashMap<String, PooledClient>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One reqwest client per inbox host, so back-to-back deliveries to the same
+/// server reuse an open TLS connection instead of a fresh handshake each time.
+/// The client stays pinned to the checked public addresses; a different
+/// address set (or age past `CLIENT_MAX_AGE`) builds a new one.
+fn delivery_client(host: &str, v4: &[SocketAddr]) -> reqwest::Result<reqwest::Client> {
+    let key = host.to_ascii_lowercase();
+    let now = Instant::now();
+    let mut pool = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    pool.retain(|_, c| now.duration_since(c.used) < CLIENT_IDLE);
+    if let Some(c) = pool.get_mut(&key) {
+        if c.addrs == v4 && now.duration_since(c.built) < CLIENT_MAX_AGE {
+            c.used = now;
+            return Ok(c.client.clone());
+        }
+    }
+    let client = build_client(&key, v4)?;
+    pool.insert(key, PooledClient { addrs: v4.to_vec(), built: now, used: now, client: client.clone() });
+    Ok(client)
+}
+
+fn build_client(host: &str, v4: &[SocketAddr]) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .http1_only()
+        .timeout(timeout_for(host))
+        .connect_timeout(timeout_for(host).max(Duration::from_secs(1)))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(4)
+        .resolve_to_addrs(host, v4)
+        .build()
 }
 
 fn error_chain(e: &reqwest::Error) -> String {
@@ -1112,6 +1152,21 @@ async fn work(cfg: &crate::config::Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn delivery_client_reuses_per_host_and_rebuilds_on_new_addrs() {
+        let a: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let b: SocketAddr = "203.0.113.8:443".parse().unwrap();
+        delivery_client("Pool-Test.example", &[a]).unwrap();
+        let built = CLIENTS.lock().unwrap().get("pool-test.example").unwrap().built;
+        delivery_client("pool-test.example", &[a]).unwrap();
+        assert_eq!(CLIENTS.lock().unwrap().get("pool-test.example").unwrap().built, built);
+        delivery_client("pool-test.example", &[b]).unwrap();
+        let pool = CLIENTS.lock().unwrap();
+        let entry = pool.get("pool-test.example").unwrap();
+        assert_eq!(entry.addrs, vec![b]);
+        assert!(entry.built >= built);
+    }
     use super::*;
 
     #[test]

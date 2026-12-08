@@ -476,7 +476,7 @@ async fn explain(db: &tokio_postgres::Client, sql: &str) -> String {
     }
 }
 
-const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r#"
 DROP TABLE IF EXISTS events, outbox_notes, mentions, followers, following, ap_users, actor_profile,
   ap_mutes, ap_user_blocks, ap_blocks, ap_muted_words, ap_deprioritized_actors, bsky_sessions,
   bsky_posts, bsky_actor_profiles, bsky_graph_sync, bsky_actor_viewers, bsky_crossposts, bsky_post_links,

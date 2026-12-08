@@ -14,7 +14,7 @@ require_once __DIR__ . '/ap-public-doc.php';
 $resource = (string) ($_GET['resource'] ?? '');
 $resource = trim(rawurldecode($resource));
 $norm = strtolower($resource);
-$wfCacheKey = 'vaak:webfinger:' . hash('sha256', $norm);
+$wfCacheKey = 'vaak:webfinger:v2:' . hash('sha256', $norm);
 $wfCached = ap_redis_json_get($wfCacheKey);
 if (is_array($wfCached) && isset($wfCached['subject'], $wfCached['links'])) {
     ap_webfinger_emit($wfCached);
@@ -104,6 +104,12 @@ $jrd = [
             'rel' => 'self',
             'type' => 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
             'href' => $actor,
+        ],
+        // Remote follow / interact: other servers send their users here
+        // (Mastodon's OStatus subscribe template, still how it does remote follow).
+        [
+            'rel' => 'http://ostatus.org/schema/1.0/subscribe',
+            'template' => 'https://mkultra.monster/authorize_interaction?uri={uri}',
         ],
     ],
 ];

@@ -390,7 +390,7 @@ function ap_masto_local_statuses_count(string $actorKey): int
     if (isset($memo[$actorKey])) {
         return $memo[$actorKey];
     }
-    $cacheKey = 'vaak:masto:statuses_count:v1:' . sha1($actorKey);
+    $cacheKey = 'vaak:masto:statuses_count:v2:' . sha1($actorKey);
     if (function_exists('ap_redis_json_get')) {
         $hit = ap_redis_json_get($cacheKey);
         if (is_array($hit) && isset($hit['n']) && is_int($hit['n'])) {
@@ -399,8 +399,10 @@ function ap_masto_local_statuses_count(string $actorKey): int
     }
     if ($actorKey === 'cmdr_nova') {
         $n = ap_public_post_count();
-    } elseif (function_exists('ap_outbox_count_capped')) {
-        $n = ap_outbox_count_capped($actorKey, 200);
+    } elseif (function_exists('ap_outbox_count_for_actor')) {
+        // Real public post count, same as the profile badge. It used to stop
+        // at 200 for every account except cmdr_nova.
+        $n = ap_outbox_count_for_actor($actorKey);
     } else {
         $n = function_exists('ap_outbox_list') ? count(ap_outbox_list(200, $actorKey)) : 0;
     }
@@ -11219,8 +11221,15 @@ function ap_masto_peertube_prefer_create_event(array $row): array
     return is_array($memo[$objectId]) ? $memo[$objectId] : $row;
 }
 
-function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId = null, ?string $sinceId = null, bool $onlyMedia = false, bool $mobile = false): array
+/**
+ * @param array{exhausted:bool,floor:string}|null $pageMeta Filled on return:
+ *   `exhausted` when no older matching row is left, otherwise `floor` is the
+ *   created_at of the oldest row this call looked at. Rows between the floor
+ *   and older items merged in from other sources were not read yet.
+ */
+function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId = null, ?string $sinceId = null, bool $onlyMedia = false, bool $mobile = false, ?array &$pageMeta = null): array
 {
+    $pageMeta = ['exhausted' => false, 'floor' => ''];
     $startedAt = microtime(true);
     // Mobile clients paginate through a filtered view (blocks, mutes, dedupe,
     // visibility). Keep a generous but bounded source window so a page does
@@ -11372,7 +11381,10 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
     // next older window from where this one stopped instead of returning a
     // short page. Bounded by window count and time so a sparse graph cannot
     // turn one request into a table scan.
-    $maxWindows = 4;
+    // Home follow graphs can be thin under blocks and mutes for many windows
+    // in a row. A short Home page reads as the end in Ice Cubes, so Home gets
+    // more windows; the time budget still bounds the request.
+    $maxWindows = $mode === 'home' ? 12 : 4;
     $windowBudgetSec = 2.5;
     $queryMs = 0.0;
     $hydrateStartedAt = microtime(true);
@@ -11383,6 +11395,8 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
     $fetchedCount = 0;
     $windows = 0;
     $keyset = null;
+    $exhausted = false;
+    $examinedAt = '';
     while (true) {
         $windows++;
         $passWhere = $where;
@@ -11435,6 +11449,7 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
         }
         foreach ($rows as $row) {
             $sourceRow = $row;
+            $examinedAt = (string) ($row['created_at'] ?? $examinedAt);
             if ($mode !== 'home') {
                 $actor = rtrim(trim((string) ($row['actor_id'] ?? '')), '/');
                 $object = strtolower(rtrim(trim((string) ($row['object_id'] ?? '')), '/'));
@@ -11484,11 +11499,19 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
                 break 2;
             }
         }
-        if (!$windowFull || $windows >= $maxWindows
+        if (!$windowFull) {
+            $exhausted = true;
+            break;
+        }
+        if ($windows >= $maxWindows
             || (microtime(true) - $startedAt) >= $windowBudgetSec) {
+            if ($keyset !== null && $keyset['at'] !== '') {
+                $examinedAt = $keyset['at'];
+            }
             break;
         }
     }
+    $pageMeta = ['exhausted' => $exhausted, 'floor' => $exhausted ? '' : $examinedAt];
     ap_timeline_perf_log('events', $startedAt, [
         'mode' => $mode,
         'query_ms' => round($queryMs, 1),
@@ -11754,7 +11777,20 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     $remoteCap = $standardApi
         ? min(55, max(20, $limit + 5))
         : max($limit + 10, 40);
-    $remote = ap_masto_timeline_events('home', $remoteCap, $maxId, $sinceId, false, $standardApi);
+    $remoteMeta = null;
+    $remote = ap_masto_timeline_events('home', $remoteCap, $maxId, $sinceId, false, $standardApi, $remoteMeta);
+    // Followed posts are read in bounded windows. When a window budget or the
+    // hydrate cap stopped that read, followed posts older than where it
+    // stopped were never looked at. Own posts, own boosts and tag posts come
+    // from their own small queries and can be far older (a quiet own account
+    // reaches back months). Placing one of those last on a page made the
+    // client's next max_id jump past every followed post in between, which is
+    // how Ice Cubes ended up two months back. Hold them for a later page.
+    $remoteFloorTs = null;
+    if (is_array($remoteMeta) && empty($remoteMeta['exhausted']) && (string) ($remoteMeta['floor'] ?? '') !== '') {
+        $parsedFloor = strtotime((string) $remoteMeta['floor']);
+        $remoteFloorTs = $parsedFloor !== false ? $parsedFloor : null;
+    }
     // Mastodon-compatible clients receive a chronological feed, but connected
     // Bluesky follows are part of that user's non-algorithmic Home contract as
     // well. Use the already-warmed following cache only; never make a network
@@ -11948,6 +11984,12 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
         }
         if ($after !== null && $ts !== '' && strcmp($ts, $after) <= 0) {
             continue; // not newer than since_id cursor
+        }
+        if ($remoteFloorTs !== null && $ts !== '') {
+            $statusTs = strtotime($ts);
+            if ($statusTs !== false && $statusTs < $remoteFloorTs) {
+                continue; // older than the followed posts read so far
+            }
         }
         $acct = is_array($status['account'] ?? null) ? $status['account'] : [];
         if ($exclusiveActors) {

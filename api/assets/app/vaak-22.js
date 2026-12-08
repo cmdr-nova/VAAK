@@ -42,6 +42,8 @@
     if (!(form instanceof HTMLFormElement)) return;
     if (form.id === 'compose-form') return;
     if (form.getAttribute('data-ajax-submit') === '1') return;
+    // Saves that run in the background (vaak-24.js) never show the pill.
+    if (typeof window.vaakBgEligible === 'function' && window.vaakBgEligible(form, ev.submitter || null)) return;
     // Timeline interactions (like/boost/bookmark/follow) are optimistic AJAX +
     // background queue work. Never show the page-level Saving… pill for them —
     // that made users feel stuck waiting on the card.

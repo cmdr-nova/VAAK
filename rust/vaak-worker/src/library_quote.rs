@@ -53,26 +53,25 @@ pub(crate) fn looks_like_status_object(url: &str) -> bool {
         return false;
     }
     if (host == "bsky.app" || host.ends_with(".bsky.app"))
-        && regex::Regex::new(r"/profile/[^/]+/post/[A-Za-z0-9_-]+").unwrap().is_match(path)
+        && cached_regex!(r"/profile/[^/]+/post/[A-Za-z0-9_-]+").is_match(path)
     {
         return true;
     }
-    if regex::Regex::new(r"(?:^|\.)(youtu\.be|youtube\.com|wikipedia\.org|bloomberg\.com|twitter\.com|x\.com|tiktok\.com|instagram\.com|facebook\.com|reddit\.com|twitch\.tv)$")
-        .unwrap()
+    if cached_regex!(r"(?:^|\.)(youtu\.be|youtube\.com|wikipedia\.org|bloomberg\.com|twitter\.com|x\.com|tiktok\.com|instagram\.com|facebook\.com|reddit\.com|twitch\.tv)$")
         .is_match(&host)
     {
         return false;
     }
-    if regex::Regex::new(r"(?i)\.(?:jpe?g|png|gif|webp|mp4|webm|mp3|pdf|svg)(?:$|\?)").unwrap().is_match(path) {
+    if cached_regex!(r"(?i)\.(?:jpe?g|png|gif|webp|mp4|webm|mp3|pdf|svg)(?:$|\?)").is_match(path) {
         return false;
     }
-    if regex::Regex::new(r"(?i)/(?:statuses|posts|notes|objects|notice|activity|videos/watch|w)/[A-Za-z0-9_-]+").unwrap().is_match(path) {
+    if cached_regex!(r"(?i)/(?:statuses|posts|notes|objects|notice|activity|videos/watch|w)/[A-Za-z0-9_-]+").is_match(path) {
         return true;
     }
-    if regex::Regex::new(r"/@[^/]+/[0-9A-Za-z_-]+$").unwrap().is_match(path) {
+    if cached_regex!(r"/@[^/]+/[0-9A-Za-z_-]+$").is_match(path) {
         return true;
     }
-    if regex::Regex::new(r"/post/[0-9]+").unwrap().is_match(path) {
+    if cached_regex!(r"/post/[0-9]+").is_match(path) {
         return true;
     }
     host.contains("threads.net") && path.contains("/post/")
@@ -110,26 +109,26 @@ pub(crate) fn quote_target_url(summary: &str) -> Option<String> {
             candidates.push((url, pri));
         }
     };
-    for cap in regex::Regex::new(r"(?:^|\n)RE:\s*(https://[^\s<>]+)").unwrap().captures_iter(summary) {
+    for cap in cached_regex!(r"(?:^|\n)RE:\s*(https://[^\s<>]+)").captures_iter(summary) {
         push(&cap[1], 40);
     }
-    if let Some(cap) = regex::Regex::new(r"^(https://[^\s<>]+)").unwrap().captures(summary) {
+    if let Some(cap) = cached_regex!(r"^(https://[^\s<>]+)").captures(summary) {
         push(&cap[1], 35);
     }
-    for cap in regex::Regex::new(r"↪\s*QT:\s*(https://[^\s<>]+)").unwrap().captures_iter(summary) {
+    for cap in cached_regex!(r"↪\s*QT:\s*(https://[^\s<>]+)").captures_iter(summary) {
         push(&cap[1], 30);
     }
-    for cap in regex::Regex::new(r"↪\s*QT\s+(https://[^\s<>]+)").unwrap().captures_iter(summary) {
+    for cap in cached_regex!(r"↪\s*QT\s+(https://[^\s<>]+)").captures_iter(summary) {
         push(&cap[1], 28);
     }
-    for cap in regex::Regex::new(r"↪\s*QT[^\n]*?(https://[^\s<>]+)").unwrap().captures_iter(summary) {
+    for cap in cached_regex!(r"↪\s*QT[^\n]*?(https://[^\s<>]+)").captures_iter(summary) {
         push(&cap[1], 10);
     }
     candidates.into_iter().max_by_key(|(url, pri)| pri + if looks_like_status_object(url) { 100 } else { 0 }).map(|(url, _)| url)
 }
 
 fn qt_fallback(summary: &str) -> Option<(String, String, String)> {
-    let pattern = regex::Regex::new(r"(?s)^(.*?)(?:\n\n|\n)?↪\s*QT(?:\s+@(\S+))?\s*:\s*(.*)$").unwrap();
+    let pattern = cached_regex!(r"(?s)^(.*?)(?:\n\n|\n)?↪\s*QT(?:\s+@(\S+))?\s*:\s*(.*)$");
     let caps = pattern.captures(summary.trim())?;
     let acct = caps.get(2).map(|m| m.as_str().trim().trim_start_matches('@').to_owned()).unwrap_or_default();
     let mut text = php_trim(caps.get(3).map(|m| m.as_str()).unwrap_or("")).to_owned();
@@ -342,7 +341,7 @@ pub(crate) fn apply_quoted_card(quoted: &mut Value, state: &mut QuotePreviewStat
             return Ok(());
         }
         // The raw URL may still be a YouTube watch URL before canonicalization.
-        if let Some(found) = regex::Regex::new(r#"https://[^\s<>"']+"#).unwrap().find(&plain) {
+        if let Some(found) = cached_regex!(r#"https://[^\s<>"']+"#).find(&plain) {
             let raw = clean_url(found.as_str());
             let anchor = format!("<a href=\"{}\"></a>", super::actions::esc(&raw));
             if let Some(card) = crate::direct_preview::youtube_from_linked_html(&anchor)? {
@@ -463,8 +462,7 @@ mod tests {
     use crate::library::favourite::project_saved_favourite;
 
     fn tokenize(html: &str) -> Vec<String> {
-        regex::Regex::new(r"<[^>]+>|[^<]+")
-            .unwrap()
+        cached_regex!(r"<[^>]+>|[^<]+")
             .find_iter(html)
             .map(|token| php_trim(token.as_str()).to_owned())
             .filter(|token| !token.is_empty())

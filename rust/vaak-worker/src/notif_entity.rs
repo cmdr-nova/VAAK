@@ -303,10 +303,9 @@ fn local_account(actor_or_note: &str, facts: &PageFacts, owner: &OwnerView) -> V
     let fields = profile.map(notification_profile_fields).unwrap_or_default();
     let followers = facts.followers.get(&actor).copied().unwrap_or(0);
     let following = facts.following.get(&actor).copied().unwrap_or(0);
-    // PHP counts at most 200 outbox notes for every local account except
-    // cmdr_nova, whose public-post total also reads a static file. The page
-    // uses the grouped outbox count and stops at 200 so that file stays unread.
-    let statuses = facts.statuses_count.get(&actor).copied().unwrap_or(0).min(200);
+    // Public post count, the same number as the profile badge, for every
+    // local account (no 200 cap).
+    let statuses = facts.statuses_count.get(&actor).copied().unwrap_or(0);
     json!({
         "id": account_id_for_key(&key, user),
         "username": username,
@@ -514,7 +513,7 @@ fn pack_text(raw: &str, extras: &[String], facts: &PageFacts, owner: &OwnerView)
             push_mention(&mut mentions, mention_link(&actor, facts, owner));
         }
     }
-    let acct_re = regex::Regex::new(r"(?i)(^|[^A-Za-z0-9_])@([A-Za-z0-9_]+)@([a-z0-9.-]+\.[a-z]{2,})").unwrap();
+    let acct_re = cached_regex!(r"(?i)(^|[^A-Za-z0-9_])@([A-Za-z0-9_]+)@([a-z0-9.-]+\.[a-z]{2,})");
     for caps in acct_re.captures_iter(&cleaned) {
         let user = caps[2].to_string();
         let host = caps[3].to_ascii_lowercase();
@@ -528,7 +527,7 @@ fn pack_text(raw: &str, extras: &[String], facts: &PageFacts, owner: &OwnerView)
         link["username"] = json!(user);
         mentions.push(link);
     }
-    let bare_re = regex::Regex::new(r"(^|[^A-Za-z0-9_@])@([A-Za-z0-9_]{2,32})").unwrap();
+    let bare_re = cached_regex!(r"(^|[^A-Za-z0-9_@])@([A-Za-z0-9_]{2,32})");
     for caps in bare_re.captures_iter(&cleaned) {
         let end = caps.get(0).map(|item| item.end()).unwrap_or(0);
         if cleaned[end..].chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric() || "_@".contains(ch)) {
@@ -1870,7 +1869,7 @@ async fn load_counts(db: &Client, actors: &[String], facts: &mut PageFacts) {
     }
     for row in quiet(
         db,
-        "SELECT rtrim(split_part(id, '/notes/', 1), '/'), COUNT(*)::bigint FROM outbox_notes WHERE rtrim(split_part(id, '/notes/', 1), '/') = ANY($1) GROUP BY 1",
+        "SELECT rtrim(split_part(id, '/notes/', 1), '/'), COUNT(*)::bigint FROM outbox_notes WHERE rtrim(split_part(id, '/notes/', 1), '/') = ANY($1) AND COALESCE(visibility, 'public') = 'public' GROUP BY 1",
         &[&actors],
     )
     .await

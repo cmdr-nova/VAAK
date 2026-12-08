@@ -35,11 +35,17 @@ fi
 php_tests=(
   api/bin/blog-service-smoke.php
   api/bin/oauth-granular-scopes-smoke.php
+  api/bin/masto-api-gaps-smoke.php
+  api/bin/ap-collections-paging-smoke.php
+  api/bin/ap-edit-reach-smoke.php
+  api/bin/ap-poll-replies-smoke.php
   api/bin/oauth-api-key-smoke.php
   api/bin/bsky-muted-words-smoke.php
   api/bin/bsky-follow-sync-viewer-targets-smoke.php
   api/bin/bsky-author-reconcile-batch-smoke.php
   api/bin/suggestions-stale-refresh-smoke.php
+  api/bin/session-early-release-smoke.php
+  api/bin/settings-native-prefetch-smoke.php
   api/bin/home-newer-pg-gap-smoke.php
   api/bin/mentions-axum-timeout-smoke.php
   api/bin/bsky-block-follow-smoke.php
@@ -75,6 +81,7 @@ php_tests=(
   api/bin/notif-push-id-smoke.php
   api/bin/webpush-browser-subs-smoke.php
   api/bin/deprioritize-queue-smoke.php
+  api/bin/bg-saves-smoke.php
   api/bin/bsky-thread-fragment-smoke.php
   api/bin/bsky-observation-refresh-smoke.php
   api/bin/classic-profile-redirect-smoke.php
@@ -83,6 +90,7 @@ php_tests=(
   api/bin/pretty-profile-lock-release-smoke.php
   api/bin/shell-static-assets-smoke.php
   api/bin/vaak-status-permalink-smoke.php
+  api/bin/vaak-remote-profile-path-smoke.php
   api/bin/status-share-meta-smoke.php
   api/bin/profile-local-title-smoke.php
   api/bin/bsky-thread-no-federation-smoke.php
@@ -255,6 +263,7 @@ node_tests=(
   api/bin/home-feed-chip-regression.js
   api/bin/compose-quote-reset-regression.js
   api/bin/bsky-reply-no-mention-regression.js
+  api/bin/search-refresh-leave-regression.js
 )
 for test in "${node_tests[@]}"; do
   echo "==> ${test}"

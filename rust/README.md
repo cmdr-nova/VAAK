@@ -1,6 +1,6 @@
 # VAAK Rust workers (shadow + live cutover)
 
-Deployed release: [**alpha 0.106.0 · 2026-12-07**](https://github.com/cmdr-nova/VAAK/releases/tag/v0.106.0).
+Deployed release: [**alpha 0.114.0 · 2026-12-08**](https://github.com/cmdr-nova/VAAK/releases/tag/v0.114.0).
 
 Native Search rendering is enabled after separate user authorization and verified activation. The local 40-card handler took 0.718 seconds, but the complete native bridge request took 0.834 seconds versus PHP’s0.262 seconds; further optimization remains open. Search batches bind current source, follow, moderation and owner-action facts before rendering. PHP remains the collector and write owner; whole-batch fallback remains, and Library/profile/provider conversion and full-app parity are incomplete.
 
@@ -14,7 +14,7 @@ Native Search rendering is enabled after separate user authorization and verifie
 | `actor-warm --loop` | **LIVE** | Drains `vaak:queue:bsky_actor_warm` (Redis DB1); `getProfiles` → `bsky_actor_profiles` + flat DID Redis |
 | `ap-actor-warm --loop` | **LIVE** | Drains `vaak:queue:ap_actor_warm` (Redis DB1); spawns PHP signed AS2 fetch → `remote_actors` + flat AP Redis |
 | `timeline-fanout --loop` | **LIVE** | Drains `vaak:queue:timeline_fanout` (Redis DB1); ranked prepend + Home hydrate invalidate (0.6.73); PHP enqueue with in-process fallback |
-| `ml-train` | shadow | Nightly owner ranker (model v3: 14-day signal fade). Holds out recent positives, writes `ap_ml_shadow_scorecard` with a half-life sweep (7d, 14d, 30d, no fade), logs overlap@20. Does not change Home order (see `VAAK_HOME_SHADOW_ACTORS` to serve it). Timer: `deploy/vaak-ml-shadow.timer` (23:50 America/New_York). |
+| `ml-train` | shadow | Nightly per-account ranker (`--owner-id 0` = every active account with signals) (model v3: 14-day signal fade). Holds out recent positives, writes `ap_ml_shadow_scorecard` with a half-life sweep (7d, 14d, 30d, no fade), logs overlap@20. Does not change Home order (see `VAAK_HOME_SHADOW_ACTORS` to serve it). Timer: `deploy/vaak-ml-shadow.timer` (23:50 America/New_York). |
 | `ml-compare` | shadow | Reprint the scorecard without saving a model. Requires a trained Redis model. |
 | `notif-badge` / `ranked-newer` / … | shadow | Parity / soak helpers |
 | `serve` | shadow HTTP | Localhost `/shadow/*` + Mastodon-shaped `/api/v1/timelines/home` (hydrate Redis), `/api/v1/notifications` (Redis-read) |

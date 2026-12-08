@@ -766,8 +766,12 @@ while (count($sharedSeen) < 40) {
 $check($sharedSeen === $guestShared, 'public outbox walk skips private and local notes and keeps unlisted notes');
 $check(array_map(static fn(array $row): string => (string) $row['id'], ap_feed_public_rows($guest, 4)) === array_slice($guestShared, 0, 4), 'public RSS and Atom start at the newest shared note');
 $check(str_contains((string) file_get_contents($root . '/api/ap-feeds.php'), 'ap_outbox_shared_list_page'), 'RSS and Atom filter visibility in the query');
-$check(str_contains($user, 'ap_outbox_shared_list_page'), 'ActivityPub outbox pages the shared query');
-$check(str_contains((string) file_get_contents($root . '/api/ap-cmdr-nova.php'), 'ap_outbox_shared_list_page'), 'cmdr outbox pages the shared query');
+// Both actor routes build the outbox with ap_actor_collection_doc, which pages the shared query.
+$collectionSrc = (string) file_get_contents($root . '/api/ap-db.php');
+$collectionSrc = substr($collectionSrc, (int) strpos($collectionSrc, 'function ap_actor_collection_doc('), 3000);
+$check(str_contains($collectionSrc, 'ap_outbox_shared_list_page('), 'shared collection builder pages the shared query');
+$check(str_contains($user, 'ap_actor_collection_doc('), 'ActivityPub outbox pages the shared query');
+$check(str_contains((string) file_get_contents($root . '/api/ap-cmdr-nova.php'), 'ap_actor_collection_doc('), 'cmdr outbox pages the shared query');
 
 $guestBoosts = [];
 for ($i = 0; $i < 5; $i++) {

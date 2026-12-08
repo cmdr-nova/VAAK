@@ -312,6 +312,12 @@ if (preg_match('#^collections/(\d+)$#', $sub, $cm)) {
     exit;
 }
 
+// Replies collection of a public note (Mastodon thread backfill)
+if (preg_match('#^notes/([a-f0-9]+)/replies$#', $sub, $rm)) {
+    ap_public_doc_serve_note_replies($actorId . '/notes/' . $rm[1], $accept);
+    exit;
+}
+
 // Individual notes
 if (preg_match('#^(notes|creates)/([a-f0-9]+)$#', $sub, $nm)) {
     $kind = $nm[1];
@@ -384,6 +390,7 @@ if (preg_match('#^(notes|creates)/([a-f0-9]+)$#', $sub, $nm)) {
                     }
                 }
             }
+            $note = ap_note_with_interaction_counts($note);
             if (function_exists('ap_note_ensure_quote_policy')) {
                 $note = ap_note_ensure_quote_policy($note);
             }
@@ -424,7 +431,7 @@ if ($wantsAp) {
     if (ap_public_doc_respond_if_cached($actorCacheId, $accept)) {
         exit;
     }
-    $actor = ap_actor_as2_document($actorKey, $pem, false);
+    $actor = ap_actor_as2_document($actorKey, $pem);
     ap_public_doc_emit($actor, $accept, $actorCacheId, true);
     exit;
 }
@@ -487,74 +494,8 @@ function ap_user_json(array $doc, string $accept): void
 
 function ap_user_serve_collection_as2(string $actorKey, string $actorId, string $col, string $accept): void
 {
-    if ($col === 'outbox') {
-        $pageSize = 50;
-        $page = max(1, (int) ($_GET['page'] ?? 1));
-        $total = function_exists('ap_outbox_shared_count') ? ap_outbox_shared_count($actorKey) : 0;
-        $rows = function_exists('ap_outbox_shared_list_page')
-            ? ap_outbox_shared_list_page($actorKey, $pageSize, ($page - 1) * $pageSize)
-            : ap_outbox_list($pageSize, $actorKey);
-        $items = [];
-        foreach ($rows as $n) {
-            if (!function_exists('ap_outbox_shared_list_page')) {
-                $vis = (string) ($n['visibility'] ?? 'public');
-                if (function_exists('ap_visibility_in_ap_outbox') && !ap_visibility_in_ap_outbox($vis)) {
-                    continue;
-                }
-            }
-            $decoded = json_decode((string) ($n['raw_create_json'] ?? ''), true);
-            if (!is_array($decoded)) {
-                continue;
-            }
-            if (function_exists('ap_create_finalize')) {
-                $decoded = ap_create_finalize($decoded);
-            }
-            unset($decoded['@context']);
-            $items[] = $decoded;
-        }
-        $doc = [
-            '@context' => 'https://www.w3.org/ns/activitystreams',
-            'id' => $actorId . '/outbox' . ($page > 1 ? '?page=' . $page : ''),
-            'type' => $page > 1 ? 'OrderedCollectionPage' : 'OrderedCollection',
-            'totalItems' => $total > 0 ? $total : count($items),
-            'orderedItems' => $items,
-        ];
-        if ($page > 1) {
-            $doc['partOf'] = $actorId . '/outbox';
-            $doc['prev'] = $actorId . '/outbox' . ($page > 2 ? '?page=' . ($page - 1) : '');
-        }
-        if ($page * $pageSize < $total) {
-            $doc['next'] = $actorId . '/outbox?page=' . ($page + 1);
-        }
-    } elseif ($col === 'followers') {
-        $items = [];
-        foreach (ap_followers_list($actorId) as $r) {
-            if (!empty($r['actor_id'])) {
-                $items[] = $r['actor_id'];
-            }
-        }
-        $doc = [
-            '@context' => 'https://www.w3.org/ns/activitystreams',
-            'id' => $actorId . '/followers',
-            'type' => 'OrderedCollection',
-            'totalItems' => count($items),
-            'orderedItems' => $items,
-        ];
-    } else {
-        $items = [];
-        foreach (ap_following_list($actorId) as $r) {
-            if (!empty($r['actor_id'])) {
-                $items[] = $r['actor_id'];
-            }
-        }
-        $doc = [
-            '@context' => 'https://www.w3.org/ns/activitystreams',
-            'id' => $actorId . '/following',
-            'type' => 'OrderedCollection',
-            'totalItems' => count($items),
-            'orderedItems' => $items,
-        ];
-    }
+    $page = isset($_GET['page']) ? max(1, (int) $_GET['page']) : ($col === 'outbox' ? 1 : 0);
+    $doc = ap_actor_collection_doc($actorKey, $actorId, $col, $page);
     ap_user_json($doc, $accept);
 }
 

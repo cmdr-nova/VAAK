@@ -12,6 +12,86 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.114.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.114.0) - 2026-12-08
+
+### ✨ Features
+* Show remote posts as /vaak/@user@host/{id} by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/516
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.113.0...v0.114.0
+
+## [0.113.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.113.0) - 2026-12-08
+
+### ✨ Features
+* Show remote profiles as /vaak/@user@host by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/515
+* Live-update Notifications with new arrivals by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/514
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.112.0...v0.113.0
+
+## [0.112.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.112.0) - 2026-12-08
+
+### ✨ Features
+* Fill quoted author on boosted quote posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/510
+* Keep Home scroll in order instead of jumping months back by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/511
+* Run slow saves in the background with retries by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/513
+### ⚡ Performance
+* Paint cold Notifications pages natively instead of PHP by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/512
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.111.0...v0.112.0
+
+## [0.111.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.111.0) - 2026-12-08
+
+### ✨ Features
+* Federate poll tallies, serve replies, find Nostr names, more API routes by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/509
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.110.0...v0.111.0
+
+## [0.110.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.110.0) - 2026-12-08
+
+### ✨ Features
+* Close Mastodon gaps: delivery pooling, API routes, federation fixes by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/508
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.109.0...v0.110.0
+
+## [0.109.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.109.0) - 2026-12-08
+
+### ✨ Features
+* Make account-only behavior apply to every account by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/507
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.108.0...v0.109.0
+
+## [0.108.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.108.0) - 2026-12-08
+
+### ✨ Features
+* Show post actions on the parent post in feed threads by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/505
+* Keep your own posts out of Home ranking by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/506
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.107.0...v0.108.0
+
+## [0.107.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.107.0) - 2026-12-08
+
+### ✨ Features
+* Make the login page easier to read on phones and tidy its links by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/504
+### ⚡ Performance
+* Stop recompiling regexes per card and load Settings > Profile in parallel by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/503
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.106.2...v0.107.0
+
+## [0.106.2](https://github.com/cmdr-nova/VAAK/releases/tag/v0.106.2) - 2026-12-08
+
+### 🐛 Fixes
+* Fix emoji picker clipped in reply pop-out by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/502
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.106.1...v0.106.2
+
+## [0.106.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.106.1) - 2026-12-08
+
+### 🐛 Fixes
+* Keep a profile opened from Search from jumping back to Search by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/500
+### ⚡ Performance
+* Keep the session lock released so slow requests don't stall Settings/Admin loads by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/501
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.106.0...v0.106.1
+
 ## [0.106.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.106.0) - 2026-12-07
 
 ### ✨ Features

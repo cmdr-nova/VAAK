@@ -200,7 +200,52 @@
       try { if (fetchAbort) fetchAbort.abort(); } catch (e) {}
       fetchAbort = null;
       try { if (io) io.disconnect(); } catch (e) {}
+      try { if (liveAbort) liveAbort.abort(); } catch (e) {}
+      if (window.vaakNotifLiveRefresh === refreshNewest) window.vaakNotifLiveRefresh = null;
     };
+    // Live updates: the badge poll (or the nudge stream) reports a new unread
+    // notification while this page is open. Fetch the newest page and put the
+    // cards this column does not hold yet on top. That fetch also marks them read.
+    let liveBusy = false;
+    let liveAgain = false;
+    let liveAbort = null;
+    async function refreshNewest() {
+      if (!stillOnMentions() || initialPending) return;
+      if (liveBusy) { liveAgain = true; return; }
+      liveBusy = true;
+      try {
+        liveAbort = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const res = await fetch('?view=mentions&partial=1'
+          + '&notification_filter=' + encodeURIComponent(filter)
+          + '&limit=' + encodeURIComponent(String(limit)), {
+          credentials: 'same-origin',
+          headers: { 'Accept': 'text/html', 'X-Requested-With': 'XMLHttpRequest' },
+          cache: 'no-store',
+          signal: liveAbort ? liveAbort.signal : undefined
+        });
+        if (!res.ok || !stillOnMentions()) return;
+        const html = await res.text();
+        if (!stillOnMentions() || initialPending) return;
+        const root = scrollRootFor(feed);
+        const before = items.offsetHeight;
+        const added = vaakMergeNewNotifications(items, html);
+        if (!added) return;
+        // Keep the card under the reader's eyes still when they have scrolled down.
+        const top = root ? root.scrollTop : (window.scrollY || 0);
+        const grew = items.offsetHeight - before;
+        if (top > 40 && grew > 0) {
+          if (root) root.scrollTop = top + grew; else window.scrollTo(0, top + grew);
+        }
+        if (typeof window.novaEnhanceTweetFolds === 'function') window.novaEnhanceTweetFolds(items);
+      } catch (e) {
+        // A failed refresh leaves the column as it was; the next signal retries.
+      } finally {
+        liveAbort = null;
+        liveBusy = false;
+        if (liveAgain) { liveAgain = false; refreshNewest(); }
+      }
+    }
+    window.vaakNotifLiveRefresh = refreshNewest;
     async function loadInitial() {
       if (!initialPending || loading || aborted) {
         // A restored column already has its first page. Drop a fill that
@@ -313,6 +358,51 @@
     io.observe(sentinel);
   }
   window.bindNotifScroll = bindNotifScroll;
+
+  // Newer-than comparison on digit-only notification ids (snowflakes).
+  function notifIdNewer(a, b) {
+    const x = String(a || '').replace(/\D+/g, '');
+    const y = String(b || '').replace(/\D+/g, '');
+    if (x.length !== y.length) return x.length > y.length;
+    return x > y;
+  }
+  // Put cards from a fresh first page that are newer than everything in the
+  // column on top. A card that shares a like/boost group with one already
+  // shown replaces it (the stack grew). Returns how many cards were added.
+  function vaakMergeNewNotifications(items, html) {
+    if (!items || !String(html || '').trim()) return 0;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    const fresh = Array.from(tmp.children).filter((el) => el.matches && el.matches('article[data-notif-id]'));
+    if (!fresh.length) return 0;
+    const shown = Array.from(items.children).filter((el) => el.matches && el.matches('article[data-notif-id]'));
+    if (!shown.length) {
+      // Only an empty column ("No notifications yet.") is replaced whole. Cards
+      // without ids (older markup) are left alone rather than duplicated.
+      if (items.querySelector('article')) return 0;
+      items.innerHTML = '';
+      fresh.forEach((el) => items.appendChild(el));
+      return fresh.length;
+    }
+    let newest = '';
+    shown.forEach((el) => { if (!newest || notifIdNewer(el.dataset.notifId, newest)) newest = el.dataset.notifId; });
+    const add = fresh.filter((el) => notifIdNewer(el.dataset.notifId, newest));
+    if (!add.length) return 0;
+    add.forEach((el) => {
+      const group = el.dataset.notifGroup || '';
+      if (!group) return;
+      shown.forEach((old) => {
+        if (old.dataset.notifGroup === group && old.parentNode === items) items.removeChild(old);
+      });
+    });
+    const anchor = items.firstChild;
+    add.forEach((el) => items.insertBefore(el, anchor));
+    return add.length;
+  }
+  window.vaakMergeNewNotifications = vaakMergeNewNotifications;
+  window.addEventListener('vaak:notif-activity', () => {
+    if (typeof window.vaakNotifLiveRefresh === 'function') window.vaakNotifLiveRefresh();
+  });
   // Hard Mentions page paints an empty shell (data-initial-pending=1); fill async
   // the same way soft-nav does so Accept/Deny PRG returns stay fast.
   (function bootMentionsShell() {
@@ -476,9 +566,16 @@
     const explicitView = (url.searchParams.get('view') || '').replace(/[^a-z_]/g, '');
     if (explicitView && explicitView !== 'remote_profile') return null;
     const pathMatch = url.pathname.match(/^(?:\/vaak)?\/users\/([A-Za-z0-9_]+)\/?$/);
+    // /vaak/@user@host and /vaak/@handle: the server resolves the ref.
+    const refMatch = url.pathname.match(/^\/vaak\/@([A-Za-z0-9_.:@%-]+)\/?$/);
     let actor = '';
+    let ref = '';
     if (pathMatch) {
       actor = 'https://mkultra.monster/users/' + pathMatch[1];
+    } else if (refMatch) {
+      actor = (url.searchParams.get('actor') || '').replace(/\/$/, '');
+      if (!/^https:\/\/[^\s/?#]+\/.+/i.test(actor)) actor = '';
+      try { ref = decodeURIComponent(refMatch[1]); } catch (e) { return null; }
     } else if ((url.pathname === '/vaak' || url.pathname === '/vaak/' || url.pathname === '/vaak/index.php')
         && (url.searchParams.get('view') || '') === 'remote_profile') {
       actor = (url.searchParams.get('actor') || '').replace(/\/$/, '');
@@ -488,6 +585,7 @@
     }
     return {
       actor: actor,
+      ref: ref,
       tab: url.searchParams.get('tab') || '',
       from: url.searchParams.get('from') || '',
       post: url.searchParams.get('post') || '',
@@ -681,7 +779,7 @@
       stub.href = targetOrHref;
       target = profileTargetFromAnchor(stub);
     }
-    if (!target || !target.actor) {
+    if (!target || (!target.actor && !target.ref)) {
       if (typeof targetOrHref === 'string' && targetOrHref) window.location.assign(targetOrHref);
       return;
     }
@@ -699,6 +797,7 @@
     busy = true;
     window.__vaakNavigationPending = true;
     if (typeof window.vaakCloseMobileNav === 'function') window.vaakCloseMobileNav();
+    if (typeof window.vaakClosePostActionMenus === 'function') window.vaakClosePostActionMenus();
     if (typeof window.vaakShowLoading === 'function') window.vaakShowLoading('Loading…');
     stopProfileScroll();
     if (typeof window.vaakAbortNotifScroll === 'function') {
@@ -708,7 +807,9 @@
     if (typeof window.vaakStopStatusThread === 'function') window.vaakStopStatusThread();
     try { main.innerHTML = '<div class="vaak-soft-loading" role="status" aria-live="polite" aria-busy="true"></div>'; } catch (e) {}
     try {
-      let url = '?view=remote_profile&partial=1&shell=1&actor=' + encodeURIComponent(target.actor);
+      let url = '/vaak/?view=remote_profile&partial=1&shell=1' + (target.actor
+        ? '&actor=' + encodeURIComponent(target.actor)
+        : '&vaak_profile_ref=' + encodeURIComponent(target.ref));
       if (target.tab) url += '&tab=' + encodeURIComponent(target.tab);
       if (target.from) url += '&from=' + encodeURIComponent(target.from);
       if (target.post) url += '&post=' + encodeURIComponent(target.post);
@@ -763,8 +864,14 @@
       if (typeof window.vaakAdoptComposerAfterSoftNav === 'function') {
         try { window.vaakAdoptComposerAfterSoftNav(); } catch (e) {}
       }
-      if (push !== false && target.historyHref) {
-        history.pushState({ vaakSoft: 'remote_profile' }, '', target.historyHref);
+      // The shell names the profile's pretty path (/vaak/@user@host,
+      // /vaak/users/{key}); fall back to the link that was tapped.
+      const prettyHref = res.headers.get('X-VAAK-Profile-Href') || '';
+      const historyHref = /^\/vaak\/[^\s]*$/.test(prettyHref) ? prettyHref : target.historyHref;
+      if (push !== false && historyHref) {
+        history.pushState({ vaakSoft: 'remote_profile' }, '', historyHref);
+      } else if (push === false && prettyHref && historyHref !== (window.location.pathname + window.location.search)) {
+        try { history.replaceState(history.state, '', historyHref); } catch (e) {}
       }
       let booted = false;
       if (typeof window.vaakBootTimeline === 'function') {
@@ -934,11 +1041,25 @@
     return parked;
   }
 
-  function pushSoftHistory(view, filter, extra) {
+  // Short paths the server named for a post or a Bluesky feed, so a parked
+  // column restored later gets the same address without asking again.
+  const prettyHrefs = new Map();
+  function prettyKey(view, extra) {
+    if (view === 'status' && extra.object) return 'status:' + extra.object;
+    if (view === 'bluesky' && extra.feed) return 'bluesky:' + extra.feed;
+    return '';
+  }
+  function pushSoftHistory(view, filter, extra, prettyHref) {
     extra = extra && typeof extra === 'object' ? extra : {};
-    const href = (typeof window.vaakSoftViewHref === 'function')
-      ? window.vaakSoftViewHref(view, filter, extra)
-      : '/vaak/?view=' + encodeURIComponent(view);
+    // Short paths come from the shell (X-VAAK-Status-Href, X-VAAK-View-Href).
+    const key = prettyKey(view, extra);
+    if (prettyHref && key) prettyHrefs.set(key, prettyHref);
+    else if (!prettyHref && key) prettyHref = prettyHrefs.get(key) || '';
+    const href = (prettyHref && /^\/vaak\/(?:@|feed\/@|list\/@)[^\s]*$/.test(prettyHref))
+      ? prettyHref
+      : (typeof window.vaakSoftViewHref === 'function')
+        ? window.vaakSoftViewHref(view, filter, extra)
+        : '/vaak/?view=' + encodeURIComponent(view);
     history.pushState({ vaakSoft: view, filter: filter || '', extra: extra }, '', href);
   }
 
@@ -1038,6 +1159,7 @@
       return;
     }
     if (typeof window.vaakCloseMobileNav === 'function') window.vaakCloseMobileNav();
+    if (typeof window.vaakClosePostActionMenus === 'function') window.vaakClosePostActionMenus();
 
     // Home ↔ Notifications (and the other parked columns) reuse the nodes
     // already on screen, including scroll position and the new-posts pill.
@@ -1237,7 +1359,11 @@
       const feedEl = main.querySelector('.feed');
       if (feedEl) { try { feedEl.scrollTop = 0; } catch (e) {} }
       updateChrome(view);
-      if (push !== false) pushSoftHistory(view, filter, extra);
+      if (push !== false) {
+        pushSoftHistory(view, filter, extra, view === 'status'
+          ? (res.headers.get('X-VAAK-Status-Href') || '')
+          : view === 'bluesky' ? (res.headers.get('X-VAAK-View-Href') || '') : '');
+      }
       if (typeof window.novaEnhanceTweetFolds === 'function') {
         const foldRoot = document.getElementById('timeline-items') || main.querySelector('.feed');
         if (foldRoot) window.novaEnhanceTweetFolds(foldRoot);
@@ -1383,6 +1509,21 @@
         return;
       }
       softNavProfile(u.href, false);
+      return;
+    }
+    if (/^\/vaak\/(?:feed|list)\/@[^/]+\/[^/]+\/?$/.test(u.pathname)) {
+      const fs = history.state && history.state.extra;
+      if (fs && fs.feed && history.state.vaakSoft === 'bluesky') softNavTo('bluesky', false, '', fs);
+      else window.location.reload();
+      return;
+    }
+    if (typeof window.vaakRemoteShortStatusPath === 'function' && window.vaakRemoteShortStatusPath(u)) {
+      const st = history.state && history.state.extra;
+      if (st && st.object && history.state.vaakSoft === 'status') {
+        softNavTo('status', false, '', st);
+      } else {
+        window.location.reload();
+      }
       return;
     }
     const shortStatus = typeof window.vaakShortStatusTarget === 'function' ? window.vaakShortStatusTarget(u) : null;
