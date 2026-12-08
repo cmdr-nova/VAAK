@@ -1267,6 +1267,27 @@ $vaakAdminOnlyActions = [
         $view = 'remote_profile';
         $_GET['actor'] = $target;
         $_GET['from'] = (string) ($_POST['return_from'] ?? 'home');
+    } elseif ($action === 'ask_settings_save') {
+        $view = 'asks';
+        $askSaved = ap_ask_allow_from_save((int) $vaakOwnerId, (string) ($_POST['allow_from'] ?? ''));
+        if (empty($askSaved['ok'])) {
+            $error = (string) ($askSaved['error'] ?? 'Could not save your Ask settings.');
+        } else {
+            $notice = 'Ask settings saved.';
+            if (!empty($askSaved['changed'])) {
+                // Remote Wafrn servers learn the new rule from a fresh actor
+                // document (ActivityPub) and the askSettings record (Bluesky).
+                if (function_exists('ap_public_doc_invalidate_actor')) ap_public_doc_invalidate_actor($vaakActorKey);
+                if (!defined('AP_INBOX_LIB_ONLY')) define('AP_INBOX_LIB_ONLY', true);
+                require_once __DIR__ . '/ap-inbox.php';
+                if (function_exists('ap_publish_profile_update')) ap_publish_profile_update($vaakActorKey, true);
+            }
+            $askBsky = ap_ask_bsky_settings_sync((int) $vaakOwnerId);
+            if (empty($askBsky['ok'])) {
+                $notice .= ' Bluesky did not take the change yet; it will be retried on your next save.';
+                error_log('[ap-admin] ask settings bsky sync: ' . (string) ($askBsky['error'] ?? ''));
+            }
+        }
     } elseif ($action === 'ask_ignore') {
         $askId = (int) ($_POST['ask_id'] ?? 0);
         $view = 'asks';
@@ -1304,10 +1325,13 @@ $vaakAdminOnlyActions = [
                     // address the original asker for prompt delivery.
                     if (!defined('AP_INBOX_LIB_ONLY')) define('AP_INBOX_LIB_ONLY', true);
                     require_once __DIR__ . '/ap-inbox.php';
+                    // Bluesky asks have no ActivityPub actor to address;
+                    // the Bluesky mirror links the answer through askUri.
+                    $askIsBsky = trim((string) ($askRow['bsky_uri'] ?? '')) !== '';
                     $posted = ap_local_post_reply(
                         $answer,
                         (string) ($askRow['ask_id'] ?? ''),
-                        (string) ($askRow['asker_actor'] ?? ''),
+                        $askIsBsky ? null : (string) ($askRow['asker_actor'] ?? ''),
                         '', false, null, [], 'public', null
                     );
                     if (!empty($posted['ok'])) {
@@ -2806,6 +2830,12 @@ $vaakAdminOnlyActions = [
                     ? ap_publish_profile_update($vaakActorKey, true)
                     : ap_cmdr_publish_profile_update($vaakActorKey);
                 $notice = 'Profile saved.';
+                // Turning Asks on or off adds or removes the Bluesky
+                // askSettings record (no write when nothing changed).
+                if (function_exists('ap_ask_bsky_settings_sync')) {
+                    $askBskySync = ap_ask_bsky_settings_sync((int) $vaakOwnerId);
+                    if (empty($askBskySync['ok'])) error_log('[ap-admin] ask settings bsky sync: ' . (string) ($askBskySync['error'] ?? ''));
+                }
                 if (!empty($_POST['vanity_verified'])) {
                     $notice .= ' Vanity verified ✓ enabled.';
                 }
@@ -32250,12 +32280,25 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           $st->execute([$vaakOwnerId, $vaakActorId]);
           $askRows = $st->fetchAll() ?: [];
         } catch (Throwable $e) {} ?>
-        <h2 style="font-size:1.05rem;margin:0 0 .5rem">Asks</h2><p class="meta">Wafrn-compatible questions received by this account. They are private until you answer them in a post.</p>
+        <h2 style="font-size:1.05rem;margin:0 0 .5rem">Asks</h2><p class="meta">Wafrn-compatible questions received by this account, from the fediverse and from Bluesky. They are private until you answer them in a post.</p>
+        <?php $askAllowNow = ap_ask_allow_from((int) $vaakOwnerId); ?>
+        <form class="composer ask-settings" method="post" action="?view=asks" style="margin:.6rem 0 1rem">
+          <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+          <input type="hidden" name="action" value="ask_settings_save">
+          <label for="ask-allow-from" style="font-weight:600">Who can send you Asks</label>
+          <select id="ask-allow-from" name="allow_from" style="max-width:100%">
+            <?php foreach (['anyone' => 'Anyone signed in', 'following' => 'People I follow', 'followers' => 'People who follow me', 'mutuals' => 'Mutuals only'] as $askAllowValue => $askAllowLabel): ?>
+              <option value="<?= h($askAllowValue) ?>" <?= $askAllowNow === $askAllowValue ? 'selected' : '' ?>><?= h($askAllowLabel) ?></option>
+            <?php endforeach; ?>
+          </select>
+          <div class="composer-actions"><span class="meta">Shared with Wafrn and Bluesky so they only offer Asks to people you allow. Asks can be turned off in Settings &gt; Profile.</span><button class="btn btn-primary" type="submit">Save</button></div>
+        </form>
         <?php if (!$askRows): ?><?= admin_mascot_empty('No Asks yet.') ?><?php endif; ?>
         <div class="asks-list">
         <?php foreach ($askRows as $ask): ?>
           <article class="tweet">
-            <div class="meta">From <?= h((string) ($ask['asker_actor'] ?? 'anonymous')) ?> · <?= h((string) ($ask['created_at'] ?? '')) ?><?= !empty($ask['answered']) ? ' · answered' : '' ?></div>
+            <?php $askWho = ap_ask_actor_identity((string) ($ask['asker_actor'] ?? '')); ?>
+            <div class="meta">From <?= h(trim((string) ($askWho['display_name'] ?? '') . ' ' . (string) ($askWho['handle'] ?? '')) ?: (string) ($ask['asker_actor'] ?? 'anonymous')) ?><?= trim((string) ($ask['bsky_uri'] ?? '')) !== '' ? ' · via Bluesky' : '' ?> · <?= h((string) ($ask['created_at'] ?? '')) ?><?= !empty($ask['answered']) ? ' · answered' : '' ?></div>
             <div class="body" style="margin-top:.45rem;white-space:pre-wrap"><?= h((string) ($ask['question'] ?? '')) ?></div>
             <?php if (empty($ask['answered'])): ?>
               <form class="composer" method="post" action="?view=asks" style="margin-top:.75rem">

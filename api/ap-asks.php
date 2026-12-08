@@ -29,7 +29,24 @@ function ap_asks_migrate(): void
                 ap_db()->exec('ALTER TABLE ap_asks ADD COLUMN answer_note_id TEXT');
             }
         } catch (Throwable $e) { /* already exists */ }
+        // Asks that arrive as Bluesky net.wafrn.feed.ask records keep their
+        // AT-URI here so a delete or an answer can find them again.
+        try {
+            if (!ap_column_exists(ap_db(), 'ap_asks', 'bsky_uri')) {
+                ap_db()->exec('ALTER TABLE ap_asks ADD COLUMN bsky_uri TEXT');
+            }
+        } catch (Throwable $e) { /* already exists */ }
         ap_db()->exec('CREATE INDEX IF NOT EXISTS idx_ap_asks_owner ON ap_asks(owner_user_id, answered, created_at DESC)');
+        ap_db()->exec('CREATE INDEX IF NOT EXISTS idx_ap_asks_bsky_uri ON ap_asks(bsky_uri)');
+        // Who may ask each account (Wafrn's wafrn.public.allowAsksFrom).
+        // bsky_synced is the value last written to the account's Bluesky
+        // net.wafrn.feed.askSettings record ('off' when the record was removed).
+        ap_db()->exec("CREATE TABLE IF NOT EXISTS ap_ask_settings (
+            owner_user_id INTEGER PRIMARY KEY,
+            allow_from TEXT NOT NULL DEFAULT 'anyone',
+            bsky_synced TEXT,
+            updated_at TEXT NOT NULL
+        )");
         ap_db()->exec("CREATE TABLE IF NOT EXISTS ap_wafrn_friend_servers (
             host TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
             note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -113,6 +130,20 @@ function ap_ask_actor_identity(string $actor): array
             'display_name' => trim((string) (($profile['name'] ?? '') ?: ($key !== '' ? $key : 'Local user'))),
             'handle' => $key !== '' ? '@' . $key . '@mkultra.monster' : '',
             'avatar' => $avatar,
+        ];
+    }
+    // Bluesky askers (net.wafrn.feed.ask) are stored as bsky.app profile
+    // URLs. Read the cached Bluesky profile; an ActivityPub lookup of a
+    // bsky.app URL would only produce a DID-shaped placeholder.
+    if (preg_match('~^https://bsky\.app/profile/(did:[a-z]+:[A-Za-z0-9._:%-]+)$~', $actor, $bm)) {
+        $cached = function_exists('ap_bsky_actor_profile_cache_get') ? ap_bsky_actor_profile_cache_get($bm[1]) : null;
+        $bp = is_array($cached['profile'] ?? null) ? $cached['profile'] : [];
+        $bHandle = trim((string) ($bp['handle'] ?? ''));
+        $bAvatar = (string) ($bp['avatar'] ?? '');
+        return [
+            'display_name' => trim((string) (($bp['displayName'] ?? '') ?: ($bHandle !== '' ? $bHandle : 'Bluesky user'))),
+            'handle' => $bHandle !== '' ? '@' . $bHandle : '',
+            'avatar' => str_starts_with($bAvatar, 'https://') ? $bAvatar : $fallback,
         ];
     }
     $label = function_exists('ap_remote_actor_label')
@@ -435,6 +466,296 @@ function ap_wafrn_ask_level_from_actor(array $doc): int
     return in_array($v, [1, 2], true) ? $v : 0;
 }
 
+/*
+ * Ask authorization (Wafrn 2026.11 "asks rework").
+ *
+ * Wafrn now lets each account choose who may ask it: anyone, people it
+ * follows ("following"), people who follow it ("followers") or mutuals.
+ * The choice travels in two places, and VAAK reads and writes both:
+ *  - ActivityPub: the actor document's _wafrn_allowAsksFrom, next to the
+ *    _wafrn_asks level marker.
+ *  - Bluesky: a net.wafrn.feed.askSettings record with rkey "self" whose
+ *    "allow" field holds the same value. Bluesky asks themselves are
+ *    net.wafrn.feed.ask records ({subject, question}) in the asker's repo,
+ *    and the answer post carries askUri pointing back at that record.
+ * Anything other than "anyone" needs a signed-in asker, so it also rules out
+ * anonymous asks. A value VAAK does not know is read as "mutuals", the
+ * strictest choice, as Wafrn does.
+ */
+
+/** @return list<string> */
+function ap_ask_allow_values(): array
+{
+    return ['anyone', 'following', 'followers', 'mutuals'];
+}
+
+function ap_ask_normalize_allow(mixed $value): string
+{
+    $value = is_string($value) ? strtolower(trim($value)) : '';
+    if ($value === '') return 'anyone';
+    return in_array($value, ap_ask_allow_values(), true) ? $value : 'mutuals';
+}
+
+/** Who may ask this account. Defaults to anyone, like Wafrn. */
+function ap_ask_allow_from(int $ownerUserId): string
+{
+    if ($ownerUserId < 1) return 'anyone';
+    ap_asks_migrate();
+    try {
+        $st = ap_db()->prepare('SELECT allow_from FROM ap_ask_settings WHERE owner_user_id = ?');
+        $st->execute([$ownerUserId]);
+        $value = $st->fetchColumn();
+        return ap_ask_normalize_allow(is_string($value) ? $value : '');
+    } catch (Throwable $e) {
+        return 'anyone';
+    }
+}
+
+/** Save who may ask this account. @return array{ok:bool,allow:string,changed:bool,error?:string} */
+function ap_ask_allow_from_save(int $ownerUserId, string $allow): array
+{
+    $allow = strtolower(trim($allow));
+    if ($ownerUserId < 1 || !in_array($allow, ap_ask_allow_values(), true)) {
+        return ['ok' => false, 'allow' => 'anyone', 'changed' => false, 'error' => 'Pick who can send you Asks.'];
+    }
+    $before = ap_ask_allow_from($ownerUserId);
+    try {
+        ap_db()->prepare(
+            'INSERT INTO ap_ask_settings (owner_user_id, allow_from, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(owner_user_id) DO UPDATE SET allow_from = excluded.allow_from, updated_at = excluded.updated_at'
+        )->execute([$ownerUserId, $allow, ap_db_now()]);
+    } catch (Throwable $e) {
+        error_log('[asks] allow save: ' . $e->getMessage());
+        return ['ok' => false, 'allow' => $before, 'changed' => false, 'error' => 'Could not save your Ask settings right now.'];
+    }
+    return ['ok' => true, 'allow' => $allow, 'changed' => $before !== $allow];
+}
+
+/**
+ * The rule itself. $askerFollowsAsked / $askedFollowsAsker are accepted
+ * follows only. An anonymous asker passes only "anyone".
+ */
+function ap_ask_allow_permits(string $allow, bool $askerFollowsAsked, bool $askedFollowsAsker, bool $signedIn = true): bool
+{
+    $allow = ap_ask_normalize_allow($allow);
+    if ($allow === 'anyone') return true;
+    if (!$signedIn) return false;
+    return match ($allow) {
+        'following' => $askedFollowsAsker,
+        'followers' => $askerFollowsAsked,
+        default => $askerFollowsAsked && $askedFollowsAsker,
+    };
+}
+
+/** Short sentence for the UI, e.g. "Only people @x follows can ask." */
+function ap_ask_allow_sentence(string $allow, string $who): string
+{
+    return match (ap_ask_normalize_allow($allow)) {
+        'following' => 'Only people ' . $who . ' follows can send Asks.',
+        'followers' => 'Only people who follow ' . $who . ' can send Asks.',
+        'mutuals' => 'Only mutuals of ' . $who . ' can send Asks.',
+        default => 'Anyone signed in can send Asks.',
+    };
+}
+
+/**
+ * Accepted ActivityPub follow edges between a local account and another
+ * actor (remote or local).
+ *
+ * @return array{0:bool,1:bool} [other follows local, local follows other]
+ */
+function ap_ask_ap_follow_edges(string $localActor, string $otherActor): array
+{
+    $localActor = rtrim(trim($localActor), '/');
+    $otherActor = rtrim(trim($otherActor), '/');
+    if ($localActor === '' || $otherActor === '') return [false, false];
+    $followsLocal = false;
+    $localFollows = false;
+    try {
+        $st = ap_db()->prepare('SELECT 1 FROM followers WHERE owner_actor_id = ? AND (actor_id = ? OR actor_id = ?) LIMIT 1');
+        $st->execute([$localActor, $otherActor, $otherActor . '/']);
+        $followsLocal = $st->fetchColumn() !== false;
+    } catch (Throwable $e) { /* no follower rows */ }
+    try {
+        $hasState = function_exists('ap_following_has_state') ? ap_following_has_state(ap_db()) : false;
+        $st = ap_db()->prepare('SELECT ' . ($hasState ? 'follow_state' : "'accepted'") . ' FROM following WHERE owner_actor_id = ? AND (actor_id = ? OR actor_id = ?) LIMIT 1');
+        $st->execute([$localActor, $otherActor, $otherActor . '/']);
+        $state = $st->fetchColumn();
+        // Rows from before follow_state was tracked read 'unknown'; treat
+        // them as the accepted follows they almost always are.
+        $localFollows = $state !== false && !in_array(strtolower((string) $state), ['pending', 'rejected'], true);
+    } catch (Throwable $e) { /* no following rows */ }
+    return [$followsLocal, $localFollows];
+}
+
+/**
+ * Bluesky follow edges between a local account (its synced Bluesky graph)
+ * and a DID.
+ *
+ * @return array{0:bool,1:bool} [DID follows local, local follows DID]
+ */
+function ap_ask_bsky_follow_edges(int $ownerUserId, string $did): array
+{
+    if ($ownerUserId < 1 || !str_starts_with($did, 'did:') || !function_exists('ap_bsky_graph_sync_get')) {
+        return [false, false];
+    }
+    return [
+        is_array(ap_bsky_graph_sync_get($ownerUserId, 'follower', $did)),
+        is_array(ap_bsky_graph_sync_get($ownerUserId, 'follow', $did)),
+    ];
+}
+
+/** Whether a local account takes Asks at all (Settings > Profile). */
+function ap_ask_owner_accepts_asks(string $actorKey): bool
+{
+    if ($actorKey === '' || !function_exists('ap_profile_get')) return true;
+    $profile = ap_profile_get($actorKey);
+    return !array_key_exists('asks_enabled', $profile) || !empty($profile['asks_enabled']);
+}
+
+function ap_wafrn_ask_allow_from_actor(array $doc): string
+{
+    return ap_ask_normalize_allow($doc['_wafrn_allowAsksFrom'] ?? '');
+}
+
+/**
+ * Keep the account's Bluesky net.wafrn.feed.askSettings record in step with
+ * its Ask settings, so Wafrn (and anything else reading the record) knows
+ * whether and from whom this account takes Asks on Bluesky. Writes only
+ * when the wanted state differs from the last one written.
+ *
+ * @return array{ok:bool,skipped?:bool,state?:string,error?:string}
+ */
+function ap_ask_bsky_settings_sync(int $ownerUserId, bool $force = false): array
+{
+    if ($ownerUserId < 1 || !function_exists('ap_bsky_session_row') || !function_exists('ap_bsky_xrpc')) {
+        return ['ok' => true, 'skipped' => true];
+    }
+    $session = ap_bsky_session_row($ownerUserId);
+    if ($session === null) return ['ok' => true, 'skipped' => true];
+    ap_asks_migrate();
+    $actorKey = '';
+    try {
+        $st = ap_db()->prepare('SELECT actor_key FROM ap_users WHERE id = ?');
+        $st->execute([$ownerUserId]);
+        $actorKey = (string) ($st->fetchColumn() ?: '');
+    } catch (Throwable $e) { /* keep default */ }
+    $wanted = ap_ask_owner_accepts_asks($actorKey) ? ap_ask_allow_from($ownerUserId) : 'off';
+    $synced = null;
+    try {
+        $st = ap_db()->prepare('SELECT bsky_synced FROM ap_ask_settings WHERE owner_user_id = ?');
+        $st->execute([$ownerUserId]);
+        $v = $st->fetchColumn();
+        $synced = is_string($v) ? $v : null;
+    } catch (Throwable $e) { /* write it */ }
+    if (!$force && $synced === $wanted) return ['ok' => true, 'skipped' => true, 'state' => $wanted];
+
+    $tok = ap_bsky_access_token($ownerUserId, false);
+    if (empty($tok['ok'])) $tok = ap_bsky_access_token($ownerUserId, true);
+    if (empty($tok['ok'])) return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'No Bluesky session')];
+    $pds = rtrim((string) ($session['pds_host'] ?? AP_BSKY_DEFAULT_PDS), '/');
+    $did = (string) ($session['did'] ?? '');
+    if (!str_starts_with($did, 'did:')) return ['ok' => false, 'error' => 'No Bluesky DID'];
+    $collection = 'net.wafrn.feed.askSettings';
+    if ($wanted === 'off') {
+        $endpoint = 'com.atproto.repo.deleteRecord';
+        $body = ['repo' => $did, 'collection' => $collection, 'rkey' => 'self'];
+    } else {
+        $endpoint = 'com.atproto.repo.putRecord';
+        $body = ['repo' => $did, 'collection' => $collection, 'rkey' => 'self', 'record' => [
+            '$type' => $collection,
+            'allow' => $wanted,
+            'createdAt' => gmdate('Y-m-d\TH:i:s.000\Z'),
+        ]];
+    }
+    $res = ap_bsky_xrpc($pds, $endpoint, 'POST', null, $body, (string) $tok['access'], 8);
+    if (empty($res['ok']) && (int) ($res['status'] ?? 0) === 401) {
+        $tok = ap_bsky_access_token($ownerUserId, true);
+        if (!empty($tok['ok'])) $res = ap_bsky_xrpc($pds, $endpoint, 'POST', null, $body, (string) $tok['access'], 8);
+    }
+    if (empty($res['ok'])) return ['ok' => false, 'error' => (string) ($res['error'] ?? 'Bluesky write failed')];
+    try {
+        ap_db()->prepare(
+            "INSERT INTO ap_ask_settings (owner_user_id, allow_from, bsky_synced, updated_at) VALUES (?, 'anyone', ?, ?)
+             ON CONFLICT(owner_user_id) DO UPDATE SET bsky_synced = excluded.bsky_synced"
+        )->execute([$ownerUserId, $wanted, ap_db_now()]);
+    } catch (Throwable $e) { /* next save retries */ }
+    return ['ok' => true, 'state' => $wanted];
+}
+
+/** "did:plc:x" or "at://did:plc:x" → the DID, as Wafrn's parseAskSubjectDid. */
+function ap_ask_parse_subject_did(mixed $subject): ?string
+{
+    if (!is_string($subject)) return null;
+    $did = rtrim(preg_replace('~^at://~', '', trim($subject)) ?? '', '/');
+    return preg_match('/^did:[a-z]+:[a-zA-Z0-9._:%-]+$/', $did) ? $did : null;
+}
+
+/**
+ * Take a net.wafrn.feed.ask commit from Jetstream. A create addressed to a
+ * VAAK account's Bluesky DID becomes an Ask in that account's inbox when the
+ * account's Ask settings allow the asker; a delete removes the Ask while it
+ * is still unanswered.
+ *
+ * @return array{ok:bool,ignored?:bool,stored?:int,removed?:int,error?:string}
+ */
+function ap_ask_bsky_ingest_commit(string $repoDid, string $action, string $rkey, array $record): array
+{
+    if (!str_starts_with($repoDid, 'did:') || $rkey === '' || !preg_match('/^[A-Za-z0-9._~:-]{1,512}$/', $rkey)) {
+        return ['ok' => false, 'ignored' => true];
+    }
+    ap_asks_migrate();
+    $uri = 'at://' . $repoDid . '/net.wafrn.feed.ask/' . $rkey;
+    if ($action === 'delete') {
+        try {
+            $st = ap_db()->prepare('DELETE FROM ap_asks WHERE bsky_uri = ? AND answered = 0');
+            $st->execute([$uri]);
+            return ['ok' => true, 'removed' => $st->rowCount()];
+        } catch (Throwable $e) {
+            return ['ok' => false, 'error' => $e->getMessage()];
+        }
+    }
+    if ($action !== 'create') return ['ok' => true, 'ignored' => true];
+    $subjectDid = ap_ask_parse_subject_did($record['subject'] ?? null);
+    $question = is_string($record['question'] ?? null) ? $record['question'] : '';
+    $question = trim(html_entity_decode(strip_tags(mb_substr($question, 0, 10240)), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    if ($subjectDid === null || $subjectDid === $repoDid || $question === '') {
+        return ['ok' => true, 'ignored' => true];
+    }
+    $owners = function_exists('ap_bsky_jetstream_own_session_owners') ? ap_bsky_jetstream_own_session_owners($subjectDid) : [];
+    if ($owners === []) return ['ok' => true, 'ignored' => true];
+    // An account asking itself through a second connection is still itself.
+    $askerOwners = function_exists('ap_bsky_jetstream_own_session_owners') ? ap_bsky_jetstream_own_session_owners($repoDid) : [];
+    $askerActor = 'https://bsky.app/profile/' . $repoDid;
+    if (function_exists('ap_is_blocked_actor') && ap_is_blocked_actor($askerActor)) {
+        return ['ok' => true, 'ignored' => true];
+    }
+    $stored = 0;
+    foreach ($owners as $owner) {
+        $owner = (int) $owner;
+        if ($owner < 1 || in_array($owner, $askerOwners, true)) continue;
+        $ownerActor = rtrim(ap_db_owner_actor_id_for_user_id($owner), '/');
+        $local = ap_local_user_by_actor_id($ownerActor);
+        if (!is_array($local) || !ap_ask_owner_accepts_asks((string) ($local['actor_key'] ?? ''))) continue;
+        if (function_exists('ap_bsky_hide_did_set') && !empty(ap_bsky_hide_did_set($owner)[$repoDid])) continue;
+        if (function_exists('ap_bsky_graph_sync_get') && is_array(ap_bsky_graph_sync_get($owner, 'block', $repoDid))) continue;
+        if (function_exists('ap_user_block_find') && ap_user_block_find($askerActor, null, $owner) !== null) continue;
+        [$askerFollows, $ownerFollows] = ap_ask_bsky_follow_edges($owner, $repoDid);
+        if (!ap_ask_allow_permits(ap_ask_allow_from($owner), $askerFollows, $ownerFollows)) continue;
+        $askId = 'https://mkultra.monster/received-asks/bsky/' . substr(hash('sha256', $owner . '|' . $uri), 0, 32);
+        $now = ap_db_now();
+        $st = ap_db()->prepare('INSERT INTO ap_asks (ask_id,question,asker_actor,asked_actor,owner_user_id,ap_object,bsky_uri,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(ask_id) DO NOTHING');
+        $st->execute([$askId, $question, $askerActor, $ownerActor, $owner,
+            json_encode(['uri' => $uri, 'record' => $record], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $uri, $now, $now]);
+        $stored += $st->rowCount();
+        if ($st->rowCount() > 0 && function_exists('ap_bsky_actor_refresh_enqueue')) {
+            // Warm the asker's name and avatar for the Asks list.
+            ap_bsky_actor_refresh_enqueue($owner, $repoDid, true);
+        }
+    }
+    return ['ok' => true, 'stored' => $stored];
+}
+
 /**
  * Fetch a Wafrn actor, tolerating the common /users/name form used by
  * Mastodon-style search results. Wafrn's canonical actor path is
@@ -523,6 +844,16 @@ function ap_ask_store_inbound(array $activity, int $ownerUserId, string $ownerAc
         if (array_key_exists('asks_enabled', $profile) && empty($profile['asks_enabled'])) return false;
     }
     if (function_exists('ap_is_blocked_actor') && ap_is_blocked_actor($actor)) return false;
+    $actor = rtrim($actor, '/');
+    if (strcasecmp($actor, rtrim($target, '/')) === 0) return false;
+    if (function_exists('ap_user_block_find') && ap_user_block_find($actor, null, $ownerUserId) !== null) return false;
+    // The account's "who can ask me" choice, as Wafrn's userAllowsAskFrom.
+    // The HTTP signature already binds $actor to the sender.
+    $allow = ap_ask_allow_from($ownerUserId);
+    if ($allow !== 'anyone') {
+        [$askerFollows, $ownerFollows] = ap_ask_ap_follow_edges($target, $actor);
+        if (!ap_ask_allow_permits($allow, $askerFollows, $ownerFollows)) return false;
+    }
     $now = ap_db_now();
     $st = ap_db()->prepare('INSERT INTO ap_asks (ask_id,question,asker_actor,asked_actor,owner_user_id,ap_object,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(ask_id) DO NOTHING');
     $st->execute([$askId, mb_substr($question, 0, 10240), $actor, $target, $ownerUserId, json_encode($activity, JSON_UNESCAPED_SLASHES), $now, $now]);
@@ -544,6 +875,17 @@ function ap_ask_send(string $targetActor, string $question, int $ownerUserId): a
     if ($inbox === '') return ['ok'=>false,'error'=>'That profile has no reachable inbox.'];
     $owner = ap_db_owner_actor_id_for_user_id($ownerUserId);
     $actor = rtrim($owner, '/');
+    if (strcasecmp($actor, rtrim($targetActor, '/')) === 0) return ['ok'=>false,'error'=>'You cannot Ask yourself.'];
+    // Wafrn drops an Ask its recipient does not allow without telling the
+    // sender, so check the recipient's published rule first and say why.
+    $allow = ap_wafrn_ask_allow_from_actor($doc);
+    if ($allow !== 'anyone') {
+        [$theyFollowUs, $weFollowThem] = ap_ask_ap_follow_edges($actor, $targetActor);
+        if (!ap_ask_allow_permits($allow, $weFollowThem, $theyFollowUs)) {
+            $who = function_exists('actor_handle') ? (string) actor_handle($targetActor) : 'this account';
+            return ['ok'=>false,'error'=>ap_ask_allow_sentence($allow, $who)];
+        }
+    }
     $id = 'https://mkultra.monster/fediverse/asks/' . bin2hex(random_bytes(12));
     // VAAK never sends anonymous Asks: the authenticated local actor is always
     // included, regardless of the recipient's Wafrn level marker.

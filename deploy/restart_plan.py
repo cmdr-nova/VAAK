@@ -18,6 +18,7 @@ JETSTREAM_PATHS = frozenset(
         "deploy/wafrn-friend-hosts.txt",
         "deploy/ap-bsky-jetstream.service",
         "deploy/ap-bsky-jetstream@.service",
+        "deploy/ap-bsky-jetstream-asks.service",
         "deploy/ap-bsky-jetstream-wanted.service",
         "deploy/ap-bsky-jetstream-worker.service",
     }

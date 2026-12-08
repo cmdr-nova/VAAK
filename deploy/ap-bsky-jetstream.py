@@ -46,10 +46,19 @@ DID_RE = re.compile(r"^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$")
 HELLO_FAILURE_LIMIT = 3
 SHARD_INDEX = max(0, int(os.environ.get("VAAK_JETSTREAM_SHARD_INDEX", "0")))
 SHARD_COUNT = max(1, int(os.environ.get("VAAK_JETSTREAM_SHARD_COUNT", "1")))
-COLLECTIONS = [
+DEFAULT_COLLECTIONS = [
     "app.bsky.feed.post",
     "app.bsky.feed.repost",
 ]
+# The Ask stream (ap-bsky-jetstream-asks.service) sets
+# VAAK_JETSTREAM_COLLECTIONS=net.wafrn.feed.ask and VAAK_JETSTREAM_ALL_DIDS=1:
+# an Ask is written to the asker's repo, and the asker can be anyone, so that
+# stream takes the collection from every DID and PHP keeps only Asks
+# addressed to a VAAK account. The collection is tiny network-wide.
+COLLECTIONS = [
+    c.strip() for c in os.environ.get("VAAK_JETSTREAM_COLLECTIONS", "").split(",") if c.strip()
+] or DEFAULT_COLLECTIONS
+ALL_DIDS = os.environ.get("VAAK_JETSTREAM_ALL_DIDS", "") == "1"
 
 
 def wanted_dids():
@@ -76,6 +85,8 @@ def persist_cursor(value):
 
 
 def selected_dids():
+    if ALL_DIDS:
+        return []
     dids = wanted_dids()
     return dids[SHARD_INDEX::SHARD_COUNT]
 
@@ -201,7 +212,7 @@ def spool(ws, dids, progress):
                 last_event = time.monotonic()
                 progress["received"] = True
                 event = json.loads(raw)
-                if isinstance(event, dict) and event.get("kind") == "commit" and event.get("did") in wanted:
+                if isinstance(event, dict) and event.get("kind") == "commit" and (ALL_DIDS or event.get("did") in wanted):
                     line = json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n"
                     segment.write(line)
                     if event.get("time_us") is not None:
@@ -209,7 +220,7 @@ def spool(ws, dids, progress):
             if segment.due():
                 segment.close()
             now = time.monotonic()
-            if now - last_wanted_check >= WANTED_CHECK_SECS:
+            if not ALL_DIDS and now - last_wanted_check >= WANTED_CHECK_SECS:
                 last_wanted_check = now
                 if selected_dids() != dids:
                     # Reconnect from the cursor with the new follow list.
@@ -226,7 +237,7 @@ def main():
     backoff = 2
     while True:
         dids = selected_dids()
-        if not dids:
+        if not dids and not ALL_DIDS:
             time.sleep(30)
             continue
         ws = None

@@ -178,7 +178,10 @@ function ap_publish_delivery_execute(array $row, array $payload): array
                 (string) ($payload['spoiler_text'] ?? ''),
                 $bskyReplyTo,
                 $quoteId !== '' ? $quoteId : null,
-                (string) $row['note_id']
+                (string) $row['note_id'],
+                // Answer to a Bluesky Ask: point Wafrn at the ask record.
+                is_array($askContext) && str_starts_with((string) ($askContext['bsky_uri'] ?? ''), 'at://')
+                    ? ['askUri' => (string) $askContext['bsky_uri']] : []
             );
         }
         if (is_array($bsky) && !empty($bsky['ok']) && empty($bsky['skipped']) && !empty($bsky['uri'])) {

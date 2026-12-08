@@ -31,4 +31,5 @@ vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-nostr-relay.ser
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-trends-service.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart ap-bsky-jetstream@0.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart ap-bsky-jetstream@1.service
+vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart ap-bsky-jetstream-asks.service
 vaak-deploy ALL=(www-data) NOPASSWD: /usr/bin/php /srv/mkultra/html/api/bin/deploy-canary.php

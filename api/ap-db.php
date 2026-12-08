@@ -5099,7 +5099,19 @@ function ap_actor_as2_document(string $actorKey, string $publicKeyPem): array
             'publicKeyPem' => $publicKeyPem,
         ],
     ];
-    if (!empty($p['asks_enabled'])) $actor['_wafrn_asks'] = '2';
+    if (!empty($p['asks_enabled'])) {
+        $actor['_wafrn_asks'] = '2';
+        // Wafrn 2026.11: who may ask (anyone / following / followers /
+        // mutuals). Wafrn reads it on actor refresh and enforces it before
+        // offering the Ask box, and VAAK enforces it again on arrival.
+        if (!function_exists('ap_ask_allow_from') && is_file(__DIR__ . '/ap-asks.php')) {
+            require_once __DIR__ . '/ap-asks.php';
+        }
+        $askOwner = function_exists('ap_local_user_by_actor_id') ? ap_local_user_by_actor_id($id) : null;
+        $actor['_wafrn_allowAsksFrom'] = function_exists('ap_ask_allow_from')
+            ? ap_ask_allow_from(is_array($askOwner) ? (int) ($askOwner['id'] ?? 0) : 0)
+            : 'anyone';
+    }
     $actor['featured'] = $id . '/collections/featured';
     $actor['featuredCollections'] = $id . '/featuredCollections';
     $updatedIso = ap_actor_updated_iso((string) ($p['updated_at'] ?? ''));
