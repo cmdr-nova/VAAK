@@ -2723,6 +2723,28 @@ function ap_route_verified_activity(array $activity, int $bytes): string
     }
 
     // Federated report (Mastodon Flag)
+    // Remote account blocked a local one: end the follow in both directions,
+    // as Mastodon does (block.rb). Undo{Block} needs nothing: no follow comes back.
+    if ($type === 'Block' && is_string($actorId) && $actorId !== '') {
+        $blockTarget = ap_resolve_local_follow_target($activity['object'] ?? null);
+        if ($blockTarget !== null) {
+            $localOwner = rtrim((string) ($blockTarget['actor_id'] ?? ''), '/');
+            if ($localOwner === '') {
+                $localOwner = 'https://mkultra.monster/users/' . (string) ($blockTarget['actor_key'] ?? '');
+            }
+            ap_follower_remove($actorId, $localOwner);
+            ap_following_remove($actorId, $localOwner);
+            if (function_exists('ap_follow_request_remove')) {
+                ap_follow_request_remove($localOwner, $actorId);
+            }
+            ap_metrics_record('Block', $actorId, $objectId, $localOwner, $bytes, 'local_block_in', null);
+            ap_log('block_in actor=' . ap_short($actorId) . ' target=' . ap_short($localOwner));
+            return 'local_block_in';
+        }
+        ap_metrics_record('Block', $actorId, $objectId, LOCAL_ACTOR, $bytes, 'log', null);
+        return 'block_ignored';
+    }
+
     if ($type === 'Flag' && is_string($actorId) && $actorId !== '') {
         require_once __DIR__ . '/ap-reports.php';
         $fres = ap_report_ingest($activity);

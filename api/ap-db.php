@@ -16485,6 +16485,126 @@ function ap_events_store_quote_targets(int $eventId, string $type, string $objec
  *
  * @return array{favourites:int,reblogs:int,quotes:int,bookmarks:int}
  */
+/**
+ * Like and boost totals on a served Note, as Mastodon sends them
+ * (`likes`/`shares` collections with totalItems). Mastodon 4.3+ shows these
+ * counts on remote posts it fetches, so VAAK posts stopped reading as 0.
+ */
+function ap_note_with_interaction_counts(array $note): array
+{
+    $noteId = rtrim((string) ($note['id'] ?? ''), '/');
+    if ($noteId === '' || !in_array((string) ($note['type'] ?? ''), ['Note', 'Article', 'Question', 'Page'], true)) {
+        return $note;
+    }
+    $counts = ap_local_note_engagement_counts($noteId);
+    $note['likes'] = ['id' => $noteId . '/likes', 'type' => 'Collection', 'totalItems' => (int) ($counts['favourites'] ?? 0)];
+    $note['shares'] = ['id' => $noteId . '/shares', 'type' => 'Collection', 'totalItems' => (int) ($counts['reblogs'] ?? 0)];
+    return $note;
+}
+
+/**
+ * Outbox, followers and following as paged AS2 collections, the same for
+ * every local account. The outbox mixes posts and boosts newest first; the
+ * root carries page one plus `first`/`next`, pages are `?page=N`. Follower
+ * and following roots carry only totalItems and `first`, as Mastodon's do,
+ * instead of every follower URL in one document.
+ */
+function ap_actor_collection_doc(string $actorKey, string $actorId, string $col, int $page): array
+{
+    $actorId = rtrim($actorId, '/');
+    $base = $actorId . '/' . $col;
+    if ($col === 'outbox') {
+        $pageSize = 50;
+        $page = max(1, min(40, $page));
+        $want = $page * $pageSize;
+        $merged = [];
+        foreach (ap_outbox_shared_list_page($actorKey, $want, 0) as $n) {
+            $decoded = json_decode((string) ($n['raw_create_json'] ?? ''), true);
+            if (!is_array($decoded)) {
+                continue;
+            }
+            $decoded = ap_create_finalize($decoded);
+            unset($decoded['@context']);
+            $merged[] = ['published' => (string) ($decoded['published'] ?? $n['published'] ?? ''), 'activity' => $decoded];
+        }
+        $uid = 0;
+        try {
+            $st = ap_db()->prepare('SELECT id FROM ap_users WHERE actor_key = ?');
+            $st->execute([$actorKey]);
+            $uid = (int) $st->fetchColumn();
+        } catch (Throwable $e) {
+            $uid = 0;
+        }
+        $boostTotal = 0;
+        if ($uid > 0) {
+            $boostTotal = ap_masto_reblog_count_for_html_profile($uid);
+            foreach (ap_masto_reblog_rows_for_html_profile($uid, $want, 0) as $rb) {
+                $announce = ap_masto_announce_activity_from_row($rb);
+                if ($announce === null) {
+                    continue;
+                }
+                unset($announce['@context']);
+                $merged[] = ['published' => (string) ($announce['published'] ?? $rb['created_at'] ?? ''), 'activity' => $announce];
+            }
+        }
+        usort($merged, static fn (array $a, array $b): int => strcmp($b['published'], $a['published']));
+        $items = array_column(array_slice($merged, ($page - 1) * $pageSize, $pageSize), 'activity');
+        $total = ap_outbox_shared_count($actorKey) + $boostTotal;
+        $doc = [
+            '@context' => ['https://www.w3.org/ns/activitystreams', ap_quote_ld_context()],
+            'id' => $page > 1 ? $base . '?page=' . $page : $base,
+            'type' => $page > 1 ? 'OrderedCollectionPage' : 'OrderedCollection',
+            'totalItems' => max($total, count($items)),
+            'orderedItems' => $items,
+        ];
+        if ($page === 1) {
+            $doc['first'] = $base . '?page=1';
+        } else {
+            $doc['partOf'] = $base;
+            $doc['prev'] = $base . '?page=' . ($page - 1);
+        }
+        if ($page < 40 && $page * $pageSize < $total) {
+            $doc['next'] = $base . '?page=' . ($page + 1);
+        }
+        return $doc;
+    }
+    $rows = $col === 'followers' ? ap_followers_list($actorId) : ap_following_list($actorId);
+    $ids = [];
+    foreach ($rows as $r) {
+        $aid = rtrim((string) ($r['actor_id'] ?? ''), '/');
+        if ($aid !== '') {
+            $ids[] = $aid;
+        }
+    }
+    $ids = array_values(array_unique($ids));
+    $total = count($ids);
+    if ($page < 1) {
+        return [
+            '@context' => 'https://www.w3.org/ns/activitystreams',
+            'id' => $base,
+            'type' => 'OrderedCollection',
+            'totalItems' => $total,
+            'first' => $base . '?page=1',
+        ];
+    }
+    $pageSize = 40;
+    $doc = [
+        '@context' => 'https://www.w3.org/ns/activitystreams',
+        'id' => $base . '?page=' . $page,
+        'type' => 'OrderedCollectionPage',
+        'totalItems' => $total,
+        'partOf' => $base,
+        'orderedItems' => array_slice($ids, ($page - 1) * $pageSize, $pageSize),
+    ];
+    if ($page > 1) {
+        $doc['prev'] = $base . '?page=' . ($page - 1);
+    }
+    if ($page * $pageSize < $total) {
+        $doc['next'] = $base . '?page=' . ($page + 1);
+    }
+    return $doc;
+}
+
 function ap_local_note_engagement_counts(string $noteId, ?string $statusId = null): array
 {
     $empty = ['favourites' => 0, 'reblogs' => 0, 'quotes' => 0, 'bookmarks' => 0];
