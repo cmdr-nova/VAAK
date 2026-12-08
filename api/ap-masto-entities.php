@@ -2026,15 +2026,16 @@ function ap_masto_status_from_as2_note(array $note, string $fallbackUrl): ?array
             }
             $i++;
             $mt = strtolower((string) ($att['mediaType'] ?? ''));
-            $type = str_starts_with($mt, 'video/')
+            $isModel = function_exists('ap_media_is_model') && ap_media_is_model($u, $mt);
+            $type = $isModel ? 'unknown' : (str_starts_with($mt, 'video/')
                 ? 'video'
-                : (str_starts_with($mt, 'audio/') ? 'audio' : 'image');
+                : (str_starts_with($mt, 'audio/') ? 'audio' : 'image'));
             $media[] = [
                 'id' => ap_masto_synthetic_object_status_id($objectUrl) . $i,
                 'type' => $type,
                 'mediaType' => $mt !== '' ? $mt : null,
                 'url' => $u,
-                'preview_url' => $u,
+                'preview_url' => $isModel ? null : $u,
                 'remote_url' => $u,
                 'preview_remote_url' => null,
                 'text_url' => null,
@@ -5413,6 +5414,22 @@ function ap_masto_status_from_mention(array $row): array
     $i = 0;
     foreach (array_slice($mediaUrlList, 0, 4) as $clean) {
         $i++;
+        if (function_exists('ap_media_is_model') && ap_media_is_model($clean)) {
+            $media[] = [
+                'id' => (string) (2000000 + $mentionId) . $i,
+                'type' => 'unknown',
+                'url' => $clean,
+                'preview_url' => null,
+                'remote_url' => $clean,
+                'preview_remote_url' => null,
+                'text_url' => null,
+                'meta' => null,
+                'description' => null,
+                'blurhash' => null,
+                'mediaType' => 'model/gltf-binary',
+            ];
+            continue;
+        }
         $anim = function_exists('ap_masto_animated_media_from_url')
             ? ap_masto_animated_media_from_url($clean, $clean)
             : ['url' => $clean, 'preview_url' => $clean, 'type' => 'image', 'mediaType' => null];
@@ -10528,6 +10545,27 @@ function ap_masto_status_from_event(array $row, ?string $profileBoostActor = nul
                 $i++;
                 $ext = strtolower(pathinfo(parse_url($clean, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION));
                 $type = in_array($ext, ['mp4', 'webm', 'mov', 'm4v', 'm3u8'], true) ? 'video' : 'image';
+                if (function_exists('ap_media_is_model') && ap_media_is_model($clean)) {
+                    // 3D model: Mastodon clients show "unknown" as a link;
+                    // never warm it as an image or use it as a preview.
+                    $media[] = [
+                        'id' => ap_masto_event_status_id($eventId, isset($row['created_at']) ? (string) $row['created_at'] : null) . $i,
+                        'type' => 'unknown',
+                        'url' => $clean,
+                        'preview_url' => null,
+                        'remote_url' => $clean,
+                        'preview_remote_url' => null,
+                        'text_url' => null,
+                        'meta' => null,
+                        'description' => null,
+                        'blurhash' => null,
+                        'mediaType' => 'model/gltf-binary',
+                    ];
+                    if ($i >= 4) {
+                        break;
+                    }
+                    continue;
+                }
                 $displayUrl = ($type === 'image' && function_exists('ap_remote_post_media_resolve'))
                     ? ap_remote_post_media_resolve($clean)
                     : $clean;

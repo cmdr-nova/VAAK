@@ -1344,6 +1344,10 @@ function ap_user_note_media_html(array $note, bool $interactive = true): string
                 . '<img class="media-audio-art" src="/api/assets/audio-post-default.jpg" alt="" loading="lazy" decoding="async">'
                 . '<audio class="media-audio" src="' . $safe . '" controls preload="metadata"></audio>'
                 . '</div>';
+        } elseif (function_exists('ap_media_is_model') && ap_media_is_model($url, $mt)) {
+            // Public pages link the 3D model; the VAAK app shows the viewer.
+            $cells[] = '<a class="media-model-link" href="' . $safe . '" target="_blank" rel="noopener noreferrer">View 3D model'
+                . ($alt !== '' ? ': ' . $alt : '') . '</a>';
         }
         if (count($cells) >= 4) {
             break;

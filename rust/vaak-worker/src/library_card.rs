@@ -238,13 +238,24 @@ fn media_kind(url: &str, mime: &str, kind: &str) -> bool {
     if kind == "video" { !mime.starts_with("audio/") && (mime.starts_with("video/") || matches!(mime, "application/x-mpegurl" | "application/vnd.apple.mpegurl") || matches!(extension.as_str(), "mp4" | "webm" | "mov" | "m4v" | "m3u8")) }
     else { mime.starts_with("audio/") || matches!(extension.as_str(), "mp3" | "m4a" | "aac" | "ogg" | "oga" | "wav" | "flac" | "webm") }
 }
+/// glTF 3D model (Wafrn `.glb` uploads): PHP `admin_media_is_model`.
+pub(crate) fn is_model(url: &str, mime: &str) -> bool {
+    if matches!(mime, "model/gltf-binary" | "model/gltf+json") { return true; }
+    let path = reqwest::Url::parse(url).ok().map(|u| u.path().to_owned()).unwrap_or_default().to_ascii_lowercase();
+    path.ends_with(".glb") || path.ends_with(".gltf")
+}
+/// PHP `admin_media_model_cell_html`: a link until vaak-25.js swaps in <model-viewer>.
+pub(crate) fn model_cell(url: &str, alt: &str) -> String {
+    let label = if alt.is_empty() { "3D model" } else { alt };
+    format!("<div class=\"media-model-card\" data-model-src=\"{u}\" role=\"group\" aria-label=\"{}\"><a class=\"media-model-link\" href=\"{u}\" target=\"_blank\" rel=\"noopener noreferrer\">View 3D model</a></div>", esc(label), u = esc(url))
+}
 fn media_alt(att: &Value) -> String {
     let raw = ["description", "name", "alt"].into_iter().find_map(|key| att.get(key).and_then(Value::as_str)).unwrap_or("");
     let stripped = static_regex!(r"(?s)<!--.*?-->|<[^>]*>").replace_all(raw, "");
     php_trim(&stripped).chars().take(1500).collect()
 }
 fn image_poster(url: &str) -> bool {
-    if !url.starts_with("https://") || media_kind(url, "", "video") || media_kind(url, "", "audio") { return false; }
+    if !url.starts_with("https://") || media_kind(url, "", "video") || media_kind(url, "", "audio") || is_model(url, "") { return false; }
     let path = reqwest::Url::parse(url).ok().map(|u| u.path().to_owned()).unwrap_or_default();
     matches!(path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif") || url.contains("cdn.bsky.app/") || url.contains("/img/") || url.contains("thumbnail")
 }
@@ -267,7 +278,9 @@ fn media_row_mode(media: &[Value], lazy: bool, silent:bool) -> String {
         let mime = if mime.is_empty() && kind == "audio" { "audio/*".into() } else { mime };
         let alt = media_alt(att);
         let label = if alt.is_empty() { String::new() } else { format!(" aria-label=\"{}\"", esc(&alt)) };
-        if media_kind(url, &mime, "video") {
+        if is_model(url, &mime) {
+            cells.push(model_cell(url, &alt));
+        } else if media_kind(url, &mime, "video") {
             let mut poster = if image_poster(preview) { preview.to_owned() } else { String::new() };
             if poster.is_empty() {
                 let re = static_regex!(r"(?i)^(https://.+)/original/([^/?#]+)\.(mp4|m4v|mov|webm)([?#].*)?$");
@@ -898,6 +911,12 @@ pub(crate) fn render_direct_admitted(status:&crate::direct_context::AdmittedDire
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glb_model_paints_same_card_as_php() {
+        let row = media_row(&[serde_json::json!({"url":"https://new.media.wafrn.net/uploads/t.glb","type":"unknown"}), serde_json::json!({"url":"https://cdn.example/obj","mediaType":"model/gltf-binary","description":"Chair"})], false);
+        assert_eq!(row, "<div class=\"media-row media-count-2\"><div class=\"media-model-card\" data-model-src=\"https://new.media.wafrn.net/uploads/t.glb\" role=\"group\" aria-label=\"3D model\"><a class=\"media-model-link\" href=\"https://new.media.wafrn.net/uploads/t.glb\" target=\"_blank\" rel=\"noopener noreferrer\">View 3D model</a></div><div class=\"media-model-card\" data-model-src=\"https://cdn.example/obj\" role=\"group\" aria-label=\"Chair\"><a class=\"media-model-link\" href=\"https://cdn.example/obj\" target=\"_blank\" rel=\"noopener noreferrer\">View 3D model</a></div></div>");
+        assert!(!image_poster("https://new.media.wafrn.net/uploads/t.glb"));
+    }
     #[test]
     fn posterless_video_gets_first_frame_fragment() {
         let bare = media_row(&[serde_json::json!({"url":"https://media.example/v/clip.mp4","mediaType":"video/mp4"})], false);

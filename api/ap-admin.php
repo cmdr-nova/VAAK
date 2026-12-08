@@ -14393,7 +14393,7 @@ function admin_render_compose_panel(bool $inline = false): void
       <div class="compose-media-row" id="compose-media-previews"></div>
       <div id="compose-media-live" class="compose-media-live" role="status" aria-live="polite" aria-atomic="true"></div>
       <label class="meta" style="display:block;margin:.55rem 0 .35rem<?= $composeIsEdit ? ';display:none' : '' ?>">
-        <input type="file" name="media[]" id="compose-media-input" accept="image/*,video/mp4,video/webm,video/quicktime,audio/*" multiple style="max-width:100%" aria-label="Add media, or paste an image">
+        <input type="file" name="media[]" id="compose-media-input" accept="image/*,video/mp4,video/webm,video/quicktime,audio/*,.glb,model/gltf-binary" multiple style="max-width:100%" aria-label="Add media, or paste an image">
       </label>
       <?php if (!$composeIsEdit): ?>
         <button type="button" class="btn btn-ghost compose-record-btn" id="compose-record-btn" title="Record up to 60 seconds of audio" aria-label="Record audio">
@@ -16324,7 +16324,7 @@ function admin_media_is_image_poster_url(string $url): bool
     if ($url === '' || !str_starts_with($url, 'https://')) {
         return false;
     }
-    if (admin_media_is_video($url) || admin_media_is_audio($url)) {
+    if (admin_media_is_video($url) || admin_media_is_audio($url) || admin_media_is_model($url)) {
         return false;
     }
     $path = strtolower((string) (parse_url($url, PHP_URL_PATH) ?? ''));
@@ -16336,6 +16336,30 @@ function admin_media_is_image_poster_url(string $url): bool
         return true;
     }
     return false;
+}
+
+/** True for a glTF 3D model (Wafrn `.glb` uploads). See ap_media_is_model(). */
+function admin_media_is_model(string $url, ?string $mediaType = null): bool
+{
+    $mt = strtolower(trim((string) $mediaType));
+    if ($mt === 'model/gltf-binary' || $mt === 'model/gltf+json') {
+        return true;
+    }
+    $path = (string) (parse_url($url, PHP_URL_PATH) ?? '');
+    return (bool) preg_match('/\.(glb|gltf)$/i', $path);
+}
+
+/**
+ * One 3D model cell. Without JavaScript it is a link to the file; vaak-25.js
+ * swaps in an interactive <model-viewer> when the card nears the screen.
+ * Rust library_card::model_cell and notif_embed paint the same markup.
+ */
+function admin_media_model_cell_html(string $url, string $alt = ''): string
+{
+    $label = $alt !== '' ? $alt : '3D model';
+    return '<div class="media-model-card" data-model-src="' . h($url) . '" role="group" aria-label="' . h($label) . '">'
+        . '<a class="media-model-link" href="' . h($url) . '" target="_blank" rel="noopener noreferrer">View 3D model</a>'
+        . '</div>';
 }
 
 function admin_media_is_audio(string $url, ?string $mediaType = null): bool
@@ -17518,6 +17542,13 @@ function admin_media_row_html(array $items, string $hint = ''): string
             }
         }
         if ($url === '' || !str_starts_with($url, 'https://')) {
+            continue;
+        }
+        if (admin_media_is_model($url, $mt)) {
+            $cells[] = admin_media_model_cell_html($url, $alt);
+            if (count($cells) >= 4) {
+                break;
+            }
             continue;
         }
         // Older cached event/attachment payloads only kept the media URL.
@@ -40391,6 +40422,8 @@ $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
 <script src="<?= h(admin_static_asset_url('app/vaak-23.js')) ?>"></script>
 <!-- Background saves with retry + failure notices: window.vaakBgSave -->
 <script src="<?= h(admin_static_asset_url('app/vaak-24.js')) ?>"></script>
+<!-- 3D model viewer for .glb attachments: window.vaakModelViewer -->
+<script src="<?= h(admin_static_asset_url('app/vaak-25.js')) ?>"></script>
 <script>
 // Desktop: the body never scrolls above the phone breakpoint (.feed is the
 // scroller), so a wheel over the empty page margins did nothing. Forward it

@@ -1661,15 +1661,25 @@
     altAiStatus.textContent = msg || '';
     altAiStatus.style.color = isErr ? 'var(--danger)' : 'var(--muted)';
   }
+  function isModelFile(file) {
+    const api = window.vaakPasteMedia;
+    return !!(api && api.mediaKind && api.mediaKind(file) === 'model');
+  }
   function openAltEditor(idx) {
     if (!altModal || !altText || !altPreview || idx < 0 || idx >= files.length) return;
     altEditIdx = idx;
     const file = files[idx];
-    const url = URL.createObjectURL(file);
+    const isModel = isModelFile(file);
+    const url = isModel ? '' : URL.createObjectURL(file);
     altPreview.innerHTML = '';
     const isVideo = file.type.startsWith('video/');
     const isAudio = file.type.startsWith('audio/');
-    if (isVideo) {
+    if (isModel) {
+      const tag = document.createElement('div');
+      tag.className = 'alt-modal__preview compose-media-model';
+      tag.textContent = '3D model · ' + (file.name || 'model.glb');
+      altPreview.appendChild(tag);
+    } else if (isVideo) {
       const v = document.createElement('video');
       v.className = 'alt-modal__preview';
       v.src = url;
@@ -1693,7 +1703,7 @@
     updateAltCount();
     setAltAiStatus('');
     if (altAiBtn) {
-      altAiBtn.style.display = (isVideo || isAudio) ? 'none' : '';
+      altAiBtn.style.display = (isVideo || isAudio || isModel) ? 'none' : '';
       altAiBtn.disabled = false;
     }
     altModal.classList.add('open');
@@ -1821,8 +1831,15 @@
     files.forEach((file, idx) => {
       const card = document.createElement('div');
       card.className = 'compose-media-card';
-      const url = URL.createObjectURL(file);
-      if (file.type.startsWith('video/')) {
+      const isModel = isModelFile(file);
+      const url = isModel ? '' : URL.createObjectURL(file);
+      if (isModel) {
+        // No local 3D preview: the post shows the interactive viewer.
+        const tag = document.createElement('div');
+        tag.className = 'compose-media-model';
+        tag.textContent = '3D model · ' + (file.name || 'model.glb');
+        card.appendChild(tag);
+      } else if (file.type.startsWith('video/')) {
         card.innerHTML = '<video src="' + url + '" muted></video>';
       } else if (file.type.startsWith('audio/')) {
         card.innerHTML = '<audio src="' + url + '" controls></audio>';

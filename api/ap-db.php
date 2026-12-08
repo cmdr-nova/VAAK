@@ -5404,6 +5404,21 @@ function ap_wafrn_friend_inboxes(int $limit = 20): array
  *
  * @return list<string>
  */
+/**
+ * True for a glTF 3D model attachment (Wafrn sends `Document` +
+ * `model/gltf-binary` + a `.glb` URL). Timelines keep only the URL, so the
+ * `.glb`/`.gltf` extension is what later painters sniff.
+ */
+function ap_media_is_model(string $url, ?string $mediaType = null): bool
+{
+    $mt = strtolower(trim((string) $mediaType));
+    if ($mt === 'model/gltf-binary' || $mt === 'model/gltf+json') {
+        return true;
+    }
+    $path = (string) (parse_url($url, PHP_URL_PATH) ?? '');
+    return (bool) preg_match('/\.(glb|gltf)$/i', $path);
+}
+
 function ap_extract_media_urls(mixed $object): array
 {
     if (!is_array($object)) {
@@ -5541,6 +5556,12 @@ function ap_extract_media_urls(mixed $object): array
     $looksMedia = static function (array $item, ?string $url): bool {
         $type = (string) ($item['type'] ?? '');
         $mt = strtolower((string) ($item['mediaType'] ?? ''));
+        // 3D models (Wafrn): keep them only when the URL names the file as
+        // .glb/.gltf, because media_urls drops the mediaType and painters
+        // tell a model from an image by that extension.
+        if (is_string($url) && preg_match('/\.(glb|gltf)(\?|#|$)/i', $url)) {
+            return true;
+        }
         // Mastodon: Image; gifv/video often Document + video/mp4; some remotes use Video
         if (in_array($type, ['Image', 'Document', 'Video'], true)) {
             // Document without usable mediaType/url still OK if we have https url below

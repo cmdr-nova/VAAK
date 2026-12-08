@@ -228,6 +228,9 @@ if (!function_exists('ap_profile_quote_card_html')) {
                             . ' referrerpolicy="no-referrer"></video>';
                     } elseif ($type === 'audio') {
                         $cells[] = '<audio class="media-audio" src="' . $safe . '" controls preload="metadata"></audio>';
+                    } elseif (function_exists('ap_media_is_model') && ap_media_is_model($u, (string) ($att['mediaType'] ?? ''))) {
+                        $cells[] = '<div class="media-model-card" data-model-src="' . $safe . '" role="group" aria-label="3D model">'
+                            . '<a class="media-model-link" href="' . $safe . '" target="_blank" rel="noopener noreferrer">View 3D model</a></div>';
                     } else {
                         if ($allowNestedLinks) {
                             $cells[] = '<button type="button" class="note-media-trigger media-cell" data-full="'

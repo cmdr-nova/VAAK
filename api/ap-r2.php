@@ -176,6 +176,22 @@ function ap_r2_put_object(string $key, string $body, string $contentType): array
     ];
 }
 
+/** Upload cap for .glb 3D models; ap-model-proxy.php relays up to the same size. */
+const AP_MEDIA_MODEL_MAX_BYTES = 30 * 1024 * 1024;
+
+/** True for a whole glTF 2.0 binary: 12-byte header "glTF", version 2, total length. */
+function ap_model_is_glb(string $body): bool
+{
+    if (strlen($body) < 20 || substr($body, 0, 4) !== 'glTF') {
+        return false;
+    }
+    $head = unpack('Vversion/Vlength', substr($body, 4, 8));
+    if (!is_array($head) || (int) $head['version'] !== 2) {
+        return false;
+    }
+    return (int) $head['length'] === strlen($body);
+}
+
 /**
  * @return array{ok:bool,error?:string,local_id?:int,attachment?:array}
  */
@@ -220,9 +236,25 @@ function ap_media_ingest_upload(array $file, ?string $description = null): array
         }
     }
 
+    // glTF binary 3D models (.glb), shared the way Wafrn does. finfo knows
+    // them on newer libmagic; older ones say application/octet-stream.
+    if ($mime === 'model/gltf-binary' || (string) @file_get_contents($tmp, false, null, 0, 4) === 'glTF') {
+        $mime = 'model/gltf-binary';
+    }
+
     $kind = 'unknown';
     $max = 0;
-    if (str_starts_with($mime, 'image/') || in_array($mime, ['image/heic', 'image/heif', 'image/heic-sequence'], true)) {
+    if ($mime === 'model/gltf-binary') {
+        // Masto API type "unknown": apps show a link, VAAK paints a viewer.
+        $kind = 'unknown';
+        $max = AP_MEDIA_MODEL_MAX_BYTES;
+        $probe = $size > 0 && $size <= $max ? (string) @file_get_contents($tmp) : '';
+        if (!ap_model_is_glb($probe)) {
+            return ['ok' => false, 'error' => $size > $max
+                ? 'File too large (max ' . (int) ($max / 1024 / 1024) . 'MB)'
+                : 'Unsupported 3D model: upload a glTF binary (.glb) file'];
+        }
+    } elseif (str_starts_with($mime, 'image/') || in_array($mime, ['image/heic', 'image/heif', 'image/heic-sequence'], true)) {
         $kind = 'image';
         $max = 25 * 1024 * 1024;
         $allowedImg = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence', 'image/avif'];
@@ -311,6 +343,7 @@ function ap_media_ingest_upload(array $file, ?string $description = null): array
         'audio/webm' => 'webm',
         'audio/wav', 'audio/x-wav' => 'wav',
         'audio/flac' => 'flac',
+        'model/gltf-binary' => 'glb',
         default => 'bin',
     };
     $body = isset($bodyOverride) ? $bodyOverride : file_get_contents($tmp);
