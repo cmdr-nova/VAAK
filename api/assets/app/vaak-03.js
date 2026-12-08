@@ -603,7 +603,8 @@
     if (ev.type === 'auxclick' && ev.button !== 1) return;
     if (ev.type === 'click' && ev.button !== 0) return;
     // Anything interactive inside the card keeps its own behavior.
-    if (t.closest('a[href], video, audio, button, input, textarea, select, label, summary, .note-media-trigger, .media-cell, [data-nostr-act], .post-action-menu, [contenteditable="true"]')) return;
+    // The 3D viewer takes drags and clicks to rotate the model.
+    if (t.closest('a[href], video, audio, button, input, textarea, select, label, summary, .note-media-trigger, .media-cell, [data-nostr-act], .post-action-menu, [contenteditable="true"], .media-model-card, model-viewer')) return;
     const qb = quoteBlockFor(t);
     if (!qb) return;
     if (quoteHasSelection(qb)) return;

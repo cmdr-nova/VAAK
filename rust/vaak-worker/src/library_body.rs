@@ -137,6 +137,10 @@ fn acct_from_href(href:&str,fallback:&str)->Option<String> {
 /// Match the canonical pure PHP HTML-to-text boundary before linkification.
 pub(crate) fn html_to_plain(input:&str)->String {
     let mut html=fix_utf8(input);
+    // PHP ap_html_to_plain_text: drop Wafrn's "see the 3D model" paragraph (VAAK shows the model).
+    if html.contains("to see the 3D model"){
+        html=static_regex!(r"(?iu)<p>\s*<a\b[^>]*>\s*View this post on [^<]{1,253} to see the 3D model\s*</a>\s*</p>").replace_all(&html,"").into_owned();
+    }
     if html.contains('<'){
         html=static_regex!(r"(?is)<a\b([^>]*)>(.*?)</a>").replace_all(&html,|cap:&regex::Captures|{
             let inner=crate::home_hydrate_ranked::html_entity_decode(&strip_tags(&cap[2]));
@@ -629,6 +633,11 @@ pub(crate) fn linked_discovered(body:&DiscoveredBody,view:&str)->Result<String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn html_to_plain_drops_wafrn_model_notice() {
+        let html = "<p>first 3d waffy <a class=\"hashtag\" href=\"https://gabboman.xyz/tags/came\">#came</a></p><p><a href=\"https://gabboman.xyz/fediverse/post/1\">View this post on gabboman.xyz to see the 3D model</a></p>";
+        assert_eq!(super::html_to_plain(html), "first 3d waffy #came");
+    }
     #[test]
     fn actual_php_link_code_and_unicode_hashtag_components_match() {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/bin/migration-library-component-capture.php");
