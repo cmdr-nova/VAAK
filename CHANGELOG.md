@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.119.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.119.0) - 2026-12-08
+
+### ✨ Features
+* Show Wafrn 3D models stored before #519 and drop Wafrn's model notice by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/521
+* Keep older timeline pages fast deep in a scroll by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/522
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.118.0...v0.119.0
+
 ## [0.118.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.118.0) - 2026-12-08
 
 ### ✨ Features
