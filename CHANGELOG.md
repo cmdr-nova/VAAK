@@ -12,6 +12,17 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.120.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.120.0) - 2026-12-08
+
+### ✨ Features
+* Serve stale timeline index while it refreshes in the background by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/523
+* Link 3D models to the VAAK post page and show them on guest profiles by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/525
+### 🐛 Fixes
+* Fix old HTML post pages loading: send browsers to VAAK permalinks by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/524
+* Fix logged-out profiles and short post links falling behind by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/526
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.119.0...v0.120.0
+
 ## [0.119.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.119.0) - 2026-12-08
 
 ### ✨ Features
