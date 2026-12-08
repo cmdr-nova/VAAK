@@ -3986,16 +3986,6 @@ async fn fetch_local_profiles_map(
     Ok(map)
 }
 
-fn peer_avatar_override(actor: &str) -> Option<&'static str> {
-    match actor.trim().trim_end_matches('/') {
-        "https://waffles.baeddel.social/fediverse/blog/admin"
-        | "https://app.wafrn.net/fediverse/blog/admin" => {
-            Some("https://mkultra.monster/img/avatar/wafrn-approvals.webp")
-        }
-        _ => None,
-    }
-}
-
 fn asker_remote_handle(username: &str, host: &str) -> String {
     let username = username.trim().trim_start_matches('@');
     let host = host.trim().trim_start_matches('@');
@@ -4109,9 +4099,7 @@ fn asker_identity(
             .filter(|name| !name.is_empty())
             .unwrap_or(username.as_str())
             .to_string();
-        let avatar = if let Some(url) = peer_avatar_override(actor) {
-            url.to_string()
-        } else if let Some(icon) = profile.map(|p| p.icon_url.as_str()).filter(|u| u.starts_with("https://"))
+        let avatar = if let Some(icon) = profile.map(|p| p.icon_url.as_str()).filter(|u| u.starts_with("https://"))
         {
             icon.to_string()
         } else {
@@ -4133,9 +4121,7 @@ fn asker_identity(
         .map(|r| r.display_name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| username.clone());
-    let avatar = if let Some(url) = peer_avatar_override(actor) {
-        url.to_string()
-    } else if let Some(icon) = row.map(|r| r.icon.as_str()).and_then(|u| crate::actor_warm::account_media_url(u, actor)) {
+    let avatar = if let Some(icon) = row.map(|r| r.icon.as_str()).and_then(|u| crate::actor_warm::account_media_url(u, actor)) {
         icon
     } else {
         media

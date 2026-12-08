@@ -282,7 +282,6 @@ async fn avatar_current(db:&Client,status:&Value,actor:&str,warm:Option<&crate::
         let direct=s(&status["account"],"avatar");
         if direct.starts_with("https://")||direct.starts_with("http://"){return Ok(direct.into());}
     }
-    if matches!(actor,"https://waffles.baeddel.social/fediverse/blog/admin"|"https://app.wafrn.net/fediverse/blog/admin"){return Ok("https://mkultra.monster/img/avatar/wafrn-approvals.webp".into());}
     if let Some(capture)=local_profile_key_re().captures(actor){
         let key=capture[1].to_lowercase();let row=db.query_opt("SELECT icon_url FROM actor_profile WHERE lower(actor_key)=$1 LIMIT 1",&[&key]).await?;
         let icon=row.and_then(|row|row.get::<_,Option<String>>(0)).unwrap_or_default();
@@ -330,8 +329,7 @@ pub(crate) async fn ask_identity(db:&Client,mut ask:Value)->Result<Value>{
         let actor_host=if s(&row,"host").is_empty(){host(&actor)}else{s(&row,"host").to_lowercase()};
         let display=super::card::php_trim(if super::card::php_trim(s(&row,"display_name")).is_empty(){username}else{s(&row,"display_name")}).to_owned();
         let handle=if actor_host.ends_with("brid.gy")&&username.contains('.') {format!("@{username}")}else if actor_host.is_empty(){format!("@{username}")}else{format!("@{username}@{actor_host}")};
-        let special=matches!(actor.as_str(),"https://waffles.baeddel.social/fediverse/blog/admin"|"https://app.wafrn.net/fediverse/blog/admin");
-        let mut icon=if special{"https://mkultra.monster/img/avatar/wafrn-approvals.webp".into()}else{s(&row,"icon_source_url").to_owned()};
+        let mut icon=s(&row,"icon_source_url").to_owned();
         if icon.is_empty(){if let Some(row)=db.query_opt("SELECT public_url FROM remote_media_cache WHERE actor_id=$1 AND kind='avatar' LIMIT 1",&[&actor]).await?{icon=row.get(0);}}
         (display,handle,if icon.starts_with("https://"){icon}else{fallback.into()})
     };

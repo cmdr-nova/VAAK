@@ -10715,37 +10715,66 @@ function ap_cmdr_send_undo_announce(string $announceActivityId, string $objectId
 }
 
 /**
- * Kick a background outbox backfill so inbox Accept stays fast.
+ * Kick a background outbox backfill so inbox Accept and profile views stay
+ * fast. With a cooldown, at most one run per actor per that many seconds.
  */
-function ap_outbox_backfill_async(string $actorId): void
+function ap_outbox_backfill_async(string $actorId, int $limit = 12, int $pages = 1, int $cooldownSeconds = 0): void
 {
     $actorId = rtrim(trim($actorId), '/');
-    if ($actorId === '' || !str_starts_with($actorId, 'https://')) {
+    if ($actorId === '' || !str_starts_with($actorId, 'https://') || !filter_var($actorId, FILTER_VALIDATE_URL)) {
         return;
     }
     $script = __DIR__ . '/ap-outbox-backfill.php';
     if (!is_file($script)) {
         return;
     }
-    $cmd = 'php ' . escapeshellarg($script) . ' ' . escapeshellarg($actorId)
-        . ' > /dev/null 2>&1 &';
+    // One run per actor per cooldown, so repeat profile views (or many
+    // viewers) never queue a fetch storm against one server.
+    if ($cooldownSeconds > 0) {
+        $key = 'ap-outbox-backfill:' . hash('sha256', $actorId);
+        if (function_exists('ap_redis_client') && ap_redis_client('queue')) {
+            if (!function_exists('ap_redis_lock') || !ap_redis_lock($key, $cooldownSeconds)) {
+                return;
+            }
+        } else {
+            $marker = sys_get_temp_dir() . '/vaak-' . $key . '.stamp';
+            $last = @filemtime($marker);
+            if (is_int($last) && $last > time() - $cooldownSeconds) {
+                return;
+            }
+            @touch($marker);
+        }
+    }
+    $php = function_exists('ap_php_cli_binary') ? ap_php_cli_binary() : 'php';
+    $cmd = 'nohup ' . escapeshellarg($php) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($actorId)
+        . ' --limit=' . max(1, min(60, $limit)) . ' --pages=' . max(1, min(5, $pages))
+        . ' > /dev/null 2>&1 < /dev/null &';
     @exec($cmd);
 }
 
 /**
  * Fetch recent public Creates from a remote actor's outbox into events
- * so Home can show posts that arrived before (or without) inbox delivery.
+ * so Home and their profile can show posts that arrived before (or
+ * without) inbox delivery.
+ *
+ * Walks up to $maxPages outbox pages, newest first, and stops once $limit
+ * posts are known (already stored or newly imported). Only public and
+ * unlisted posts are kept: a signed fetch can return followers-only posts,
+ * and events rows are read by other accounts' timelines. Posts must live on
+ * the actor's own host and be authored by the actor.
  *
  * @return array{ok:bool,imported:int,skipped:int,error?:string}
  */
-function ap_outbox_backfill_actor(string $actorId, int $limit = 12): array
+function ap_outbox_backfill_actor(string $actorId, int $limit = 12, int $maxPages = 1): array
 {
     $actorId = rtrim(trim($actorId), '/');
-    $limit = max(1, min(40, $limit));
+    $limit = max(1, min(60, $limit));
+    $maxPages = max(1, min(5, $maxPages));
     if ($actorId === '' || !str_starts_with($actorId, 'https://') || strlen($actorId) > 800) {
         return ['ok' => false, 'imported' => 0, 'skipped' => 0, 'error' => 'bad_actor'];
     }
-    if (str_contains($actorId, 'mkultra.monster/users/cmdr_nova')) {
+    // Local accounts' posts live in outbox_notes, never in this cache.
+    if (preg_match('#^https://mkultra\.monster/users/#i', $actorId)) {
         return ['ok' => true, 'imported' => 0, 'skipped' => 0];
     }
     // Defense in depth: never pull blocked actors into the firehose/Home
@@ -10769,82 +10798,98 @@ function ap_outbox_backfill_actor(string $actorId, int $limit = 12): array
     // ap_fetch_as2_object already does signed (authorized fetch) then unsigned
     $page = ap_fetch_as2_object($outbox);
     if (!is_array($page)) {
+        // Some servers (Wafrn) answer the outbox URL with plain text.
         return ['ok' => false, 'imported' => 0, 'skipped' => 0, 'error' => 'outbox_fetch'];
     }
-
-    $items = [];
-    if (!empty($page['orderedItems']) && is_array($page['orderedItems'])) {
-        $items = $page['orderedItems'];
-    } elseif (!empty($page['items']) && is_array($page['items'])) {
-        $items = $page['items'];
-    } else {
-        $first = $page['first'] ?? null;
-        $firstUrl = is_string($first) ? $first : (is_array($first) ? ap_as_id($first) : null);
-        if (is_string($firstUrl) && str_starts_with($firstUrl, 'https://')) {
-            $page2 = ap_fetch_as2_object($firstUrl);
-            if (is_array($page2)) {
-                if (!empty($page2['orderedItems']) && is_array($page2['orderedItems'])) {
-                    $items = $page2['orderedItems'];
-                } elseif (!empty($page2['items']) && is_array($page2['items'])) {
-                    $items = $page2['items'];
-                }
+    $pageItems = static function (array $p): ?array {
+        foreach (['orderedItems', 'items'] as $k) {
+            if (isset($p[$k]) && is_array($p[$k])) {
+                return array_is_list($p[$k]) ? $p[$k] : [$p[$k]];
             }
+        }
+        return null;
+    };
+    $sameHost = static function (?string $url) use ($host): bool {
+        return is_string($url) && str_starts_with($url, 'https://')
+            && strtolower((string) (parse_url($url, PHP_URL_HOST) ?: '')) === $host;
+    };
+    // Collection without items: follow `first` (a URL or an embedded page).
+    if ($pageItems($page) === null) {
+        $first = $page['first'] ?? null;
+        if (is_array($first) && $pageItems($first) !== null) {
+            $page = $first;
+        } else {
+            $firstUrl = is_string($first) ? $first : (is_array($first) ? ap_as_id($first) : null);
+            $page = $sameHost($firstUrl) ? ap_fetch_as2_object((string) $firstUrl) : null;
         }
     }
 
     $imported = 0;
     $skipped = 0;
-    foreach ($items as $item) {
-        if ($imported >= $limit) {
-            break;
+    $known = 0;
+    $itemFetches = 0;
+    $pagesRead = 0;
+    $seenPages = [];
+    $exists = ap_db()->prepare('SELECT id FROM events WHERE type = ? AND object_id = ? LIMIT 1');
+    while (is_array($page) && $pagesRead < $maxPages && $known < $limit) {
+        $pagesRead++;
+        $pid = ap_as_id($page);
+        if (is_string($pid) && $pid !== '') {
+            $seenPages[$pid] = true;
         }
-        $activity = null;
-        $note = null;
-        if (is_string($item) && str_starts_with($item, 'https://')) {
-            $fetched = ap_fetch_as2_object($item);
-            if (!is_array($fetched)) {
+        foreach ($pageItems($page) ?? [] as $item) {
+            if ($known >= $limit) {
+                break;
+            }
+            if (is_string($item) && $sameHost($item)) {
+                // Bare references cost one request each; cap them per run.
+                if ($itemFetches >= 20) {
+                    $skipped++;
+                    continue;
+                }
+                $itemFetches++;
+                $item = ap_fetch_as2_object($item);
+            }
+            if (!is_array($item)) {
                 $skipped++;
                 continue;
             }
-            $t = (string) ($fetched['type'] ?? '');
-            if ($t === 'Create' || $t === 'Announce') {
-                $activity = $fetched;
-            } elseif (in_array($t, ['Note', 'Article', 'Question', 'Page'], true)) {
-                $note = $fetched;
-            } else {
-                $skipped++;
-                continue;
-            }
-        } elseif (is_array($item)) {
             $t = (string) ($item['type'] ?? '');
-            if ($t === 'Create' || $t === 'Announce') {
-                $activity = $item;
-            } elseif (in_array($t, ['Note', 'Article', 'Question', 'Page'], true)) {
-                $note = $item;
-            } else {
+            if (in_array($t, ['Note', 'Article', 'Question', 'Page'], true)) {
+                // A bare Note: give it the Create shape the inbox stores.
+                $item = [
+                    'type' => 'Create',
+                    'actor' => ap_as_id($item['attributedTo'] ?? null) ?: $actorId,
+                    'object' => $item,
+                    'to' => $item['to'] ?? [],
+                    'cc' => $item['cc'] ?? [],
+                ];
+            } elseif ($t !== 'Create') {
+                // Boosts come live through the inbox (their card needs the
+                // original post); other activities are not posts.
                 $skipped++;
                 continue;
             }
-        } else {
-            $skipped++;
-            continue;
-        }
-
-        if ($activity !== null) {
-            $type = (string) ($activity['type'] ?? 'Create');
-            $objectId = ap_as_id($activity['object'] ?? null);
-            $actActor = ap_as_id($activity['actor'] ?? null) ?: $actorId;
-            // Only ingest this actor's own Creates/Announces (not boosted strangers into Home via backfill)
-            if (rtrim((string) $actActor, '/') !== $actorId && $type === 'Create') {
+            $obj = $item['object'] ?? null;
+            $objectId = ap_as_id($obj);
+            $actActor = rtrim((string) (ap_as_id($item['actor'] ?? null) ?: $actorId), '/');
+            $author = is_array($obj) ? rtrim((string) (ap_as_id($obj['attributedTo'] ?? null) ?: $actActor), '/') : $actActor;
+            if ($actActor !== $actorId || $author !== $actorId || !$sameHost($objectId)) {
                 $skipped++;
                 continue;
             }
-            if ($type === 'Announce') {
-                // Skip boosts in backfill — Home gets them live via inbox when relevant
+            $vis = ap_visibility_from_activity($item);
+            if ($vis !== 'public' && $vis !== 'unlisted') {
                 $skipped++;
                 continue;
             }
-            $enriched = ap_enrich_activity_for_feed($activity, $type, $objectId);
+            $exists->execute(['Create', (string) $objectId]);
+            if ($exists->fetch()) {
+                $known++;
+                $skipped++;
+                continue;
+            }
+            $enriched = ap_enrich_activity_for_feed($item, 'Create', $objectId);
             $summary = $enriched['summary'] ?? null;
             $media = $enriched['media'] ?? [];
             $replyTo = $enriched['in_reply_to'] ?? null;
@@ -10853,107 +10898,34 @@ function ap_outbox_backfill_actor(string $actorId, int $limit = 12): array
                 continue;
             }
             $published = null;
-            $obj = $activity['object'] ?? null;
             if (is_array($obj) && !empty($obj['published']) && is_string($obj['published'])) {
                 $published = $obj['published'];
-            } elseif (!empty($activity['published']) && is_string($activity['published'])) {
-                $published = $activity['published'];
-            }
-            $before = ap_db()->prepare('SELECT id FROM events WHERE type = ? AND object_id = ? LIMIT 1');
-            $before->execute(['Create', (string) $objectId]);
-            if ($before->fetch()) {
-                // Still backfill reply pointer if missing
-                if (is_string($replyTo) && $replyTo !== '') {
-                    ap_metrics_record(
-                        'Create',
-                        $actActor,
-                        $objectId,
-                        null,
-                        0,
-                        'local_observe',
-                        null,
-                        null,
-                        null,
-                        $replyTo
-                    );
-                }
-                $skipped++;
-                continue;
+            } elseif (!empty($item['published']) && is_string($item['published'])) {
+                $published = $item['published'];
             }
             ap_metrics_record(
                 'Create',
-                $actActor,
-                $objectId,
+                $actorId,
+                (string) $objectId,
                 null,
                 0,
                 'local_observe',
                 is_string($summary) ? $summary : null,
-                is_array($media) ? $media : null,
+                is_array($media) && $media ? $media : null,
                 $published,
-                is_string($replyTo) ? $replyTo : null
+                is_string($replyTo) ? $replyTo : null,
+                (string) ($enriched['spoiler_text'] ?? ''),
+                !empty($enriched['sensitive']),
+                $vis
             );
+            $known++;
             $imported++;
-            continue;
         }
-
-        // Bare Note
-        $objectId = ap_as_id($note) ?: null;
-        if ($objectId === null) {
-            $skipped++;
-            continue;
+        $next = ap_as_id($page['next'] ?? null);
+        if ($pagesRead >= $maxPages || $known >= $limit || !$sameHost($next) || isset($seenPages[$next])) {
+            break;
         }
-        $summary = null;
-        if (!empty($note['content']) && is_string($note['content'])) {
-            $summary = ap_fix_utf8($note['content']);
-        } elseif (!empty($note['summary']) && is_string($note['summary']) && empty($note['sensitive'])) {
-            // CW-only without content still useful as spoiler text preview
-            $summary = ap_fix_utf8($note['summary']);
-        }
-        $media = function_exists('ap_extract_media_urls') ? ap_extract_media_urls($note) : [];
-        $replyTo = ap_as_id($note['inReplyTo'] ?? null);
-        if (is_string($replyTo) && str_starts_with($replyTo, 'https://')) {
-            $replyTo = rtrim($replyTo, '/');
-        } else {
-            $replyTo = null;
-        }
-        if (($summary === null || $summary === '') && !$media) {
-            $skipped++;
-            continue;
-        }
-        $published = (!empty($note['published']) && is_string($note['published'])) ? $note['published'] : null;
-        $before = ap_db()->prepare('SELECT id FROM events WHERE type = ? AND object_id = ? LIMIT 1');
-        $before->execute(['Create', $objectId]);
-        if ($before->fetch()) {
-            if ($replyTo !== null) {
-                ap_metrics_record(
-                    'Create',
-                    $actorId,
-                    $objectId,
-                    null,
-                    0,
-                    'local_observe',
-                    null,
-                    null,
-                    null,
-                    $replyTo
-                );
-            }
-            $skipped++;
-            continue;
-        }
-        ap_metrics_record(
-            'Create',
-            $actorId,
-            $objectId,
-            null,
-            0,
-            'local_observe',
-            $summary,
-            $media,
-            $published,
-            $replyTo
-        );
-        $imported++;
+        $page = ap_fetch_as2_object((string) $next);
     }
 
     return ['ok' => true, 'imported' => $imported, 'skipped' => $skipped];

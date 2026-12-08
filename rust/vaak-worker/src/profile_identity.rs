@@ -97,7 +97,7 @@ pub(crate) async fn ask_identity(db:&Client,context:&WarmContext,mut ask:Value)-
   let row=lookup_actor(db,context.cfg(),&actor).await?;
   if row.as_ref().is_none_or(|r|placeholder(&field(r,"username"))){context.actor_checked(db,&actor).await?;}
   let label=label(&actor,row.as_ref());
-  let mut icon=if matches!(actor.as_str(),"https://waffles.baeddel.social/fediverse/blog/admin"|"https://app.wafrn.net/fediverse/blog/admin"){"https://mkultra.monster/img/avatar/wafrn-approvals.webp".into()}else{row.as_ref().map(|r|field(r,"icon_source_url")).unwrap_or_default()};
+  let mut icon=row.as_ref().map(|r|field(r,"icon_source_url")).unwrap_or_default();
   if icon.is_empty(){if let Some(row)=db.query_opt("SELECT public_url FROM remote_media_cache WHERE actor_id=$1 AND kind='avatar' LIMIT 1",&[&actor]).await?{icon=row.get::<_,Option<String>>(0).unwrap_or_default();}}
   (card::php_trim(&field(&label,"display_name")).into(),field(&label,"handle"),crate::actor_warm::account_media_url(&icon,&actor).unwrap_or_else(||fallback.into()))
  };

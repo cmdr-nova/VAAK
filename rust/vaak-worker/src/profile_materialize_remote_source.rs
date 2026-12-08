@@ -1,4 +1,4 @@
-//! Current remote AP first-paint source provider. Remote LIMIT30 membership,
+//! Current remote AP first-paint source provider. Remote LIMIT80 membership,
 //! gateway replacement and classification are separate from local paging.
 use super::*;
 pub(crate) trait RemoteApSourceSession:Sync{
@@ -56,11 +56,11 @@ pub(crate) async fn select_remote_ap(db:&Client,session:&dyn RemoteApSourceSessi
     let mut dependencies=vec![];let aliases=effects::aliases(db,&mut dependencies,&requested).await?;
     let canonical=aliases.first().map(|actor|actor.trim_end_matches('/')).unwrap_or(&requested).to_owned();
     let roots=aliases.iter().map(|actor|actor.trim_end_matches('/')).filter(|actor|!actor.is_empty()).flat_map(|actor|[actor.to_owned(),format!("{actor}/")]).collect::<Vec<_>>();
-    const ORDINARY:&str="SELECT to_jsonb(e) FROM events e WHERE type IN ('Create','Announce') AND actor_id IN(SELECT jsonb_array_elements_text($1::jsonb->'actors')) AND ((summary IS NOT NULL AND summary!='') OR (media_urls IS NOT NULL AND media_urls!='' AND media_urls!='[]') OR (spoiler_text IS NOT NULL AND spoiler_text!='') OR (sensitive IS NOT NULL AND sensitive!=0)) ORDER BY created_at DESC,id DESC LIMIT 30";
+    const ORDINARY:&str="SELECT to_jsonb(e) FROM events e WHERE type IN ('Create','Announce') AND actor_id IN(SELECT jsonb_array_elements_text($1::jsonb->'actors')) AND ((summary IS NOT NULL AND summary!='') OR (media_urls IS NOT NULL AND media_urls!='' AND media_urls!='[]') OR (spoiler_text IS NOT NULL AND spoiler_text!='') OR (sensitive IS NOT NULL AND sensitive!=0)) ORDER BY created_at DESC,id DESC LIMIT 80";
     let mut collector=if roots.is_empty(){vec![]}else{let key=json!({"actors":roots});let rows=Dependency::read(db,ORDINARY,&key).await?;dependencies.push(Dependency::new(ORDINARY,key,rows.clone()));rows};
     let(host,path)=remote_parts(&canonical)?;
     if path.is_empty()||path==host||path=="actor"{
-        const GATEWAY:&str="SELECT to_jsonb(e) FROM events e WHERE type IN ('Create','Announce') AND actor_id LIKE $1::jsonb->>'prefix' AND (type='Announce' OR summary IS NOT NULL AND summary!='' OR media_urls IS NOT NULL AND media_urls!='' AND media_urls!='[]') ORDER BY id DESC LIMIT 30";
+        const GATEWAY:&str="SELECT to_jsonb(e) FROM events e WHERE type IN ('Create','Announce') AND actor_id LIKE $1::jsonb->>'prefix' AND (type='Announce' OR summary IS NOT NULL AND summary!='' OR media_urls IS NOT NULL AND media_urls!='' AND media_urls!='[]') ORDER BY id DESC LIMIT 80";
         let key=json!({"prefix":format!("https://{}/%",host.to_ascii_lowercase())});collector=Dependency::read(db,GATEWAY,&key).await?;dependencies.push(Dependency::new(GATEWAY,key,collector.clone()));
     }
     let buckets=classify(&collector,&own_actor);let normalized=crate::library::card::php_trim(tab).to_ascii_lowercase();let tab=if matches!(normalized.as_str(),"posts"|"replies"|"boosts"|"media"){normalized}else{"posts".into()};let rows=buckets[&tab].clone();
@@ -124,7 +124,7 @@ pub(crate) async fn materialize_remote_ap(db:&Client,session:&dyn RemoteApSource
         fn require_current<'a>(&'a self,db:&'a Client)->std::pin::Pin<Box<dyn std::future::Future<Output=Result<()>>+Send+'a>>{Box::pin(async move{if self.owner>0{let current=db.query_opt("SELECT to_jsonb(u) FROM ap_users u WHERE id=$1::bigint AND disabled_at IS NULL",&[&self.owner]).await?.map(|row|row.get::<_,Value>(0));if current!=self.user{bail!("remote source fixture owner withdrawn")}}Ok(())})}
     }
     #[tokio::test]
-    #[ignore="actual PHP remote AP aliases/LIMIT30/gateway/classifier and exact current source ledger"]
+    #[ignore="actual PHP remote AP aliases/LIMIT80/gateway/classifier and exact current source ledger"]
     async fn actual_remote_ap_sources(){
         let url=std::env::var("LIBRARY_FIXTURE_DB").unwrap();assert!(url.contains("/tmp/"));let db=crate::db::connect(&url).await.unwrap();let mut keys=std::collections::HashSet::new();let mut matched=0;let mut negatives=0;let mut output=vec![];
         for(path,kind)in [("/tmp/vaak-remote-profile-ap-source-reference.json","uppercase"),("/tmp/vaak-remote-profile-ap-source-lower-reference.json","lowercase")]{

@@ -113,7 +113,6 @@ pub(super) async fn mutes(db:&tokio_postgres::Client,cfg:&crate::config::Config,
   if raw.is_empty()||php_trim(&raw)!=raw||!actor.starts_with("https://")||local_host(&actor){bail!("PHP-only muted actor");}
   let mut media_warm=None;
   let avatar=match actor.as_str(){
-   "https://waffles.baeddel.social/fediverse/blog/admin"|"https://app.wafrn.net/fediverse/blog/admin"=>"https://mkultra.monster/img/avatar/wafrn-approvals.webp".to_string(),
    _=>{
     let Some(c)=db.query_opt("SELECT public_url::text,fetched_at::text FROM remote_media_cache WHERE actor_id=$1 AND kind='avatar'",&[&actor]).await? else {bail!("PHP would refresh this avatar")};
     let url:Option<String>=c.get(0);let fetched:Option<String>=c.get(1);

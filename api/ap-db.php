@@ -102,22 +102,15 @@ const AP_WAFRN_APPROVALS_AVATAR = 'https://mkultra.monster/img/avatar/wafrn-appr
 
 /**
  * Optional avatar override for synthetic / notification peers.
- * Used so Wafrn (and similar) alert DMs show a chosen icon in VAAK + Ice Cubes.
+ *
+ * Real accounts are never listed here: the Wafrn admin blogs used to carry
+ * fixed art for approval DMs, which put that art on their profile cards,
+ * Home and notifications while the profile header showed their real icon.
+ * They now use their own avatar everywhere (Rust painters match).
  */
 function ap_peer_avatar_override(string $actorId): ?string
 {
-    static $map = null;
-    if ($map === null) {
-        $wafrn = defined('AP_WAFRN_APPROVALS_AVATAR')
-            ? AP_WAFRN_APPROVALS_AVATAR
-            : 'https://mkultra.monster/img/avatar/wafrn-approvals.webp';
-        $map = [
-            'https://waffles.baeddel.social/fediverse/blog/admin' => $wafrn,
-            'https://app.wafrn.net/fediverse/blog/admin' => $wafrn,
-        ];
-    }
-    $actorId = rtrim(trim($actorId), '/');
-    return $map[$actorId] ?? null;
+    return null;
 }
 
 /** Resolve a local profile icon URL, falling back to the instance default mark. */
