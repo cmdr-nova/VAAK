@@ -9106,9 +9106,20 @@ $adminTlForceRefresh = isset($_GET['_force']);
 $adminTlCachedHasMore = false;
 $adminTlCachedTotal = 0;
 $adminTlStampedeLock = '';
+// An infinite-scroll page that carries a keyset cursor is read from stored
+// rows (Rust tl_html_older). It does not need the ranked index, so skip
+// loading and decoding it, and never wait on a rebuild lock for it: once
+// the index went stale a few minutes into a scroll session, every deeper
+// page paid for it. The PHP fallback below loads it only if Rust misses.
+$adminTlKeysetPage = $isPartial
+    && !$wantNewerPoll
+    && in_array($view, ['home', 'feed', 'local'], true)
+    && !(isset($_GET['shell']) && (string) $_GET['shell'] === '1')
+    && trim((string) ($_GET['max_id'] ?? '')) !== '';
 if (
     !$wantNewerPoll
     && !$adminTlForceRefresh
+    && !$adminTlKeysetPage
     && in_array($view, ['home', 'feed', 'local'], true)
 ) {
     $adminTlCacheKey = admin_tl_cache_key($view, $following);
@@ -9236,6 +9247,9 @@ if (
     }
     // Past the warm head: keyset already-stored posts. No worker, no remote fetch.
     if ($fillOffset > 0 || $fillCursor !== null) {
+        if ($adminTlKeysetPage && !is_array($adminTlRankedCached)) {
+            $adminTlRankedCached = admin_tl_cache_get(admin_tl_cache_key($view, $following));
+        }
         $olderCursor = $fillCursor;
         if ($olderCursor === null && is_array($adminTlRankedCached) && $adminTlRankedCached !== []) {
             $olderCursor = vaak_tl_cursor_unpack(admin_tl_cursor_after_paint($adminTlRankedCached, max(1, $fillOffset)));
@@ -9248,6 +9262,13 @@ if (
             (string) ($vaakActorId ?? ''),
             is_array($adminTlRankedCached) ? $adminTlRankedCached : []
         );
+        // This page never rebuilds the ranked index. Holding the lock until
+        // its 45 s expiry made the next page wait 2 s for a rebuild that
+        // nobody was running.
+        if ($adminTlStampedeLock !== '' && function_exists('ap_redis_unlock')) {
+            ap_redis_unlock($adminTlStampedeLock);
+            $adminTlStampedeLock = '';
+        }
         admin_tl_echo_older_partial($view, $olderPage, $followingIds, $fillOffset + $fillLimit);
         exit;
     }

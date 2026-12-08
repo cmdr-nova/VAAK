@@ -125,11 +125,13 @@
     }
   }
 
+  const BOOST_HYDRATE_SELECTOR = 'article.tweet-boost[data-boost-hydrate="1"], article.tweet-boost[data-boost-hydrate-local="1"], article.tweet[data-create-hydrate="1"]';
   function enqueueBoostHydrates(root) {
     const scope = root || document;
-    scope.querySelectorAll(
-      'article.tweet-boost[data-boost-hydrate="1"], article.tweet-boost[data-boost-hydrate-local="1"], article.tweet[data-create-hydrate="1"]'
-    ).forEach((card) => {
+    const cards = Array.from(scope.querySelectorAll(BOOST_HYDRATE_SELECTOR));
+    // A single card passed in is checked too, not only what it contains.
+    if (scope.matches && scope.matches(BOOST_HYDRATE_SELECTOR)) cards.unshift(scope);
+    cards.forEach((card) => {
       if (card.dataset.boostQueued === '1') return;
       card.dataset.boostQueued = '1';
       boostQueue.push(card);
@@ -370,32 +372,49 @@
     return out;
   }
 
-  function rememberTimelineCard(map, el) {
-    if (!el || !el.getAttribute) return;
+  // Every older page and every new-posts poll compares the incoming cards
+  // with all cards already on screen. Reading each card's links again (one
+  // URL parse per link) made each page slower the deeper the reader went.
+  // A card's identity does not change once painted (a hydrated boost is a new
+  // element), so its keys are worked out once and kept with the element.
+  const cardKeyMemo = new WeakMap();
+  function timelineCardKeys(el) {
+    const cached = cardKeyMemo.get(el);
+    if (cached) return cached;
+    const keys = [];
     const key = timelineCardKey(el);
-    if (key) map[key] = true;
-    explicitCardAliases(el).forEach((id) => { map[id] = true; });
+    if (key) keys.push(key);
+    explicitCardAliases(el).forEach((id) => { keys.push(id); });
     const boost = timelineCardIsBoost(el);
     const rid = el.getAttribute('data-rss-item') || '';
-    if (rid) map['rss:' + rid] = true;
+    if (rid) keys.push('rss:' + rid);
     const bsky = el.getAttribute('data-bsky-uri') || '';
-    if (bsky && !boost) map['bsky:' + bsky] = true;
+    if (bsky && !boost) keys.push('bsky:' + bsky);
     const note = el.getAttribute('data-note-id') || '';
-    if (note && !boost) map[note.replace(/\/$/, '')] = true;
+    if (note && !boost) keys.push(note.replace(/\/$/, ''));
     // A boost's permalink is the original post. Counting that link made the
     // original look already-shown, and skipping it is what let a repainted
     // copy of a visible post through when its id spelling differed.
-    if (boost) return;
-    el.querySelectorAll('a[href*="object="], a[href*="/vaak/@"]').forEach((link) => {
-      const raw = link.getAttribute('href') || '';
-      const m = raw.match(/[?&]object=([^&]+)/);
-      if (m) { try { map[decodeURIComponent(m[1]).replace(/\/$/, '')] = true; } catch (e) {} return; }
-      try {
-        const u = new URL(raw, window.location.href);
-        const short = window.vaakShortStatusTarget && window.vaakShortStatusTarget(u);
-        if (short && short.object) map[short.object.replace(/\/$/, '')] = true;
-      } catch (e2) {}
-    });
+    if (!boost) {
+      el.querySelectorAll('a[href*="object="], a[href*="/vaak/@"]').forEach((link) => {
+        const raw = link.getAttribute('href') || '';
+        const m = raw.match(/[?&]object=([^&]+)/);
+        if (m) { try { keys.push(decodeURIComponent(m[1]).replace(/\/$/, '')); } catch (e) {} return; }
+        try {
+          const u = new URL(raw, window.location.href);
+          const short = window.vaakShortStatusTarget && window.vaakShortStatusTarget(u);
+          if (short && short.object) keys.push(short.object.replace(/\/$/, ''));
+        } catch (e2) {}
+      });
+    }
+    cardKeyMemo.set(el, keys);
+    return keys;
+  }
+
+  function rememberTimelineCard(map, el) {
+    if (!el || !el.getAttribute) return;
+    const keys = timelineCardKeys(el);
+    for (let i = 0; i < keys.length; i++) map[keys[i]] = true;
   }
 
   function cardIsKnown(map, el) {
@@ -451,10 +470,13 @@
     const wrap = document.createElement('div');
     wrap.innerHTML = (html || '').trim();
     const cards = collectPollCards(wrap);
+    // One read of what is on screen per page. Dropping ancestors below only
+    // changes the incoming cards, so the same keys serve both passes.
+    const known = seenKeys();
     if (opts && opts.dropKnownAncestors) {
       // An older page can carry a self-reply whose parent is already on
       // screen (ranked order). Keep the new reply, drop its repainted parent.
-      const onScreen = seenKeys();
+      const onScreen = Object.assign({}, known);
       cards.forEach((el) => {
         if (!el.classList.contains('tweet-thread')) return;
         el.querySelectorAll('.tweet-thread-seg--ancestor').forEach((ancestor) => {
@@ -472,7 +494,6 @@
       if (sort <= 0) everySorted = false;
       else if (sort > sortCeiling) sortCeiling = sort;
     });
-    const known = seenKeys();
     // Raw selected entries and painted thread wrappers are different counts.
     // Count new source entries before folding their shared parent.
     const sourceKnown = Object.assign({}, known);
@@ -1018,13 +1039,20 @@
           // Append-only: do NOT "restore" scroll after the await. That fought the
           // ↑ button — user scrolls up during loadMore, then we yanked them back
           // to the sentinel and IntersectionObserver looped.
+          const lastBefore = items.lastElementChild;
           items.insertAdjacentHTML('beforeend', filteredPage.html);
           inserted = true;
-          if (typeof window.novaEnhanceTweetFolds === 'function') {
-            window.novaEnhanceTweetFolds(items);
-          }
-          if (typeof window.novaEnqueueBoostHydrates === 'function') {
-            window.novaEnqueueBoostHydrates(items);
+          // Only the cards this page added: walking the whole feed each page
+          // grew with scroll depth.
+          let added = lastBefore ? lastBefore.nextElementSibling : items.firstElementChild;
+          while (added) {
+            if (typeof window.novaEnhanceTweetFolds === 'function') {
+              window.novaEnhanceTweetFolds(added);
+            }
+            if (typeof window.novaEnqueueBoostHydrates === 'function') {
+              window.novaEnqueueBoostHydrates(added);
+            }
+            added = added.nextElementSibling;
           }
           break;
         }
