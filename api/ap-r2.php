@@ -761,6 +761,52 @@ function ap_masto_media_entity(array $row): array
     ];
 }
 
+/**
+ * Wafrn-compatible 3D model notice (Wafrn PR 1036). Servers that cannot show a
+ * .glb get a link to the post in the content; the `3DModelNotice` tag names
+ * that exact HTML so servers that show the model (Wafrn, VAAK) strip it again.
+ * $note must already carry its attachments.
+ */
+function ap_note_add_model_notice(array $note, string $postUrl): array
+{
+    $hasModel = false;
+    foreach ((array) ($note['attachment'] ?? []) as $att) {
+        if (is_array($att) && strtolower((string) ($att['mediaType'] ?? '')) === 'model/gltf-binary') {
+            $hasModel = true;
+            break;
+        }
+    }
+    if (!$hasModel || !str_starts_with($postUrl, 'https://')) {
+        return $note;
+    }
+    $host = (string) (parse_url($postUrl, PHP_URL_HOST) ?? '');
+    $notice = '<p><a href="' . htmlspecialchars($postUrl, ENT_QUOTES, 'UTF-8') . '">View this post on '
+        . htmlspecialchars($host, ENT_QUOTES, 'UTF-8') . ' to see the 3D model</a></p>';
+    $content = is_string($note['content'] ?? null) ? $note['content'] : '';
+    if (!str_contains($content, $notice)) {
+        $note['content'] = $content . $notice;
+        if (isset($note['contentMap']) && is_array($note['contentMap'])) {
+            foreach ($note['contentMap'] as $lang => $html) {
+                if (is_string($html) && !str_contains($html, $notice)) {
+                    $note['contentMap'][$lang] = $html . $notice;
+                }
+            }
+        }
+    }
+    $tags = isset($note['tag']) && is_array($note['tag']) ? $note['tag'] : [];
+    if (isset($tags['type'])) {
+        $tags = [$tags];
+    }
+    foreach ($tags as $tag) {
+        if (is_array($tag) && ($tag['type'] ?? '') === '3DModelNotice') {
+            return $note;
+        }
+    }
+    $tags[] = ['type' => '3DModelNotice', 'representation' => $notice];
+    $note['tag'] = $tags;
+    return $note;
+}
+
 /** ActivityPub attachment objects from masto_media rows. */
 function ap_media_as2_attachments(array $rows): array
 {
