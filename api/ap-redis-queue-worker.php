@@ -32,6 +32,12 @@ while (true) {
         if ($once) break;
         continue;
     }
+    // The job runner, when it is up, runs the drain with a time limit.
+    $jobType = ['actions' => 'action-queue', 'publish-delivery' => 'publish-delivery'][$queue] ?? null;
+    if ($jobType !== null && ap_jobs_enqueue($jobType)) {
+        if ($once) break;
+        continue;
+    }
     $php = function_exists('ap_php_cli_binary') ? ap_php_cli_binary() : '/usr/bin/php';
     if ($php === '' || str_contains($php, 'php-fpm')) {
         $php = is_executable('/usr/bin/php8.3') ? '/usr/bin/php8.3' : '/usr/bin/php';

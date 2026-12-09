@@ -9,6 +9,7 @@ require_once __DIR__ . '/ap-version.php';
 
 require_once __DIR__ . '/ap-redis.php';
 require_once __DIR__ . '/ap-net-guard.php';
+require_once __DIR__ . '/ap-jobs.php';
 require_once __DIR__ . '/ap-public-doc.php';
 require_once __DIR__ . '/ap-recommendations.php';
 require_once __DIR__ . '/ap-follow-state.php';

@@ -1,0 +1,24 @@
+[Unit]
+Description=VAAK background job runner (api/ap-jobs.php)
+After=redis-server.service postgresql.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/srv/mkultra/html/api
+Environment=AP_DB_DSN=pgsql:dbname=novalandia
+Environment=VAAK_FEATURE_BLUESKY_TAB=1
+EnvironmentFile=-/etc/mkultra/vaak.env
+ExecStart=/usr/bin/php /srv/mkultra/html/api/bin/job-runner.php
+Restart=always
+RestartSec=3
+# Jobs run in their own sessions; stopping waits up to 20 s for them, and
+# anything still running finishes on its own.
+KillMode=process
+TimeoutStopSec=30
+Nice=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

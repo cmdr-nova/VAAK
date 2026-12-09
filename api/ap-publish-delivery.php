@@ -25,6 +25,8 @@ function ap_publish_delivery_wake_async(): void
     if (!function_exists('exec') || !function_exists('shell_exec')) return;
     $script = __DIR__ . '/ap-publish-delivery-worker.php';
     if (!is_file($script)) return;
+    // The job runner, when it is up, replaces the pgrep + nohup below.
+    if (function_exists('ap_jobs_enqueue') && ap_jobs_enqueue('publish-delivery')) return;
     $php = function_exists('ap_php_cli_binary') ? ap_php_cli_binary() : '/usr/bin/php';
     if ($php === '' || str_contains($php, 'php-fpm')) {
         $php = is_executable('/usr/bin/php8.3') ? '/usr/bin/php8.3' : '/usr/bin/php';
