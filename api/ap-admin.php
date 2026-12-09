@@ -11813,11 +11813,17 @@ function admin_tl_full_page_inline_rebuild(): bool
  * one follow, unfollow, block, edit or delete makes it unreachable, and an
  * owner the warm loop skipped (idle past a day) has none at all. Serving the
  * previous list at once and rebuilding behind it beats rebuilding before
- * paint. Same window as a stale exact key.
+ * paint. VAAK_TL_LAST_GOOD_SECS, default 7 days (Mastodon keeps an idle
+ * account's Home for 7 days); 0 turns it off. Keep vaak-worker
+ * redis_util::last_good_ttl_secs on the same default.
  */
 function admin_tl_last_good_secs(): int
 {
-    return admin_tl_stale_serve_secs();
+    $raw = trim((string) getenv('VAAK_TL_LAST_GOOD_SECS'));
+    if ($raw === '' || !ctype_digit($raw)) {
+        return 604800;
+    }
+    return (int) $raw;
 }
 
 /**

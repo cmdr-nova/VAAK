@@ -9,7 +9,6 @@ declare(strict_types=1);
  */
 require __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-admin.php', [
-    'admin_tl_stale_serve_secs',
     'admin_tl_last_good_secs',
     'admin_tl_last_good_key',
     'admin_tl_last_good_put',
@@ -43,6 +42,13 @@ function check(bool $ok, string $label): void
     }
     $GLOBALS['checks']++;
 }
+
+putenv('VAAK_TL_LAST_GOOD_SECS');
+check(admin_tl_last_good_secs() === 604800, 'last good window defaults to a week');
+putenv('VAAK_TL_LAST_GOOD_SECS=0');
+admin_tl_last_good_put('v13_home_u5_aon_x', ['ts' => time(), 'ranked' => [['k' => 'outbox', 'id' => 'a']]]);
+check(!isset($GLOBALS['redis']['vaak:timeline:last-good:v1:5:home:aon']) && admin_tl_last_good_get('v13_home_u5_aon_x') === null, '0 turns it off');
+putenv('VAAK_TL_LAST_GOOD_SECS');
 
 check(admin_tl_last_good_key('v13_home_u1_aon_73c8dea2') === 'vaak:timeline:last-good:v1:1:home:aon', 'home key');
 check(admin_tl_last_good_key('v13_local_u12_ana_e3b0c442') === 'vaak:timeline:last-good:v1:12:local:ana', 'local key');
