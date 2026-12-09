@@ -53,6 +53,7 @@ php_tests=(
   api/bin/tl-stale-refresh-smoke.php
   api/bin/webfinger-breaker-smoke.php
   api/bin/search-index-deferred-smoke.php
+  api/bin/search-exact-tag-smoke.php
   api/bin/tl-last-good-smoke.php
   api/bin/tl-full-page-no-inline-rebuild-smoke.php
   api/bin/account-acct-key-error-smoke.php

@@ -13260,14 +13260,71 @@ function ap_masto_search_hashtags(string $q, int $limit): array
         $counts = $filtered;
     }
     arsort($counts, SORT_NUMERIC);
-    $out = [];
+    $names = [];
     foreach ($counts as $name => $uses) {
-        $out[] = ap_masto_tag_entity($name);
-        if (count($out) >= $limit) {
+        $names[] = (string) $name;
+        if (count($names) >= $limit) {
             break;
         }
     }
-    return $out;
+    $exact = ap_masto_search_exact_tag_query($q);
+    if ($exact !== null && (in_array($exact, $names, true) || ap_masto_search_bsky_tag_in_trend_window($exact, time()))) {
+        $names = ap_masto_search_exact_tag_first($names, $exact, $limit);
+    }
+    return array_map('ap_masto_tag_entity', $names);
+}
+
+/**
+ * The tag a search names exactly (#Foo or foo), as Mastodon's
+ * TagSearchService ensure_exact_match does. Null for text that is not one
+ * whole tag, or for an all-digit tag (trends and Tags both drop those).
+ */
+function ap_masto_search_exact_tag_query(string $q): ?string
+{
+    $raw = mb_strtolower(ltrim(trim($q), '#'));
+    $name = ap_masto_normalize_tag_name($raw);
+    return $name !== '' && $name === $raw && !ctype_digit($name) ? $name : null;
+}
+
+/** Exact tag first, once, capped. */
+function ap_masto_search_exact_tag_first(array $names, string $exact, int $limit): array
+{
+    $out = [$exact];
+    foreach ($names as $name) {
+        if ($name !== $exact) {
+            $out[] = $name;
+        }
+    }
+    return array_slice($out, 0, max(0, $limit));
+}
+
+/**
+ * Whether a Bluesky post in the trends window (the same 3000 newest posts of
+ * the last 7 days that On VAAK trends count) uses the tag. The Tags scan
+ * reads only outbox, events and mentions, so a tag trending from Bluesky
+ * came back with no Tags at all.
+ */
+function ap_masto_search_bsky_tag_in_trend_window(string $name, int $now): bool
+{
+    $since = gmdate('c', intdiv($now, 86400) * 86400 - 6 * 86400);
+    try {
+        $st = ap_db()->prepare(
+            "SELECT text FROM (SELECT text FROM bsky_posts WHERE published_at >= ? AND text IS NOT NULL AND text <> '' ORDER BY indexed_at DESC LIMIT 3000) b WHERE strpos(lower(b.text), ?) > 0 LIMIT 50"
+        );
+        $st->execute([$since, '#' . $name]);
+        foreach ($st->fetchAll() ?: [] as $row) {
+            if (preg_match_all('/#([\p{L}\p{N}_]{1,100})/u', (string) ($row['text'] ?? ''), $m)) {
+                foreach ($m[1] as $tag) {
+                    if (mb_strtolower($tag) === $name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        // No bsky_posts (or no strpos, SQLite fixtures): no Bluesky tags.
+    }
+    return false;
 }
 
 /** Normalize hashtag name (no leading #, lowercase). */
