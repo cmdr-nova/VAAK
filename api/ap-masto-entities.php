@@ -7944,6 +7944,22 @@ function ap_masto_notifications_list_cache_put(
  * @param list<string> $types
  * @return list<array<string,mixed>>|null
  */
+/**
+ * How long the Mastodon API notifications read waits for the Rust worker (ms).
+ * A warm page answers in a few ms. A cold newest page is now a database keyset
+ * read there (VAAK_NOTIF_NEWEST_DB), which can take longer than the old fixed
+ * 350 ms, and the PHP fallback it would replace takes seconds.
+ * VAAK_NOTIF_AXUM_TIMEOUT_MS, default 2000, clamped 300..10000.
+ */
+function ap_masto_notifications_axum_timeout_ms(): int
+{
+    $raw = getenv('VAAK_NOTIF_AXUM_TIMEOUT_MS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 2000;
+    }
+    return max(300, min(10000, (int) $raw));
+}
+
 function ap_masto_notifications_axum_fetch(
     int $limit = 30,
     ?string $maxId = null,
@@ -8014,7 +8030,7 @@ function ap_masto_notifications_axum_fetch(
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT_MS => 120,
-            CURLOPT_TIMEOUT_MS => 350,
+            CURLOPT_TIMEOUT_MS => ap_masto_notifications_axum_timeout_ms(),
             CURLOPT_HTTPHEADER => array_merge(['Accept: application/json', 'Connection: close'], ap_shadow_http_auth_headers()),
             CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$responseHeaders): int {
                 $responseHeaders[] = $line;
