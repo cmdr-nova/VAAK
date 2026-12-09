@@ -3367,7 +3367,9 @@ function ap_masto_api(string $method, string $path): void
         }
         $want = max(1, min(40, $limit));
         $fetch = min(80, max($want, $want * 4));
-        $accounts = ap_masto_search_accounts($q, $resolve, $fetch);
+        $accounts = ap_masto_search_limited(
+            static fn(): array => ap_masto_search_accounts($q, $resolve, $fetch)
+        );
         if ($followingOnly) {
             $accounts = ap_masto_filter_accounts_following($accounts);
         }
@@ -3388,6 +3390,7 @@ function ap_masto_api(string $method, string $path): void
         $q = (string) ($_GET['q'] ?? '');
         $type = isset($_GET['type']) ? (string) $_GET['type'] : null;
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 20;
+        $offset = isset($_GET['offset']) ? (int) $_GET['offset'] : 0;
         $resolve = isset($_GET['resolve']) && ($_GET['resolve'] === '1' || $_GET['resolve'] === 'true');
         $followingOnly = isset($_GET['following']) && ($_GET['following'] === '1' || $_GET['following'] === 'true');
         if ($resolve && !defined('AP_INBOX_LIB_ONLY')) {
@@ -3395,15 +3398,16 @@ function ap_masto_api(string $method, string $path): void
             require_once __DIR__ . '/ap-inbox.php';
         }
         $want = max(1, min(40, $limit));
-        $fetch = min(40, max($want, $want * 2));
-        $result = ap_masto_search($q, $type, $resolve, $fetch);
+        // Index new posts after the response (one request every few seconds
+        // does it), as web Search does since #536. This used to run inline on
+        // every Ice Cubes keystroke.
+        require_once __DIR__ . '/ap-search-native.php';
+        ap_search_native_prepare_index();
+        $result = ap_masto_search_limited(
+            static fn(): array => ap_masto_search($q, $type, $resolve, $want, $offset)
+        );
         if ($followingOnly && !empty($result['accounts']) && is_array($result['accounts'])) {
-            $result['accounts'] = ap_masto_filter_accounts_following($result['accounts']);
-        }
-        // vaak:search: has no viewer id. Filter this response only.
-        $ownerId = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
-        if (function_exists('ap_search_filter_bundle')) {
-            $result = ap_search_filter_bundle($result, $ownerId, $want);
+            $result['accounts'] = array_values(ap_masto_filter_accounts_following($result['accounts']));
         }
         if ($path === '/api/v1/search') {
             // v1 returned hashtags as strings

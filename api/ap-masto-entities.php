@@ -12556,7 +12556,18 @@ function ap_masto_filter_accounts_following(array $accounts): array
     return $out;
 }
 
-function ap_masto_search(string $q, ?string $type = null, bool $resolve = false, int $limit = 20): array
+/**
+ * Mastodon API search (/api/v2/search, /api/v1/search).
+ *
+ * Shaped like Mastodon's SearchService: a pasted URL resolves to that one
+ * account or post (never a text search), @user@host resolves the handle,
+ * everything else reads what is already stored. $offset pages each section
+ * after mutes/blocks are applied, so Ice Cubes' "load more" (offset = rows
+ * it already shows) gets the next rows instead of page one again.
+ *
+ * @return array{accounts:list<array<string,mixed>>,statuses:list<array<string,mixed>>,hashtags:list<array<string,mixed>>}
+ */
+function ap_masto_search(string $q, ?string $type = null, bool $resolve = false, int $limit = 20, int $offset = 0): array
 {
     $q = trim(ap_fix_utf8($q));
     // Bound attacker-controlled query size (DoS / pathological LIKE)
@@ -12564,21 +12575,33 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
         $q = mb_substr($q, 0, 200);
     }
     $limit = max(1, min(40, $limit));
+    $offset = max(0, min(ap_masto_search_max_offset(), $offset));
     $type = $type !== null && $type !== '' ? strtolower(trim($type)) : null;
     if ($type !== null && !in_array($type, ['accounts', 'hashtags', 'statuses'], true)) {
         $type = null;
     }
+    $owner = (int) ap_db_masto_owner_user_id();
+    $empty = ['accounts' => [], 'statuses' => [], 'hashtags' => []];
+    if ($q === '') {
+        return $empty;
+    }
+    if (ap_masto_search_url_query($q)) {
+        return ap_masto_search_page(ap_masto_search_url($q, $type, $resolve), $owner, $limit, $offset);
+    }
+    // Rows needed before filtering: everything up to the end of this page.
+    // A few spare rows cover ones the mute/block filter drops.
+    $gather = min(ap_masto_search_max_offset() + 40, $offset + $limit + 10);
     $searchCacheKey = 'vaak:search:' . hash('sha256', (string) json_encode([
-        'owner' => ap_db_masto_owner_user_id(), 'q' => mb_strtolower($q), 'type' => $type, 'resolve' => $resolve, 'limit' => $limit,
+        'owner' => $owner, 'q' => mb_strtolower($q), 'type' => $type, 'resolve' => $resolve, 'limit' => $gather,
     ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
     $parts = ap_masto_search_query_parts($q);
     $cachedSearch = ap_redis_json_get($searchCacheKey);
     if (is_array($cachedSearch)
         && isset($cachedSearch['accounts'], $cachedSearch['statuses'], $cachedSearch['hashtags'])) {
         if (($type === null || $type === 'hashtags') && !($type === null && !empty($parts['is_host']))) {
-            $cachedSearch['hashtags'] = ap_masto_search_hashtags($q, $limit);
+            $cachedSearch['hashtags'] = ap_masto_search_hashtags($q, $gather);
         }
-        return ap_search_filter_bundle($cachedSearch, ap_db_masto_owner_user_id(), $limit);
+        return ap_masto_search_page($cachedSearch, $owner, $limit, $offset);
     }
     $wantAccounts = $type === null || $type === 'accounts';
     $wantTags = $type === null || $type === 'hashtags';
@@ -12590,9 +12613,9 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
         $wantStatuses = false;
     }
 
-    $accounts = $wantAccounts ? ap_masto_search_accounts($q, $resolve, $limit) : [];
-    $hashtags = $wantTags ? ap_masto_search_hashtags($q, $limit) : [];
-    $statuses = $wantStatuses ? ap_masto_search_statuses($q, $limit) : [];
+    $accounts = $wantAccounts ? ap_masto_search_accounts($q, $resolve, $gather) : [];
+    $hashtags = $wantTags ? ap_masto_search_hashtags($q, $gather) : [];
+    $statuses = $wantStatuses ? ap_masto_search_statuses($q, $gather) : [];
     // Flatten boost wrappers + fix ids/meta so Ice Cubes SearchResults (All) decodes
     $statuses = ap_masto_search_sanitize_statuses($statuses);
     $accounts = ap_masto_search_sanitize_accounts($accounts);
@@ -12602,9 +12625,373 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
         'statuses' => $statuses,
         'hashtags' => $hashtags,
     ];
-    $searchTtl = function_exists('ap_redis_search_ttl') ? ap_redis_search_ttl() : 45;
-    ap_redis_json_set($searchCacheKey, $result, $searchTtl);
-    return $result;
+    // A section cut short by the time budget is not cached: the next
+    // keystroke or retry gets a fresh, complete try.
+    if (!ap_masto_search_budget_spent()) {
+        $searchTtl = function_exists('ap_redis_search_ttl') ? ap_redis_search_ttl() : 45;
+        ap_redis_json_set($searchCacheKey, $result, $searchTtl);
+    }
+    return ap_masto_search_page($result, $owner, $limit, $offset);
+}
+
+/** Deepest offset served. Mastodon caps paging the same way; 6 pages of 20. */
+function ap_masto_search_max_offset(): int
+{
+    return 100;
+}
+
+/**
+ * Mutes/blocks/consent filter, then one page. Filtering comes first so the
+ * offset Ice Cubes sends (rows it already shows) lines up with these rows.
+ *
+ * @param array<string,mixed> $bundle
+ * @return array{accounts:list<array<string,mixed>>,statuses:list<array<string,mixed>>,hashtags:list<array<string,mixed>>}
+ */
+function ap_masto_search_page(array $bundle, int $owner, int $limit, int $offset): array
+{
+    $bundle = ap_search_filter_bundle($bundle, $owner, $offset + $limit);
+    $out = [];
+    foreach (['accounts', 'statuses', 'hashtags'] as $section) {
+        $rows = is_array($bundle[$section] ?? null) ? array_values($bundle[$section]) : [];
+        $out[$section] = array_slice($rows, $offset, $limit);
+    }
+    // Mastodon has four visibilities. Ice Cubes refuses the whole reply when
+    // one post says "local", so local-only posts read as unlisted here.
+    foreach ($out['statuses'] as $i => $status) {
+        if (is_array($status)) {
+            $out['statuses'][$i]['visibility'] = ap_masto_api_visibility($status['visibility'] ?? 'public');
+        }
+    }
+    return $out;
+}
+
+/**
+ * Time budget for one Mastodon API search. Optional sources (fuzzy scans,
+ * Bluesky handle lookups) are skipped once it is spent, the way Mastodon
+ * gives every search a hard limit instead of letting it hang the client.
+ * Ice Cubes drops the request on every keystroke, so a slow answer is never
+ * seen at all. Web Search sets no budget and keeps its old behaviour.
+ */
+function ap_masto_search_budget_start(float $seconds): void
+{
+    $GLOBALS['vaak_masto_search_deadline'] = microtime(true) + max(0.1, $seconds);
+    $GLOBALS['vaak_masto_search_budget_spent'] = false;
+}
+
+function ap_masto_search_budget_end(): void
+{
+    unset($GLOBALS['vaak_masto_search_deadline'], $GLOBALS['vaak_masto_search_budget_spent']);
+}
+
+/**
+ * Run one Mastodon API search under its hard limits: the budget above for
+ * optional sources (VAAK_MASTO_SEARCH_BUDGET_SECS, default 4) and a 2 s
+ * ceiling per SQL query, restored to the usual 30 s afterwards. A query that
+ * hits the ceiling throws inside its own try block, so only that source is
+ * left out.
+ */
+function ap_masto_search_limited(callable $search): mixed
+{
+    $budget = (float) (getenv('VAAK_MASTO_SEARCH_BUDGET_SECS') ?: 4);
+    ap_masto_search_budget_start($budget);
+    $pgsql = false;
+    try {
+        $pgsql = ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+        if ($pgsql) {
+            ap_db()->exec("SET statement_timeout = '2s'");
+        }
+        return $search();
+    } finally {
+        if ($pgsql) {
+            ap_db()->exec("SET statement_timeout = '30s'");
+        }
+        ap_masto_search_budget_end();
+    }
+}
+
+/** True inside a Mastodon API search (a budget is running). */
+function ap_masto_search_api_mode(): bool
+{
+    return isset($GLOBALS['vaak_masto_search_deadline']);
+}
+
+/** Seconds left; INF when no budget runs. */
+function ap_masto_search_budget_left(): float
+{
+    $deadline = $GLOBALS['vaak_masto_search_deadline'] ?? null;
+    return is_float($deadline) ? $deadline - microtime(true) : INF;
+}
+
+/**
+ * Whether an optional step may start: it needs at least $needs seconds.
+ * A refusal marks the search as cut short (not cached).
+ */
+function ap_masto_search_budget_allows(float $needs = 0.0): bool
+{
+    if (ap_masto_search_budget_left() > $needs) {
+        return true;
+    }
+    $GLOBALS['vaak_masto_search_budget_spent'] = true;
+    return false;
+}
+
+function ap_masto_search_budget_spent(): bool
+{
+    return !empty($GLOBALS['vaak_masto_search_budget_spent']);
+}
+
+/**
+ * A pasted link with a path (a profile or a post). Bare instance URLs such
+ * as https://misskey.io/ stay instance browses.
+ */
+function ap_masto_search_url_query(string $q): bool
+{
+    if (!preg_match('#^https?://[^\s/]+(/\S*)?$#i', $q)) {
+        return false;
+    }
+    $path = (string) (parse_url($q, PHP_URL_PATH) ?? '');
+    return trim($path, '/') !== '';
+}
+
+/**
+ * Mastodon ResolveURLService for search: a link becomes that one post or
+ * that one account, never a text match. Ice Cubes asks this way when a post
+ * links to another post (quote embeds, type=statuses) and when a profile or
+ * post link is tapped. Network fetches happen only with resolve=true.
+ *
+ * @return array{accounts:list<array<string,mixed>>,statuses:list<array<string,mixed>>,hashtags:list<array<string,mixed>>}
+ */
+function ap_masto_search_url(string $url, ?string $type, bool $resolve): array
+{
+    $out = ['accounts' => [], 'statuses' => [], 'hashtags' => []];
+    $url = trim($url);
+    if (str_starts_with(strtolower($url), 'http://')) {
+        $url = 'https://' . substr($url, 7);
+    }
+    $isStatus = ap_masto_url_looks_like_status($url);
+    if ($isStatus && ($type === null || $type === 'statuses')) {
+        $status = ap_masto_search_status_for_url($url, $resolve);
+        if (is_array($status)) {
+            $out['statuses'] = ap_masto_search_sanitize_statuses([$status]);
+        }
+        return $out;
+    }
+    if (!$isStatus && ($type === null || $type === 'accounts')) {
+        $actorId = ap_masto_search_actor_for_url($url, $resolve);
+        if (is_string($actorId) && $actorId !== '') {
+            try {
+                $out['accounts'] = ap_masto_search_sanitize_accounts([ap_masto_remote_account($actorId)]);
+            } catch (Throwable $e) {
+                // No account entity: no hit.
+            }
+        }
+    }
+    return $out;
+}
+
+/** A stored post (local note, event or mention) as a Mastodon status. */
+function ap_masto_search_stored_status(string $objectUrl): ?array
+{
+    $objectUrl = rtrim(ap_masto_mention_target_object_id(trim($objectUrl)), '/');
+    if ($objectUrl === '' || !str_starts_with($objectUrl, 'https://')) {
+        return null;
+    }
+    try {
+        $local = function_exists('ap_masto_status_by_note_id') ? ap_masto_status_by_note_id($objectUrl) : null;
+        if (is_array($local)) {
+            return ap_masto_status_from_row($local);
+        }
+        $event = function_exists('ap_event_by_object_id') ? ap_event_by_object_id($objectUrl) : null;
+        if (is_array($event)) {
+            if (($event['action_taken'] ?? '') === 'deleted'
+                || in_array((string) ($event['type'] ?? ''), ['Delete', 'Tombstone'], true)) {
+                return null;
+            }
+            $status = ap_masto_status_from_event($event);
+            return is_array($status) ? $status : null;
+        }
+        $st = ap_db()->prepare(
+            'SELECT * FROM mentions WHERE (object_id = ? OR object_id = ?) AND owner_user_id = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 1'
+        );
+        $st->execute([$objectUrl, $objectUrl . '/', (int) ap_db_masto_owner_user_id()]);
+        $mention = $st->fetch();
+        if (is_array($mention)) {
+            return ap_masto_status_from_mention($mention);
+        }
+    } catch (Throwable $e) {
+        // Not stored in a readable form.
+    }
+    return null;
+}
+
+/**
+ * Status for a post link. Stored copies first, including the Mastodon
+ * /users/x/statuses/N form of a https://host/@x/N web link, so a post we
+ * already have needs no fetch. Then, with resolve, the AS2 fetch that the
+ * web Search uses for pasted links.
+ */
+function ap_masto_search_status_for_url(string $url, bool $resolve): ?array
+{
+    $candidates = [$url];
+    if (preg_match('#^(https://[^/]+)/@([A-Za-z0-9_.\-]+)/(\d+)/?$#', $url, $m)) {
+        $candidates[] = $m[1] . '/users/' . $m[2] . '/statuses/' . $m[3];
+    }
+    foreach ($candidates as $candidate) {
+        $status = ap_masto_search_stored_status($candidate);
+        if (is_array($status)) {
+            return $status;
+        }
+    }
+    if (!$resolve || !ap_masto_search_budget_allows(1.0)) {
+        return null;
+    }
+    if (!function_exists('ap_fetch_as2_object')) {
+        if (!defined('AP_INBOX_LIB_ONLY')) {
+            define('AP_INBOX_LIB_ONLY', true);
+        }
+        require_once __DIR__ . '/ap-inbox.php';
+    }
+    try {
+        $resolved = ap_masto_resolve_pasted_status_url($url);
+    } catch (Throwable $e) {
+        return null;
+    }
+    return is_string($resolved) && $resolved !== '' ? ap_masto_search_stored_status($resolved) : null;
+}
+
+/**
+ * Actor id for a profile link: our own people, then a stored remote actor,
+ * then (resolve) WebFinger for /@user links or the actor document.
+ */
+function ap_masto_search_actor_for_url(string $url, bool $resolve): ?string
+{
+    $url = rtrim($url, '/');
+    $host = strtolower((string) (parse_url($url, PHP_URL_HOST) ?? ''));
+    $path = (string) (parse_url($url, PHP_URL_PATH) ?? '');
+    if ($host === '' || !str_starts_with($url, 'https://')) {
+        return null;
+    }
+    $ourHosts = ['mkultra.monster', 'www.mkultra.monster', 'vaak.monster', 'www.vaak.monster'];
+    if (in_array($host, $ourHosts, true)
+        && preg_match('#^/(?:vaak/)?(?:@|users/|ap/users/)([A-Za-z0-9_]+)$#', $path, $lm)) {
+        $row = function_exists('ap_local_user_by_username') ? ap_local_user_by_username(strtolower($lm[1])) : null;
+        return is_array($row) ? rtrim((string) ($row['actor_id'] ?? ''), '/') ?: null : null;
+    }
+    // Bluesky profile links: the same handle lookup the accounts search does.
+    if (($host === 'bsky.app' || $host === 'www.bsky.app')
+        && preg_match('#^/profile/([A-Za-z0-9.:\-]+)$#', $path, $bm)) {
+        foreach (ap_masto_search_accounts($bm[1], $resolve, 1) as $acct) {
+            $hit = rtrim((string) ($acct['url'] ?? ''), '/');
+            if (str_starts_with($hit, 'https://bsky.app/profile/')) {
+                return $hit;
+            }
+        }
+        return null;
+    }
+    try {
+        $st = ap_db()->prepare('SELECT actor_id FROM remote_actors WHERE actor_id = ? OR actor_id = ? LIMIT 1');
+        $st->execute([$url, $url . '/']);
+        $known = $st->fetchColumn();
+        if (is_string($known) && $known !== '') {
+            return rtrim($known, '/');
+        }
+    } catch (Throwable $e) {
+        // fall through
+    }
+    $handle = null;
+    if (preg_match('#^/@([A-Za-z0-9_.\-]+)$#', $path, $hm)) {
+        $handle = $hm[1] . '@' . $host;
+    }
+    if ($handle !== null && function_exists('ap_remote_actor_id_by_acct')) {
+        $stored = ap_remote_actor_id_by_acct(explode('@', $handle)[0], $host);
+        if (is_string($stored) && $stored !== '') {
+            return rtrim($stored, '/');
+        }
+    }
+    if (!$resolve || !ap_masto_search_budget_allows(1.0)) {
+        return null;
+    }
+    if (!function_exists('ap_resolve_actor_ref') || !function_exists('ap_fetch_actor_doc')) {
+        if (!defined('AP_INBOX_LIB_ONLY')) {
+            define('AP_INBOX_LIB_ONLY', true);
+        }
+        require_once __DIR__ . '/ap-inbox.php';
+    }
+    try {
+        if ($handle !== null) {
+            $resolved = ap_resolve_actor_ref('@' . $handle);
+            return is_string($resolved) && $resolved !== ''
+                ? ap_masto_search_remember_actor($resolved, $handle)
+                : null;
+        }
+        // Other profile paths (/users/x, /u/x, /profile/x): the link is the
+        // actor id on most servers. ap_fetch_actor_doc keeps the SSRF guards.
+        return ap_masto_search_remember_actor($url, null);
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+/**
+ * Fetch and store an actor document unless a fresh copy is stored, as the
+ * @user@host resolve does. Returns the canonical actor id, or null when the
+ * document cannot be read.
+ */
+function ap_masto_search_remember_actor(string $actorId, ?string $handle): ?string
+{
+    $actorId = rtrim($actorId, '/');
+    $fresh = function_exists('ap_remote_actor_profile_fresh_for_resolve')
+        && ap_remote_actor_profile_fresh_for_resolve($actorId);
+    if ($fresh) {
+        if ($handle !== null && function_exists('ap_remote_actor_acct_put')) {
+            // Keep acct map warm even when we skipped the network fetch.
+            ap_remote_actor_acct_put($handle, $actorId);
+        }
+        return $actorId;
+    }
+    if (!function_exists('ap_fetch_actor_doc')) {
+        return $handle !== null ? $actorId : null;
+    }
+    $doc = ap_fetch_actor_doc($actorId);
+    if (!is_array($doc)) {
+        // WebFinger already vouched for a handle; a bare link did not.
+        return $handle !== null ? $actorId : null;
+    }
+    $canon = function_exists('ap_as_id') ? ap_as_id($doc['id'] ?? null) : null;
+    $resolved = is_string($canon) && $canon !== '' ? rtrim($canon, '/') : $actorId;
+    if (function_exists('ap_remote_actor_upsert')) {
+        $uname = isset($doc['preferredUsername']) && is_string($doc['preferredUsername'])
+            ? $doc['preferredUsername'] : null;
+        $dname = isset($doc['name']) && is_string($doc['name']) ? $doc['name'] : $uname;
+        $host = parse_url($resolved, PHP_URL_HOST);
+        $icon = null;
+        if (is_array($doc['icon'] ?? null) && is_string($doc['icon']['url'] ?? null)) {
+            $icon = $doc['icon']['url'];
+        } elseif (is_string($doc['icon'] ?? null)) {
+            $icon = $doc['icon'];
+        }
+        $image = null;
+        if (is_array($doc['image'] ?? null) && is_string($doc['image']['url'] ?? null)) {
+            $image = $doc['image']['url'];
+        }
+        $summaryHtml = null;
+        if (!empty($doc['summary']) && is_string($doc['summary'])) {
+            $summaryHtml = trim($doc['summary']) ?: null;
+        }
+        $profileJson = (!empty($doc['attachment']) && is_array($doc['attachment']))
+            ? $doc['attachment']
+            : null;
+        ap_remote_actor_upsert($resolved, [
+            'username' => $uname,
+            'display_name' => $dname,
+            'host' => is_string($host) ? $host : null,
+            'summary' => $summaryHtml,
+            'profile_json' => $profileJson,
+            'icon_source_url' => $icon,
+            'image_source_url' => $image,
+        ]);
+    }
+    return $resolved;
 }
 
 /**
@@ -12936,7 +13323,10 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
                 require_once __DIR__ . '/ap-bsky.php';
             }
         }
-        if ($bskyHandleCand !== '' && function_exists('ap_bsky_tab_enabled') && ap_bsky_tab_enabled()) {
+        // Bluesky lookups can wait up to 8 s each; under the API budget they
+        // only start with time to spare.
+        if ($bskyHandleCand !== '' && function_exists('ap_bsky_tab_enabled') && ap_bsky_tab_enabled()
+            && ap_masto_search_budget_allows(2.0)) {
             $ownerForBsky = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
             if ($ownerForBsky < 1) {
                 $ownerForBsky = (int) ($GLOBALS['vaak_owner_id'] ?? 0);
@@ -12961,7 +13351,7 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
             // Public AppView fallback when no session owner (guest) or getProfile failed.
             if ($profile === null && function_exists('ap_bsky_xrpc') && defined('AP_BSKY_PUBLIC_API')) {
                 $actorQ = is_string($did) && $did !== '' ? $did : $bskyHandleCand;
-                $pub = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.actor.getProfile', 'GET', ['actor' => $actorQ], null, null, 8);
+                $pub = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.actor.getProfile', 'GET', ['actor' => $actorQ], null, null, ap_masto_search_api_mode() ? 3 : 8);
                 if (!empty($pub['ok']) && is_array($pub['json'] ?? null)) {
                     $profile = $pub['json'];
                 }
@@ -13004,50 +13394,7 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
             if (is_string($resolved) && $resolved !== '') {
                 // Skip sync AS2 when flat/PG already has a fresh non-placeholder row
                 // (acct Redis + PG resolve above already avoided a second WebFinger).
-                $fresh = function_exists('ap_remote_actor_profile_fresh_for_resolve')
-                    && ap_remote_actor_profile_fresh_for_resolve($resolved);
-                if (!$fresh && function_exists('ap_fetch_actor_doc')) {
-                    $doc = ap_fetch_actor_doc($resolved);
-                    if (is_array($doc)) {
-                        $canon = function_exists('ap_as_id') ? ap_as_id($doc['id'] ?? null) : null;
-                        $resolved = is_string($canon) && $canon !== '' ? $canon : $resolved;
-                        if (function_exists('ap_remote_actor_upsert')) {
-                            $uname = isset($doc['preferredUsername']) && is_string($doc['preferredUsername'])
-                                ? $doc['preferredUsername'] : null;
-                            $dname = isset($doc['name']) && is_string($doc['name']) ? $doc['name'] : $uname;
-                            $host = parse_url($resolved, PHP_URL_HOST);
-                            $icon = null;
-                            if (is_array($doc['icon'] ?? null) && is_string($doc['icon']['url'] ?? null)) {
-                                $icon = $doc['icon']['url'];
-                            } elseif (is_string($doc['icon'] ?? null)) {
-                                $icon = $doc['icon'];
-                            }
-                            $image = null;
-                            if (is_array($doc['image'] ?? null) && is_string($doc['image']['url'] ?? null)) {
-                                $image = $doc['image']['url'];
-                            }
-                            $summaryHtml = null;
-                            if (!empty($doc['summary']) && is_string($doc['summary'])) {
-                                $summaryHtml = trim($doc['summary']) ?: null;
-                            }
-                            $profileJson = (!empty($doc['attachment']) && is_array($doc['attachment']))
-                                ? $doc['attachment']
-                                : null;
-                            ap_remote_actor_upsert($resolved, [
-                                'username' => $uname,
-                                'display_name' => $dname,
-                                'host' => is_string($host) ? $host : null,
-                                'summary' => $summaryHtml,
-                                'profile_json' => $profileJson,
-                                'icon_source_url' => $icon,
-                                'image_source_url' => $image,
-                            ]);
-                        }
-                    }
-                } elseif ($fresh && function_exists('ap_remote_actor_acct_put')) {
-                    // Keep acct map warm even when we skipped the network fetch.
-                    ap_remote_actor_acct_put($handle, $resolved);
-                }
+                $resolved = ap_masto_search_remember_actor($resolved, $handle) ?? $resolved;
                 $addActor($resolved);
             }
         }
@@ -13122,7 +13469,7 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
         } catch (Throwable $e) {
             // ignore
         }
-        try {
+        if (ap_masto_search_budget_allows()) try {
             $st = ap_db()->prepare(
                 "SELECT actor_id FROM events
                  WHERE actor_id IS NOT NULL AND lower(COALESCE(host,'')) = ?
@@ -13154,7 +13501,7 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
         }
     }
 
-    try {
+    if (ap_masto_search_budget_allows()) try {
         $st = ap_db()->prepare(
             "SELECT actor_id FROM remote_actors
              WHERE lower(COALESCE(username,'')) LIKE ? $escapeSql
@@ -13172,7 +13519,7 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
     }
 
     // followers has username; following is actor_id + host only
-    try {
+    if (ap_masto_search_budget_allows()) try {
         $st = ap_db()->prepare(
             "SELECT actor_id,owner_actor_id FROM followers
              WHERE lower(COALESCE(username,'')) LIKE ? $escapeSql
@@ -13187,7 +13534,7 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
     } catch (Throwable $e) {
         // ignore
     }
-    try {
+    if (ap_masto_search_budget_allows()) try {
         $st = ap_db()->prepare(
             "SELECT actor_id,owner_actor_id FROM following
              WHERE lower(COALESCE(host,'')) LIKE ? $escapeSql
@@ -13202,8 +13549,9 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
         // ignore
     }
 
-    // Actors seen in mentions / events
-    try {
+    // Actors seen in mentions / events. Mastodon's account search never
+    // reads post text; this scan of every stored mention is web-only.
+    if (!ap_masto_search_api_mode()) try {
         $st = ap_db()->prepare(
             "SELECT actor_id FROM mentions
              WHERE deleted_at IS NULL AND actor_id IS NOT NULL
@@ -17558,6 +17906,10 @@ function ap_masto_search_statuses(string $q, int $limit): array
             // best-effort and the LIKE fallback remains available below.
         }
         foreach ($hits as $hit) {
+            // Under the API budget, answer with the posts built so far.
+            if ($out !== [] && !ap_masto_search_budget_allows()) {
+                break;
+            }
             $source = (string) ($hit['source'] ?? '');
             $pk = (int) ($hit['source_pk'] ?? 0);
             try {
@@ -17628,7 +17980,9 @@ function ap_masto_search_statuses(string $q, int $limit): array
         }
         // LIKE scan only when FTS hydration under-filled (legacy / sparse index).
         // Hashtag queries with indexed bsky_post docs should skip this path.
-        if (count($out) < $limit) {
+        // The Mastodon API reads only the index, as Mastodon does: this scan
+        // walks 30 days of cached Bluesky text.
+        if (count($out) < $limit && !ap_masto_search_api_mode()) {
             try {
                 if (function_exists('ap_bsky_posts_migrate')) {
                     ap_bsky_posts_migrate();
@@ -17674,7 +18028,7 @@ function ap_masto_search_statuses(string $q, int $limit): array
     $likeNeedle = $tagName !== '' ? '#' . $tagName : $qLower;
     $like = '%' . str_replace(['%', '_'], ['\\%', '\\_'], $likeNeedle) . '%';
 
-    try {
+    if (ap_masto_search_budget_allows()) try {
         $st = ap_db()->prepare(
             "SELECT * FROM masto_statuses
              WHERE lower(content_text) LIKE ? $escapeSql
@@ -17692,7 +18046,7 @@ function ap_masto_search_statuses(string $q, int $limit): array
         return $out;
     }
 
-    try {
+    if (ap_masto_search_budget_allows()) try {
         $st = ap_db()->prepare(
             "SELECT * FROM mentions
              WHERE deleted_at IS NULL AND lower(COALESCE(content,'')) LIKE ? $escapeSql
@@ -17711,7 +18065,7 @@ function ap_masto_search_statuses(string $q, int $limit): array
 
     // Federated notes / boosts in the events firehose (hashtag / keyword hits).
     // Relay traffic is often Announce with the post text in summary.
-    try {
+    if (ap_masto_search_budget_allows()) try {
         $st = ap_db()->prepare(
             "SELECT * FROM events
              WHERE summary IS NOT NULL AND summary != ''
@@ -17759,7 +18113,7 @@ function ap_masto_search_statuses(string $q, int $limit): array
 
     // Search the local Bluesky cache as a fallback. This never performs a
     // network request; feed workers are responsible for warming bsky_posts.
-    try {
+    if (ap_masto_search_budget_allows()) try {
         if (function_exists('ap_bsky_posts_migrate')) {
             ap_bsky_posts_migrate();
         }
