@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.125.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.125.0) - 2026-12-09
+
+### ✨ Features
+* Ice Cubes search: resolve links, page with offset, hard time limits by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/542
+* Mastodon API: request deadline, slow and unanswered route counters by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/543
+* Ice Cubes search: fill post authors, cache relationship maps by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/544
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.124.0...v0.125.0
+
 ## [0.124.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.124.0) - 2026-12-09
 
 ### ✨ Features
