@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.122.4](https://github.com/cmdr-nova/VAAK/releases/tag/v0.122.4) - 2026-12-09
+
+### 🐛 Fixes
+* Search: fix exact-tag SQL, also match tags on the trending list by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/539
+### ⚡ Performance
+* Timeline: prefetch the next page a couple of screens ahead by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/538
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.122.3...v0.122.4
+
 ## [0.122.3](https://github.com/cmdr-nova/VAAK/releases/tag/v0.122.3) - 2026-12-09
 
 ### 🐛 Fixes
