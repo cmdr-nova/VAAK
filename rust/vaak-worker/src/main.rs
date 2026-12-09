@@ -118,6 +118,7 @@ mod inbox_accept;
 mod fanout_delivery;
 mod inbox_key_fetch;
 mod inbox_origin;
+mod inbox_route_create;
 mod inbox_route_delete;
 mod inbox_route_follow;
 mod inbox_route_response;
