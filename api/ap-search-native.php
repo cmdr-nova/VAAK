@@ -257,6 +257,9 @@ function ap_search_native_prepare_index(): void
         ap_search_native_prepare_index_now();
         return;
     }
+    // A PHP search later in this request (collector refusal, Mastodon API)
+    // must not index inline either: another request owns that work now.
+    $GLOBALS['vaak_search_index_deferred'] = true;
     if (function_exists('ap_redis_lock') && !ap_redis_lock('search-index-prepare:v1', 5)) {
         return;
     }

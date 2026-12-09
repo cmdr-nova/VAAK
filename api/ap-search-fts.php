@@ -396,8 +396,13 @@ function ap_search_fts_query(string $q, int $limit = 40, string $tagName = ''): 
     if (!ap_search_fts_available()) {
         return [];
     }
-    ap_search_fts_maybe_backfill_slice();
-    ap_search_fts_maybe_index_recent_events();
+    // ap_search_native_prepare_index() moved this work after the response
+    // (web Search and the Mastodon API). Only callers that did not schedule
+    // it, such as CLI tools, still index inline here.
+    if (empty($GLOBALS['vaak_search_index_deferred'])) {
+        ap_search_fts_maybe_backfill_slice();
+        ap_search_fts_maybe_index_recent_events();
+    }
     $match = ap_search_fts_match_query($q, $tagName);
     if ($match === null) {
         return [];
