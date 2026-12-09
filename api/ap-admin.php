@@ -514,11 +514,15 @@ if ($view === 'muted_words') {
 if ($view === 'gallery' || $view === 'vakktok') {
     $view = 'home';
 }
-// Admin-only surfaces (Guestbook / Support / Analytics / Moderation / …)
+// Admin-only surfaces (Moderation / Users / …)
 $vaakAdminOnlyViews = [
     'moderation', 'blocks', 'relays', 'stats', 'queue_health', 'invites', 'users', 'policies',
-    'guestbook', 'support', 'analytics', 'downranking', 'downranked', 'friend_servers', 'approvals',
+    'downranking', 'downranked', 'friend_servers', 'approvals',
 ];
+// The old Site group (Guestbook / Support / Analytics) is gone; old links land on Home.
+if (in_array($view, ['guestbook', 'support', 'analytics'], true)) {
+    $view = 'home';
+}
 // Security is under You for every account (own OAuth tokens / password).
 if (in_array($view, $vaakAdminOnlyViews, true) && !$vaakIsAdmin) {
     $error = 'Admin only.';
@@ -541,72 +545,6 @@ if ($vaakEarlyUnlock) {
     } elseif (session_status() === PHP_SESSION_ACTIVE) {
         session_write_close();
     }
-}
-
-// The website guestbook and subscriber services retain their own direct
-// Basic-Auth-protected endpoints. VAAK admins should not need a second browser
-// password prompt, so proxy the small read/delete operations through the
-// already authenticated VAAK admin session instead. This route is never
-// available to non-admin sessions and does not expose upstream credentials.
-if (isset($_GET['site_api'])) {
-    header('Content-Type: application/json; charset=utf-8');
-    if (!$vaakIsAdmin) {
-        http_response_code(403);
-        echo json_encode(['ok' => false, 'error' => 'Admin only.']);
-        exit;
-    }
-    $siteApi = strtolower(trim((string) $_GET['site_api']));
-    $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
-    $target = null;
-    if ($siteApi === 'guestbook' && $method === 'GET') {
-        $target = 'http://127.0.0.1:8081/admin/guestbook';
-    } elseif ($siteApi === 'guestbook' && $method === 'DELETE') {
-        $entryId = (string) ($_GET['id'] ?? '');
-        if (!preg_match('/^[0-9]+$/', $entryId)) {
-            http_response_code(400);
-            echo json_encode(['ok' => false, 'error' => 'Invalid guestbook entry.']);
-            exit;
-        }
-        $target = 'http://127.0.0.1:8081/admin/guestbook/' . $entryId;
-    } elseif ($siteApi === 'subscribers' && $method === 'GET') {
-        $target = 'http://127.0.0.1:5001/admin/stats';
-    }
-    if ($target === null || !function_exists('curl_init')) {
-        http_response_code(404);
-        echo json_encode(['ok' => false, 'error' => 'Unknown site operation.']);
-        exit;
-    }
-    $ch = curl_init($target);
-    $proxyHeaders = [
-        'X-Admin-Proxy-Auth: 1',
-        'Accept: application/json',
-    ];
-    // The guestbook service requires an approved Origin for destructive
-    // requests. The browser-originated VAAK session is already admin-only;
-    // preserve that origin across the localhost proxy instead of weakening
-    // the service's CSRF guard.
-    if ($siteApi === 'guestbook' && $method === 'DELETE') {
-        $proxyHeaders[] = 'Origin: https://mkultra.monster';
-    }
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_CUSTOMREQUEST => $method,
-        CURLOPT_HTTPHEADER => $proxyHeaders,
-        CURLOPT_CONNECTTIMEOUT => 2,
-        CURLOPT_TIMEOUT => 8,
-    ]);
-    $body = curl_exec($ch);
-    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-    $errorText = curl_error($ch);
-    curl_close($ch);
-    if (!is_string($body) || $body === '') {
-        http_response_code($status >= 400 ? $status : 502);
-        echo json_encode(['ok' => false, 'error' => $errorText !== '' ? $errorText : 'Site service unavailable.']);
-        exit;
-    }
-    http_response_code($status > 0 ? $status : 200);
-    echo $body;
-    exit;
 }
 
 // CSV downloads (basicauth already protects /admin)
@@ -16132,9 +16070,6 @@ function view_title(string $view): string
         'account_switcher' => 'Switch account',
         'about' => 'About VAAK',
         'stats' => 'AP stats',
-        'guestbook' => 'Guestbook',
-        'support' => 'Support',
-        'analytics' => 'Analytics',
         'users' => 'Users',
         default => ucfirst($view),
     };
@@ -31485,7 +31420,6 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       $navYouOpen = ($view === 'rss' || $view === 'profile' || $view === 'blog' || $view === 'queue' || $view === 'drafts');
       $navGamingOpen = ($view === 'phyrian');
       $navAdminOpen = false;
-      $navSiteOpen = false;
       $reportsOpenCount = function_exists('ap_reports_open_count') ? ap_reports_open_count() : 0;
       $approvalsPendingCount = !empty($vaakIsAdmin) && function_exists('ap_registration_pending_count') ? ap_registration_pending_count() : 0;
     ?>
@@ -31606,18 +31540,6 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
         </div>
       </details>
       <?php endif; ?>
-      <hr class="nav-sep">
-      <details class="nav-group" data-nav-key="site" <?= $navSiteOpen ? 'open' : '' ?>>
-        <summary><span class="ico">▤</span><span class="label">Site</span></summary>
-        <div class="nav-sub">
-          <?php if (!empty($vaakIsAdmin)): ?>
-          <a class="<?= $view === 'guestbook' ? 'active' : '' ?>" href="/vaak/?view=guestbook"><span class="ico">✉</span><span class="label">Guestbook</span></a>
-          <a class="<?= $view === 'support' ? 'active' : '' ?>" href="/vaak/?view=support"><span class="ico">$</span><span class="label">Support</span></a>
-          <a class="<?= $view === 'analytics' ? 'active' : '' ?>" href="/vaak/?view=analytics"><span class="ico">◔</span><span class="label">Analytics</span></a>
-          <?php endif; ?>
-          <a href="/"><span class="ico">←</span><span class="label">View site</span></a>
-        </div>
-      </details>
       <hr class="nav-sep">
       <a class="<?= $view === 'about' ? 'active' : '' ?>" href="/vaak/?view=about"><span class="ico">ⓘ</span><span class="label">About VAAK</span></a>
       <a href="/vaak/?logout=1"><span class="ico">⎋</span><span class="label">Log out</span></a>
@@ -31759,7 +31681,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
       }());
     </script>
 
-    <div class="feed<?= in_array($view, ['guestbook','support','analytics'], true) ? ' wide-feed' : '' ?><?= in_array($view, ['home', 'local', 'feed', 'bluesky', 'mentions', 'favourites', 'bookmarks'], true) ? ' timeline-feed' : '' ?><?= $view === 'remote_profile' ? ' remote-profile-feed' : '' ?>">
+    <div class="feed<?= in_array($view, ['home', 'local', 'feed', 'bluesky', 'mentions', 'favourites', 'bookmarks'], true) ? ' timeline-feed' : '' ?><?= $view === 'remote_profile' ? ' remote-profile-feed' : '' ?>">
       <?php if (empty($GLOBALS['vaak_profile_shell']) && empty($GLOBALS['vaak_status_shell'])): ?>
         <div class="vaak-page-pending" id="vaak-shell-ready" role="status" aria-label="Loading"><span class="vaak-spinner" aria-hidden="true"></span></div>
         <?php
@@ -40224,51 +40146,6 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           </div>
         </article>
 
-      <?php elseif ($view === 'guestbook'): ?>
-        <div class="wide">
-          <div class="stat-grid" style="margin-bottom:1rem">
-            <div class="stat"><div class="n" id="gb-total">--</div><div class="l">Total entries</div></div>
-            <div class="stat"><div class="n" id="gb-recent">--</div><div class="l">Recent</div></div>
-            <div class="stat"><div class="n" id="gb-updated" style="font-size:1rem">--</div><div class="l">Last updated</div></div>
-          </div>
-          <input class="search" id="gb-search" placeholder="Search name, email, message…" oninput="filterGuestbook()">
-          <div id="gb-list"><div class="empty">Loading guestbook…</div></div>
-        </div>
-
-      <?php elseif ($view === 'support'): ?>
-        <div class="wide">
-          <div class="stat-grid" style="margin-bottom:1rem">
-            <div class="stat"><div class="n">$<span id="sup-month">--</span></div><div class="l">Total this month</div></div>
-            <div class="stat"><div class="n" id="sup-subs">--</div><div class="l">Active subscriptions</div></div>
-            <div class="stat"><div class="n">$<span id="sup-mrr">--</span></div><div class="l">Monthly recurring</div></div>
-            <div class="stat"><div class="n" id="sup-donations">--</div><div class="l">Recent donations</div></div>
-          </div>
-          <h2 style="font-size:1rem;color:var(--muted)">Recent activity</h2>
-          <div id="sup-activity"><div class="empty">Loading…</div></div>
-          <h2 style="font-size:1rem;color:var(--muted);margin-top:1.25rem">Subscriptions</h2>
-          <div id="sup-subs-list"><div class="empty">Loading…</div></div>
-        </div>
-
-      <?php elseif ($view === 'analytics'): ?>
-        <div class="wide">
-          <div class="stat-grid" style="margin-bottom:1rem">
-            <div class="stat"><div class="n" id="an-today">--</div><div class="l">Visitors today</div></div>
-            <div class="stat"><div class="n" id="an-week">--</div><div class="l">Visitors this week</div></div>
-            <div class="stat"><div class="n" id="an-views-week">--</div><div class="l">Page views (7d)</div></div>
-            <div class="stat"><div class="n" id="an-views-month">--</div><div class="l">Page views (30d)</div></div>
-          </div>
-          <h2 style="font-size:1rem;color:var(--muted)">Popular pages</h2>
-          <div id="an-pages"><div class="empty">Loading…</div></div>
-          <h2 style="font-size:1rem;color:var(--muted);margin-top:1.25rem">Referrers</h2>
-          <div id="an-refs"><div class="empty">Loading…</div></div>
-          <div class="stat-grid" style="margin-top:1rem">
-            <div class="stat"><div class="n" id="an-mobile">--%</div><div class="l">Mobile</div></div>
-            <div class="stat"><div class="n" id="an-desktop">--%</div><div class="l">Desktop</div></div>
-          </div>
-          <h2 style="font-size:1rem;color:var(--muted);margin-top:1.25rem">Browsers</h2>
-          <div id="an-browsers"><div class="empty">Loading…</div></div>
-        </div>
-
       <?php endif; ?>
     </div>
     <?php if (in_array($view, ['home', 'feed', 'local', 'bluesky', 'outbox', 'search', 'favourites', 'bookmarks', 'mentions'], true)): ?>
@@ -40401,7 +40278,7 @@ if (!empty($GLOBALS['vaak_profile_shell'])) {
 
 <?php
 $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
-    && !in_array($view, ['guestbook', 'support', 'analytics', 'security'], true);
+    && $view !== 'security';
 ?>
 <!-- Image lightbox: every page that paints media, guest views included. -->
 <div class="img-lightbox" id="img-lightbox" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Image preview">
@@ -40498,10 +40375,6 @@ $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
 <script src="<?= h(admin_static_asset_url('app/vaak-15.js')) ?>"></script>
 <?php endif; ?>
 
-<?php if (in_array($view, ['guestbook', 'support', 'analytics'], true)): ?>
-<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s16=[<?= json_encode($view) ?>];</script>
-<script src="<?= h(admin_static_asset_url('app/vaak-16.js')) ?>"></script>
-<?php endif; ?>
 <script>
 // Small, opt-in keyboard layer for fast timeline navigation (X-style, but
 // limited to familiar actions and disabled while typing in a form control).

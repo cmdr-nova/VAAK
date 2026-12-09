@@ -300,7 +300,7 @@
       .link-card { max-width: 100%; }
       .link-card__media { flex-basis: 96px; }
       .youtube-link-card--wide { max-width: 100%; width: 100%; }
-      .wide, .feed.wide-feed { max-width: 100%; }
+      .wide { max-width: 100%; }
       .stats-grid, .profile-grid { grid-template-columns: 1fr !important; }
     }
     /* Phone turned sideways: only ~330-430px of height, so the two sticky
@@ -1035,7 +1035,6 @@
     .pill b { color: var(--primary); font-weight: 600; }
 
     .feed { padding: 1rem 1.25rem 3rem; max-width: 720px; }
-    .feed.wide-feed { max-width: 920px; }
 
     .composer, .card, .tweet {
       background: var(--panel);
@@ -2720,11 +2719,6 @@
     .empty + .empty,
     .meta.empty-state + .meta.empty-state { margin-top: .75rem; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; color: var(--muted); word-break: break-all; }
-    .gb-item, .fin-row {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 1rem; margin-bottom: .65rem;
-    }
-    .gb-hd { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: .4rem; }
     .danger { color: var(--danger); }
     .search {
       width: 100%; margin-bottom: .75rem; padding: .65rem .8rem;
