@@ -747,6 +747,25 @@ function ap_fragment_tl_shell_key(int $ownerUserId, string $suffix): string
     return 'vaak:fragment:tl-shell:v1:' . max(0, $ownerUserId) . ':' . ap_fragment_tl_epoch_token($ownerUserId) . ':' . $suffix;
 }
 
+/**
+ * Forget an owner's "last good" ranked lists (admin_tl_last_good_key) after a
+ * block, mute or muted-word change, so a list built before it is never served
+ * while the exact key rebuilds.
+ */
+function ap_timeline_last_good_drop(int $ownerUserId): void
+{
+    if ($ownerUserId < 1) {
+        return;
+    }
+    $keys = [];
+    foreach (['home', 'local', 'feed'] as $view) {
+        foreach (['on', 'off', 'na'] as $mode) {
+            $keys[] = 'vaak:timeline:last-good:v1:' . $ownerUserId . ':' . $view . ':a' . $mode;
+        }
+    }
+    ap_redis_delete(...$keys);
+}
+
 /** Server generation for ranked timeline payloads. Global clear is one INCR. */
 function ap_timeline_ranked_epoch_bump(): void
 {

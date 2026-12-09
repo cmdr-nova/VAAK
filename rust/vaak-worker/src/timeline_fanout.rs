@@ -504,6 +504,9 @@ async fn prepend_owner(
         });
         let redis_key = ranked_redis_key(&ranked_epoch, logical);
         redis_util::json_set(cache, &redis_key, &payload, RANKED_TTL_SECS).await?;
+        if let Err(err) = redis_util::last_good_set(cache, logical, &payload).await {
+            tracing::warn!(%err, "timeline fan-out: last good copy failed");
+        }
         touched += 1;
     }
     Ok(touched)

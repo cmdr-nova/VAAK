@@ -968,6 +968,7 @@ function ap_lists_moderation_cache_clear(?int $ownerUserId = null): void
     }
     unset($GLOBALS['ap_moderation_list_cache'][$ownerUserId]);
     if (function_exists('ap_bsky_hide_did_set_clear_cache')) ap_bsky_hide_did_set_clear_cache($ownerUserId);
+    if (function_exists('ap_timeline_last_good_drop')) ap_timeline_last_good_drop($ownerUserId);
     if (function_exists('ap_timeline_cache_invalidate_owner')) ap_timeline_cache_invalidate_owner($ownerUserId);
     if (function_exists('ap_notification_projection_invalidate_owner')) ap_notification_projection_invalidate_owner($ownerUserId);
 }

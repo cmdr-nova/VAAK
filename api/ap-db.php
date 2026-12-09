@@ -12428,6 +12428,7 @@ function ap_mutes_cache_clear(?int $ownerUserId = null): void
         return;
     }
     ap_mutes_set_cached($ownerUserId, true);
+    if (function_exists('ap_timeline_last_good_drop')) ap_timeline_last_good_drop($ownerUserId);
     ap_timeline_cache_invalidate_owner($ownerUserId);
     ap_notification_projection_invalidate_owner($ownerUserId);
     if (function_exists('ap_trends_policy_epoch_bump')) ap_trends_policy_epoch_bump($ownerUserId);
@@ -13322,6 +13323,7 @@ function ap_user_blocks_cache_clear(?int $ownerUserId = null): void
     if (function_exists('ap_redis_delete')) {
         ap_redis_delete('vaak:relset:v1:blocks-actors:' . $ownerUserId, 'vaak:relset:v2:blocks-actors:' . $ownerUserId, 'vaak:relset:v3:blocks-actors:' . $ownerUserId);
     }
+    if (function_exists('ap_timeline_last_good_drop')) ap_timeline_last_good_drop($ownerUserId);
     ap_timeline_cache_invalidate_owner($ownerUserId);
     if (function_exists('ap_notification_projection_invalidate_owner')) {
         ap_notification_projection_invalidate_owner($ownerUserId);
@@ -14268,6 +14270,7 @@ function ap_muted_words_cache_clear(?int $ownerUserId = null): void
         return;
     }
     ap_muted_words_phrases_cached($ownerUserId, true);
+    if (function_exists('ap_timeline_last_good_drop')) ap_timeline_last_good_drop($ownerUserId);
     ap_timeline_cache_invalidate_owner($ownerUserId);
     if (function_exists('ap_trends_policy_epoch_bump')) ap_trends_policy_epoch_bump($ownerUserId);
 }
