@@ -1917,6 +1917,13 @@
     viewName = liveView;
     syncTimelineKindFlags();
     if (nextView === viewName && !push) return true;
+    // Home tapped while Home is open is a refresh. The first page comes from
+    // the ranked index, which can be older than the live head poll, so the
+    // posts behind the New posts button were thrown away and the list came
+    // back without them. Carry them over and check the head once more after.
+    const sameViewRefresh = nextView === viewName;
+    const carryPendingHtml = (sameViewRefresh && pendingHtml && pendingCount > 0) ? pendingHtml : '';
+    const carryNewestTs = sameViewRefresh ? newestTs : 0;
     window.__vaakNavigationPending = true;
     // The old view's stream/fallback poll must not keep running while the
     // replacement timeline is being rendered.
@@ -1973,6 +1980,21 @@
       const firstSort = items.querySelector('article.tweet[data-sort], article.tweet');
       const firstSortTs = firstSort ? parseInt(firstSort.getAttribute('data-sort') || '0', 10) : 0;
       newestTs = newestHdr > 0 ? newestHdr : (firstSortTs > 0 ? firstSortTs : newestTs);
+      if (carryPendingHtml) {
+        // pendingHtml is empty now, so this keeps only cards the fresh page
+        // does not already show. The offset stays: these rows are not in
+        // the ranked page the server just served.
+        const carried = filterNewHtml(carryPendingHtml);
+        if (carried.count > 0) {
+          const incoming = document.createElement('div');
+          incoming.innerHTML = carried.html;
+          reconcileThreadAncestors(incoming);
+          items.insertAdjacentHTML('afterbegin', carried.html);
+        }
+      }
+      // The poll cursor already moved past what this tab has seen. A stale
+      // page head must not move it back and recount the same posts.
+      if (carryNewestTs > newestTs) newestTs = carryNewestTs;
       items.dataset.newest = String(newestTs);
       if (status) {
         status.textContent = hasMore ? 'Scroll for more…' : (html.trim() ? 'End of timeline' : '');
@@ -2062,6 +2084,16 @@
       ensureNewPostsBtn();
       ensureTimelinePollTimer();
       syncTimelineStreamVisibility();
+      if (sidebarInstalled && sameViewRefresh && items && items.isConnected) {
+        // A refresh should show what is new right now, not wait for the next
+        // poll tick to put it behind the New posts button again.
+        const refreshItems = items;
+        const refreshGeneration = timelineGeneration;
+        Promise.resolve(pollNewer()).then(() => {
+          if (items !== refreshItems || timelineGeneration !== refreshGeneration || !items.isConnected) return;
+          insertPending({ scrollToTop: false });
+        }).catch(() => {});
+      }
       if (sidebarInstalled && items && items.isConnected && document.getElementById('timeline-items') === items
           && items.dataset.view === nextView && typeof window.novaLoadDeferredTrends === 'function') {
         window.novaLoadDeferredTrends(false);

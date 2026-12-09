@@ -294,6 +294,7 @@ function boot(view) {
     window: win,
     document: doc,
     fetch,
+    history: win.history,
     AbortController,
     IntersectionObserver,
     FakeDate,
@@ -823,6 +824,47 @@ function check(ok, label) {
   await parked.flush();
   check(parked.newBtn().textContent === '2 new posts', 'the held post is still counted after the parked timeline resumes');
   check(parked.items === parkedItems && parked.items.children.length === 0, 'resuming still waits for a tap before inserting');
+
+  // Tapping Home while Home is open refreshes page one from the ranked index,
+  // which can be older than the live head poll. The posts behind the button
+  // must survive that refresh instead of being thrown away.
+  const refresh = boot('home');
+  await refresh.advance(5000);
+  refresh.newer()[0].pending.resolve(refresh.response('fresh-1', 2000, { sort: 2000 }));
+  await refresh.flush();
+  check(refresh.newBtn().textContent === '1 new post', 'refresh scenario starts with one post behind the button');
+  const swapping = refresh.win.vaakSwapTimelineView('home', true);
+  await refresh.flush();
+  const pageCall = refresh.calls.find((call) => call.url.includes('offset=0') && !call.url.includes('newer=1'));
+  check(!!pageCall, 'tapping Home on Home fetches page one again');
+  pageCall.pending.resolve(refresh.response('', 0, {
+    body: '<article class="tweet" data-note-id="stale-1" data-sort="900"></article>',
+  }));
+  await refresh.flush();
+  check(await swapping === true, 'the refresh swap finishes');
+  const ids = refresh.items.querySelectorAll('article.tweet').map((el) => el.getAttribute('data-note-id'));
+  check(ids[0] === 'fresh-1' && ids.includes('stale-1'), 'the waiting post is on top of the refreshed list');
+  check(refresh.newBtn().hidden === true && refresh.doc.title === 'VAAK', 'the refresh clears the indicator');
+  check(refresh.items.dataset.newest === '2000', 'a stale page head does not move the poll cursor back');
+  const followUp = refresh.newer().at(-1);
+  check(refresh.newer().length === 2 && followUp.url.includes('since=2000'), 'the refresh checks the live head once more');
+  followUp.pending.resolve(refresh.response('fresh-2', 2100, { sort: 2100 }));
+  await refresh.flush();
+  const after = refresh.items.querySelectorAll('article.tweet').map((el) => el.getAttribute('data-note-id'));
+  check(after[0] === 'fresh-2' && after.length === 3 && refresh.newBtn().hidden === true, 'posts found by that check go straight in, not behind the button');
+
+  const refreshAgain = boot('home');
+  await refreshAgain.advance(5000);
+  refreshAgain.newer()[0].pending.resolve(refreshAgain.response('same-1', 2000, { sort: 2000 }));
+  await refreshAgain.flush();
+  const swapAgain = refreshAgain.win.vaakSwapTimelineView('home', true);
+  await refreshAgain.flush();
+  refreshAgain.calls.find((call) => call.url.includes('offset=0') && !call.url.includes('newer=1')).pending.resolve(refreshAgain.response('', 0, {
+    body: '<article class="tweet" data-note-id="same-1" data-sort="2000"></article><article class="tweet" data-note-id="older" data-sort="900"></article>',
+  }));
+  await refreshAgain.flush();
+  await swapAgain;
+  check(refreshAgain.items.querySelectorAll('article.tweet').length === 2, 'a waiting post the fresh page already has is not painted twice');
 
   // Desktop scroll mode must come from CSS, not the feed's height at boot.
   // A short first page picked window mode and the pinned pill's tap never
