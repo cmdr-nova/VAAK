@@ -9394,16 +9394,22 @@ function admin_tl_full_page_lean_seed(bool $wasFromCache): void
         // A deferred call arrives with $adminTlFromCache already forced true.
         $adminTlFromCache = false;
         $warmLock = $adminTlStampedeLock;
-        try {
-            admin_tl_lean_ranked_warm($view, $following, $adminTlCacheKey);
-            $seeded = admin_tl_cache_get($adminTlCacheKey, 300);
-            if (is_array($seeded) && $seeded !== []) {
-                $adminTlRankedCached = $seeded;
-                $adminTlFromCache = true;
-                $adminTlCachedHasMore = count($seeded) > $tlLimit;
+        // Like Mastodon's 206 + poll: paint the page now, warm in the
+        // background and let the client fill, instead of rebuilding the
+        // ranked index before any post paints.
+        // VAAK_TL_FULL_PAGE_INLINE_REBUILD=1 brings the rebuild back.
+        if (admin_tl_full_page_inline_rebuild()) {
+            try {
+                admin_tl_lean_ranked_warm($view, $following, $adminTlCacheKey);
+                $seeded = admin_tl_cache_get($adminTlCacheKey, 300);
+                if (is_array($seeded) && $seeded !== []) {
+                    $adminTlRankedCached = $seeded;
+                    $adminTlFromCache = true;
+                    $adminTlCachedHasMore = count($seeded) > $tlLimit;
+                }
+            } catch (Throwable $e) {
+                error_log('[ap-admin] lean seed: ' . $e->getMessage());
             }
-        } catch (Throwable $e) {
-            error_log('[ap-admin] lean seed: ' . $e->getMessage());
         }
         if ($adminTlStampedeLock !== '') {
             if (function_exists('ap_redis_unlock')) {
@@ -11793,6 +11799,12 @@ function admin_tl_prefetch_masto_for_slice(array $slice): void
 function admin_tl_stale_serve_secs(): int
 {
     return 3600;
+}
+
+/** Full page loads rebuild a cold ranked index before paint only when this is 1. */
+function admin_tl_full_page_inline_rebuild(): bool
+{
+    return trim((string) getenv('VAAK_TL_FULL_PAGE_INLINE_REBUILD')) === '1';
 }
 
 /**

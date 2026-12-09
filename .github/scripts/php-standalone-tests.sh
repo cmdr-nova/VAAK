@@ -52,6 +52,7 @@ php_tests=(
   api/bin/masto-timeline-paging-smoke.php
   api/bin/tl-stale-refresh-smoke.php
   api/bin/tl-last-good-smoke.php
+  api/bin/tl-full-page-no-inline-rebuild-smoke.php
   api/bin/account-acct-key-error-smoke.php
   api/bin/avatar-refresh-smoke.php
   api/bin/post-media-warm-busy-smoke.php
