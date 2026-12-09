@@ -12,6 +12,17 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.122.2](https://github.com/cmdr-nova/VAAK/releases/tag/v0.122.2) - 2026-12-09
+
+### ⚡ Performance
+* Serve the last good Home list instead of rebuilding before paint by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/531
+* Paint full Home loads without rebuilding a cold ranked index first by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/532
+* Keep the last good Home list for 7 days by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/533
+* Answer a cold newest notifications page from the database by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/534
+* Remember WebFinger misses and trip a breaker on dead hosts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/535
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.122.1...v0.122.2
+
 ## [0.122.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.122.1) - 2026-12-08
 
 ### 🐛 Fixes
