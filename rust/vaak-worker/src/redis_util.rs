@@ -178,9 +178,20 @@ pub async fn connect(redis_url: &str) -> Result<redis::aio::MultiplexedConnectio
         .context("connect redis")
 }
 
-/// Seconds a "last good" ranked list stays readable. Matches PHP
-/// `admin_tl_last_good_secs` (the stale-serve window).
-pub const LAST_GOOD_TTL_SECS: u64 = 3600;
+/// Seconds a "last good" ranked list stays readable: PHP
+/// `admin_tl_last_good_secs`, `VAAK_TL_LAST_GOOD_SECS` (default 7 days, the
+/// window Mastodon keeps an idle account's Home). 0 turns the copy off.
+pub fn last_good_ttl_secs() -> u64 {
+    parse_last_good_secs(std::env::var("VAAK_TL_LAST_GOOD_SECS").ok().as_deref())
+}
+
+fn parse_last_good_secs(raw: Option<&str>) -> u64 {
+    let raw = raw.map(str::trim).unwrap_or("");
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return 604_800;
+    }
+    raw.parse().unwrap_or(604_800)
+}
 
 /// PHP `admin_tl_last_good_key`: one slot per owner, view and Home algorithm
 /// mode, outside the ranked generation, so a follow change or a server-wide
@@ -220,14 +231,15 @@ pub async fn last_good_set(
     logical: &str,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let Some(key) = last_good_key(logical) else {
+    let ttl = last_good_ttl_secs();
+    let Some(key) = last_good_key(logical).filter(|_| ttl > 0) else {
         return Ok(());
     };
     let mut value = payload.clone();
     if let Some(obj) = value.as_object_mut() {
         obj.insert("logical".to_string(), serde_json::Value::String(logical.to_string()));
     }
-    json_set(conn, &key, &value, LAST_GOOD_TTL_SECS).await
+    json_set(conn, &key, &value, ttl).await
 }
 
 pub async fn json_set(
@@ -391,6 +403,15 @@ mod tests {
     use super::*;
     use redis::AsyncCommands;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn last_good_window_defaults_to_a_week() {
+        assert_eq!(parse_last_good_secs(None), 604_800);
+        assert_eq!(parse_last_good_secs(Some("")), 604_800);
+        assert_eq!(parse_last_good_secs(Some("-5")), 604_800);
+        assert_eq!(parse_last_good_secs(Some(" 3600 ")), 3600);
+        assert_eq!(parse_last_good_secs(Some("0")), 0);
+    }
 
     #[test]
     fn last_good_key_matches_php() {
