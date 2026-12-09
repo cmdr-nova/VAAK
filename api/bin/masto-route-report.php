@@ -2,7 +2,8 @@
 <?php
 /**
  * Mastodon API route report: slowest routes, routes the request deadline cut,
- * and routes VAAK does not answer (the `[]` catch-all or a 404).
+ * routes VAAK does not answer (the `[]` catch-all or a 404), and routes
+ * that went over a rate limit.
  *
  *   sudo -u www-data php api/bin/masto-route-report.php [--days=7] [--top=15]
  *
@@ -59,17 +60,18 @@ $print = static function (string $title, array $list, int $top): void {
         echo "  (none)\n\n";
         return;
     }
-    printf("  %-58s %7s %7s %8s %6s %5s %7s\n", 'route', 'n', 'avg ms', 'max ms', 'slow', 'cut', 'unknown');
+    printf("  %-58s %7s %7s %8s %6s %5s %7s %7s\n", 'route', 'n', 'avg ms', 'max ms', 'slow', 'cut', 'unknown', 'limited');
     foreach (array_slice($list, 0, $top, true) as $route => $r) {
         printf(
-            "  %-58s %7d %7d %8d %6d %5d %7d\n",
+            "  %-58s %7d %7d %8d %6d %5d %7d %7d\n",
             substr($route, 0, 58),
             $r['n'],
             $r['n'] > 0 ? intdiv($r['ms'], $r['n']) : 0,
             $r['max'],
             $r['slow'],
             $r['cut'],
-            $r['unknown']
+            $r['unknown'],
+            $r['limited']
         );
     }
     echo "\n";
@@ -86,3 +88,7 @@ $print('Routes where the deadline cut a remote fetch', $cut, $top);
 $unknown = array_filter($rows, static fn(array $r): bool => $r['unknown'] > 0);
 uasort($unknown, static fn(array $a, array $b): int => $b['unknown'] <=> $a['unknown']);
 $print('Routes VAAK does not answer (catch-all [] or 404)', $unknown, $top);
+
+$limited = array_filter($rows, static fn(array $r): bool => $r['limited'] > 0);
+uasort($limited, static fn(array $a, array $b): int => $b['limited'] <=> $a['limited']);
+$print('Routes over a rate limit', $limited, $top);
