@@ -3794,6 +3794,12 @@ function ap_quote_target_warm_async(string $objectUrl): void
     rewind($lock);
     @fwrite($lock, (string) $now);
     fflush($lock);
+    // The job runner, when it is up, replaces the nohup below.
+    if (function_exists('ap_jobs_enqueue') && ap_jobs_enqueue('quote-target-warm', [$objectUrl])) {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+        return;
+    }
     $php = function_exists('ap_php_cli_binary') ? ap_php_cli_binary() : '/usr/bin/php';
     // Belt-and-suspenders: never hand a worker to php-fpm (prints Usage, no work).
     if ($php === '' || str_contains($php, 'php-fpm')) {

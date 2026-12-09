@@ -147,6 +147,8 @@ VAAK_YOU_INTEGRATIONS_RUST_URL="$rust_url" run "$runner" api/bin/you-integration
 run "$runner" api/bin/search-direct-undo-smoke.php
 UNDO_FIXTURE_WIDTH=BIGINT run "$runner" api/bin/search-direct-undo-smoke.php
 run "$runner" api/bin/direct-partial-blocks-smoke.php
+run "$runner" api/bin/job-runner-smoke.php
+run "$runner" api/bin/masto-request-budget-smoke.php
 
 # Complete-profile routes stay unregistered on the worker above. This process
 # gets a one-shot secret so the parity smoke can call them. The secret is not

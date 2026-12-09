@@ -830,6 +830,10 @@ function ap_link_preview_warm_async(string $url): void
         && !ap_redis_lock('lp-warm:v1:' . hash('sha256', $url), 600)) {
         return;
     }
+    // The job runner, when it is up, replaces the pgrep + nohup below.
+    if (function_exists('ap_jobs_enqueue') && ap_jobs_enqueue('link-preview-warm', [$url])) {
+        return;
+    }
     $lockPath = sys_get_temp_dir() . '/vaak-lp-' . hash('sha256', $url) . '.lock';
     $lock = @fopen($lockPath, 'c+');
     if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {

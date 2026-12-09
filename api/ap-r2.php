@@ -1663,6 +1663,8 @@ function ap_media_warm_worker_nudge(): void
 {
     $script = __DIR__ . '/ap-media-warm-worker.php';
     if (!is_file($script)) return;
+    // The job runner, when it is up, starts the worker instead (one at a time).
+    if (function_exists('ap_jobs_enqueue') && ap_jobs_enqueue('media-warm')) return;
     // flock(1) holds the lock for the worker's whole life. A second nudge
     // exits immediately and does not start another PHP process. Do not take
     // the lock in this process: releasing it before the child starts is what
