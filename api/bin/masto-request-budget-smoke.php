@@ -109,6 +109,48 @@ check($rows['GET /api/v2/search']['slow'] === 2, 'merge sums slow');
 check($rows['GET /api/v1/x']['unknown'] === 4, 'merge unknown');
 check(!isset($rows['junk']), 'merge skips junk');
 
+// Rate limit buckets per request kind.
+putenv('VAAK_MASTO_RATE_ALL');
+putenv('VAAK_MASTO_RATE_MEDIA');
+putenv('VAAK_MASTO_RATE_DELETE');
+$names = static fn(array $bs): array => array_column($bs, 'name');
+check($names(ap_masto_rate_buckets('GET', '/api/v1/timelines/home', 'tok', '203.0.113.5')) === ['ip', 'token'], 'GET: ip + token');
+check($names(ap_masto_rate_buckets('GET', '/api/v1/instance', '', '203.0.113.5')) === ['ip'], 'no token: ip only');
+check($names(ap_masto_rate_buckets('POST', '/api/v2/media', 'tok', '203.0.113.5')) === ['ip', 'token', 'media'], 'media upload');
+check($names(ap_masto_rate_buckets('DELETE', '/api/v1/statuses/123', 'tok', '203.0.113.5')) === ['ip', 'token', 'delete'], 'status delete');
+check($names(ap_masto_rate_buckets('POST', '/api/v1/statuses/123/unreblog', 'tok', '203.0.113.5')) === ['ip', 'token', 'delete'], 'unreblog');
+check($names(ap_masto_rate_buckets('DELETE', '/api/v1/media/5', 'tok', '203.0.113.5')) === ['ip', 'token'], 'media delete is not a status delete');
+$mb = ap_masto_rate_buckets('POST', '/api/v1/media', 'tok', '203.0.113.5')[2];
+check($mb['limit'] === 30 && $mb['window'] === 1800, 'media 30 per 30 min');
+check(!str_contains(json_encode(ap_masto_rate_buckets('GET', '/x', 'secret-token', '1.2.3.4')), 'secret-token'), 'raw token never in a key');
+putenv('VAAK_MASTO_RATE_MEDIA=0');
+check($names(ap_masto_rate_buckets('POST', '/api/v1/media', 'tok', '1.2.3.4')) === ['ip', 'token'], 'media limit off');
+putenv('VAAK_MASTO_RATE_MEDIA');
+
+// Verdict: closest bucket reported, over-limit bucket wins.
+$bs = ap_masto_rate_buckets('POST', '/api/v1/media', 'tok', '1.2.3.4');
+$v = ap_masto_rate_verdict($bs, [10, 200, 10, 200, 5, 1500]);
+check($v['over'] === null && $v['limit'] === 30 && $v['remaining'] === 25 && $v['reset_in'] === 1500, 'closest bucket reported');
+$v = ap_masto_rate_verdict($bs, [301, 120, 10, 200, 31, 1500]);
+check($v['over'] === 'ip' && $v['remaining'] === 0 && $v['reset_in'] === 120, 'first over bucket wins headers');
+
+// Internal callers.
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+unset($_SERVER['HTTP_X_FORWARDED_FOR']);
+check(ap_masto_rate_is_internal(), 'loopback without XFF is internal');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.9';
+check(!ap_masto_rate_is_internal(), 'forwarded client is not internal');
+$_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+unset($_SERVER['HTTP_X_FORWARDED_FOR']);
+check(!ap_masto_rate_is_internal(), 'remote client is not internal');
+check(ap_masto_rate_mode() === 'on', 'rate limit on by default');
+putenv('VAAK_MASTO_RATE_LIMIT=log');
+check(ap_masto_rate_mode() === 'log', 'log mode');
+putenv('VAAK_MASTO_RATE_LIMIT=off');
+check(ap_masto_rate_mode() === 'off', 'off');
+putenv('VAAK_MASTO_RATE_LIMIT');
+check(str_contains($masto, 'ap_masto_rate_limit($method, $path, ap_masto_bearer_raw(), ap_client_ip());'), 'dispatch applies rate limits');
+
 // Counter script against a live Redis, when there is one.
 $redisChecked = false;
 if (class_exists('Redis') && is_file($api . '/ap-redis.php')) {
@@ -128,6 +170,21 @@ if (class_exists('Redis') && is_file($api . '/ap-redis.php')) {
             $redis->hDel($key, $field . '|' . $s);
         }
         $redisChecked = true;
+
+        // Over the limit: 429 body and exit, in a child process.
+        $ip = '198.51.100.' . random_int(1, 254);
+        $code = 'require ' . var_export($api . '/ap-redis.php', true) . '; require ' . var_export($api . '/ap-masto-request.php', true) . ';'
+            . '$_SERVER["REMOTE_ADDR"] = ' . var_export($ip, true) . ';'
+            . 'ap_masto_rate_limit("GET", "/api/v1/instance", "", ' . var_export($ip, true) . '); echo "PASSED";';
+        $outs = [];
+        for ($i = 0; $i < 4; $i++) {
+            $outs[] = (string) shell_exec('VAAK_MASTO_RATE_ALL=3 ' . escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code) . ' 2>/dev/null');
+        }
+        check($outs[0] === 'PASSED' && $outs[2] === 'PASSED', 'under the limit passes');
+        check(str_contains($outs[3], 'Too many requests') && !str_contains($outs[3], 'PASSED'), '4th of 3 refused: ' . $outs[3]);
+        $outLog = (string) shell_exec('VAAK_MASTO_RATE_ALL=3 VAAK_MASTO_RATE_LIMIT=log ' . escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code) . ' 2>/dev/null');
+        check($outLog === 'PASSED', 'log mode never refuses');
+        $redis->del('vaak:masto:rate:v1:ip:' . $ip . ':300');
     }
 }
 

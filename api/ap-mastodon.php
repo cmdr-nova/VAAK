@@ -47,6 +47,9 @@ if (!defined('AP_MASTO_LIB_ONLY')) {
 
     // Deadline for remote fetches + slow/unknown route counters.
     ap_masto_request_begin($method, $path);
+    // Mastodon's rate limits (300 per 5 min per token and per IP, media and
+    // deletes 30 per 30 min); answers 429 and exits when over.
+    ap_masto_rate_limit($method, $path, ap_masto_bearer_raw(), ap_client_ip());
 
     try {
         ap_masto_dispatch($method, $path);
