@@ -8,7 +8,7 @@
   if (!rail || !btn || !backdrop) return;
 
   // Keep in sync with the CSS mobile drawer media query.
-  const mq = window.matchMedia('(max-width: 700px), (max-width: 950px) and (max-height: 520px)');
+  const mq = window.matchMedia('(max-width: 700px), (max-width: 1024px) and (max-height: 520px)');
   function isMobile() { return mq.matches; }
 
   function openNav() {
