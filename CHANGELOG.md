@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.128.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.128.0) - 2026-12-09
+
+### ✨ Features
+* Keep new posts when Home is tapped while Home is open by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/550
+### 🐛 Fixes
+* Integrity check: don't flag the job runner as a hung worker by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/549
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.127.0...v0.128.0
+
 ## [0.127.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.127.0) - 2026-12-09
 
 ### ✨ Features
