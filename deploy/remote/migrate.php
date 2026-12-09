@@ -741,6 +741,10 @@ function vaak_migrate_recommendation_indexes(PDO $db, ?string $apiRoot = null): 
  * idx_bsky_post_observations_last_seen matches the fresh-window predicate.
  * idx_remote_actors_lower_host_username matches the actor alias lookup
  * `lower(COALESCE(host,'')) = ? AND lower(COALESCE(username,'')) = ?`.
+ * idx_remote_actors_lower_username matches the bare @user lookup
+ * `WHERE lower(username) = ?` (ap_masto_resolve_bare_username), which the
+ * host-first index above cannot serve. It runs once per prefix of every bare
+ * @handle in a post, so timeline pages did many full scans of remote_actors.
  * idx_bsky_actor_profiles_did matches `WHERE did = ?` / `WHERE did = ANY(?)`
  * on bsky_actor_profiles. did is not unique: one account is stored under the
  * DID and under each profile URL, so this is a plain index, not a unique one.
@@ -781,6 +785,11 @@ function vaak_migrate_cpu_index_specs(): array
             'table' => 'remote_actors',
             'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_lower_host_username ON remote_actors (lower(COALESCE(host, '')), lower(COALESCE(username, '')))",
             'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_actors_lower_host_username',
+        ],
+        'idx_remote_actors_lower_username' => [
+            'table' => 'remote_actors',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_lower_username ON remote_actors (lower(username))',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_actors_lower_username',
         ],
         'idx_events_local_timeline_created' => [
             'table' => 'events',

@@ -587,12 +587,18 @@ function ap_link_preview_fetch_og(string $url): ?array
 function ap_link_preview_for_url(string $url, bool $allowFetch = true): ?array
 {
     $url = ap_link_preview_normalize_url($url);
-    if ($url === '' || !ap_link_preview_url_allowed($url)) {
+    if ($url === '') {
         return null;
     }
+    // Cards are only stored for URLs that passed the check below when they
+    // were fetched, so reading one back needs no DNS lookup (that lookup ran
+    // for every linked post on every timeline page).
     $cached = ap_link_preview_cache_get($url);
     if ($cached !== null) {
         return ($cached['status'] ?? '') === 'ok' ? $cached : null;
+    }
+    if (!ap_link_preview_url_allowed($url)) {
+        return null;
     }
     if (!$allowFetch) {
         // YouTube thumbnails are deterministic and do not require a network
@@ -811,6 +817,17 @@ function ap_link_preview_warm_async(string $url): void
     }
     $script = __DIR__ . '/ap-link-preview-warm.php';
     if (!is_file($script)) {
+        return;
+    }
+    // Timeline pages call this for every linked post without a usable card,
+    // including links whose fetch already failed. Each call ran pgrep and
+    // could start a PHP process. A stored row (ok or failed) needs no warm,
+    // and one URL is queued at most every 10 minutes.
+    if (function_exists('ap_link_preview_cache_get') && ap_link_preview_cache_get($url) !== null) {
+        return;
+    }
+    if (function_exists('ap_redis_client') && ap_redis_client('queue') !== null && function_exists('ap_redis_lock')
+        && !ap_redis_lock('lp-warm:v1:' . hash('sha256', $url), 600)) {
         return;
     }
     $lockPath = sys_get_temp_dir() . '/vaak-lp-' . hash('sha256', $url) . '.lock';

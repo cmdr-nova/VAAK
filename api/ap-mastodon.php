@@ -570,6 +570,89 @@ function ap_masto_timeline_cache_store(array $statuses, string $path, int $limit
     if ($path === '/api/v1/timelines/home') @file_put_contents($file . '.algorithm', ap_masto_home_algorithm_enabled($owner) ? 'on' : 'off', LOCK_EX);
 }
 
+/**
+ * Scroll pages (max_id) of the Mastodon API timelines are built from scratch
+ * and can take seconds. Ice Cubes' "Load" row restarts its request whenever
+ * the row is redrawn, so one slow page turned into several identical builds
+ * running side by side, each slower for the others. Cache each scroll page
+ * briefly per owner and let a repeat request wait for the build in flight.
+ * VAAK_TL_PAGE_CACHE_SECS (default 90, 0 = off).
+ */
+function ap_masto_timeline_page_cache_secs(): int
+{
+    $raw = getenv('VAAK_TL_PAGE_CACHE_SECS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 90;
+    }
+    return max(0, min(600, (int) $raw));
+}
+
+/** @param array<string,scalar|null> $extraQuery */
+function ap_masto_timeline_page_cache_key(string $path, int $limit, string $maxId, array $extraQuery = []): string
+{
+    $owner = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
+    return 'vaak:timeline:page:v1:' . hash('sha256', json_encode([
+        'u' => $owner, 'p' => $path, 'l' => $limit, 'm' => $maxId, 'x' => $extraQuery,
+    ], JSON_UNESCAPED_SLASHES) ?: '');
+}
+
+/** @return list<array<string,mixed>>|null */
+function ap_masto_timeline_page_cache_get(string $key): ?array
+{
+    $env = function_exists('ap_redis_json_get') ? ap_redis_json_get($key) : null;
+    if (!is_array($env) || !is_string($env['body'] ?? null)) {
+        return null;
+    }
+    $statuses = json_decode($env['body'], true);
+    return is_array($statuses) && array_is_list($statuses) ? $statuses : null;
+}
+
+/**
+ * Answer a timeline request: head pages build directly, scroll pages go
+ * through the short page cache with a build lock.
+ *
+ * @param array<string,scalar|null> $extraQuery Link header query (and cache key)
+ * @param callable():list<array<string,mixed>> $build
+ */
+function ap_masto_timeline_page_respond(string $path, int $limit, ?string $maxId, array $extraQuery, callable $build): void
+{
+    $secs = ap_masto_timeline_page_cache_secs();
+    if ($maxId === null || $maxId === '' || $secs < 1 || !function_exists('ap_redis_json_set')) {
+        ap_masto_json_timeline($build(), $path, $limit, $extraQuery);
+        return;
+    }
+    $key = ap_masto_timeline_page_cache_key($path, $limit, $maxId, $extraQuery);
+    $cached = ap_masto_timeline_page_cache_get($key);
+    $canLock = function_exists('ap_redis_lock') && function_exists('ap_redis_client') && ap_redis_client('queue') !== null;
+    if ($cached === null && $canLock && !ap_redis_lock('tl-page-build:' . $key, 30)) {
+        // Same page is being built by an earlier request: wait for it.
+        $cached = function_exists('ap_redis_stampede_wait')
+            ? ap_redis_stampede_wait(static fn () => ap_masto_timeline_page_cache_get($key), 8000)
+            : null;
+    } elseif ($cached === null) {
+        try {
+            $statuses = $build();
+            $json = json_encode($statuses, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            if (is_string($json) && $json !== '') {
+                ap_redis_json_set($key, ['created_at' => time(), 'body' => $json], $secs);
+            }
+        } finally {
+            if (function_exists('ap_redis_unlock')) {
+                ap_redis_unlock('tl-page-build:' . $key);
+            }
+        }
+        ap_masto_json_timeline($statuses, $path, $limit, $extraQuery);
+        return;
+    }
+    if (is_array($cached)) {
+        header('X-VAAK-TL-Cache: page');
+        ap_masto_json_timeline($cached, $path, $limit, $extraQuery);
+        return;
+    }
+    // Waited out without a result: build it here.
+    ap_masto_json_timeline($build(), $path, $limit, $extraQuery);
+}
+
 function ap_masto_input(): array
 {
     $ct = strtolower($_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? '');
@@ -2139,12 +2222,14 @@ function ap_masto_api(string $method, string $path): void
             return;
         }
         // Home = people you follow + your own posts (never DMs)
-        $homeStatuses = ap_visibility_filter_statuses(
-            ap_masto_timeline_home_merged($limit, $maxId, $sinceId, true),
-            (int) ap_db_masto_owner_user_id()
-        );
-        ap_masto_timeline_cache_store($homeStatuses, '/api/v1/timelines/home', $limit, $maxId, $sinceId, $chronoExtra);
-        ap_masto_json_timeline($homeStatuses, '/api/v1/timelines/home', $limit);
+        ap_masto_timeline_page_respond('/api/v1/timelines/home', $limit, $maxId, [], static function () use ($limit, $maxId, $sinceId, $chronoExtra): array {
+            $homeStatuses = ap_visibility_filter_statuses(
+                ap_masto_timeline_home_merged($limit, $maxId, $sinceId, true),
+                (int) ap_db_masto_owner_user_id()
+            );
+            ap_masto_timeline_cache_store($homeStatuses, '/api/v1/timelines/home', $limit, $maxId, $sinceId, $chronoExtra);
+            return $homeStatuses;
+        });
         return;
     }
 
@@ -2371,12 +2456,18 @@ function ap_masto_api(string $method, string $path): void
             }
         }
         try {
-            $fedStatuses = ap_visibility_filter_statuses(
-                ap_masto_timeline_public_merged($limit, $maxId, $sinceId, $onlyMedia),
-                (int) ap_db_masto_owner_user_id()
-            );
-            ap_masto_timeline_cache_store($fedStatuses, '/api/v1/timelines/public', $limit, $maxId, $sinceId, $extraQ);
-            ap_masto_json_timeline($fedStatuses, '/api/v1/timelines/public', $limit, $extraQ);
+            ap_masto_timeline_page_respond('/api/v1/timelines/public', $limit, $maxId, $extraQ, static function () use ($limit, $maxId, $sinceId, $onlyMedia, $extraQ, $fedGotLock, $fedLockKey): array {
+                $fedStatuses = ap_visibility_filter_statuses(
+                    ap_masto_timeline_public_merged($limit, $maxId, $sinceId, $onlyMedia),
+                    (int) ap_db_masto_owner_user_id()
+                );
+                ap_masto_timeline_cache_store($fedStatuses, '/api/v1/timelines/public', $limit, $maxId, $sinceId, $extraQ);
+                // ap_masto_json exits, so the head build lock is released here.
+                if ($fedGotLock && $fedLockKey !== '' && function_exists('ap_redis_unlock')) {
+                    ap_redis_unlock($fedLockKey);
+                }
+                return $fedStatuses;
+            });
         } finally {
             if ($fedGotLock && $fedLockKey !== '' && function_exists('ap_redis_unlock')) {
                 ap_redis_unlock($fedLockKey);

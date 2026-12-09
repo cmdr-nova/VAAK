@@ -1249,7 +1249,12 @@ function ap_remote_post_media_resolve(string $sourceUrl): string
     if ($sourceUrl === '') return '';
     $cached = ap_remote_post_media_get($sourceUrl);
     if (is_array($cached) && !empty($cached['public_url'])) {
-        ap_remote_post_media_touch($sourceUrl);
+        // last_used_at only feeds the cleanup cron, which works in days. An
+        // UPDATE per image on every timeline page was a write on the read path.
+        $used = strtotime((string) ($cached['last_used_at'] ?? ''));
+        if ($used === false || $used < time() - 6 * 3600) {
+            ap_remote_post_media_touch($sourceUrl);
+        }
         return (string) $cached['public_url'];
     }
     if (ap_media_warm_enqueue_post($sourceUrl)) {
@@ -1889,7 +1894,14 @@ function ap_remote_media_account_urls(string $actorId): array
         if ($header === null && $avatar !== null) {
             $header = $avatar;
         }
-        ap_remote_media_warm_async($warmId);
+        // Many accounts have no header at all, so this ran for them on every
+        // card: two queue writes and a worker spawn each time. From the
+        // timeline path, ask for one warm per actor per hour.
+        $hotGate = !function_exists('ap_redis_client') || ap_redis_client('queue') === null || !function_exists('ap_redis_lock')
+            || ap_redis_lock('media-warm:hot:' . hash('sha256', $warmId), 3600);
+        if ($hotGate) {
+            ap_remote_media_warm_async($warmId);
+        }
     }
 
     // Re-sanitize R2/public URLs too (defense in depth for timeline JSON).
