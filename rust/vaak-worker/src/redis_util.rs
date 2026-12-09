@@ -178,6 +178,58 @@ pub async fn connect(redis_url: &str) -> Result<redis::aio::MultiplexedConnectio
         .context("connect redis")
 }
 
+/// Seconds a "last good" ranked list stays readable. Matches PHP
+/// `admin_tl_last_good_secs` (the stale-serve window).
+pub const LAST_GOOD_TTL_SECS: u64 = 3600;
+
+/// PHP `admin_tl_last_good_key`: one slot per owner, view and Home algorithm
+/// mode, outside the ranked generation, so a follow change or a server-wide
+/// clear still finds the previous list. `None` for keys that are not
+/// `v{N}_{home|local|feed}_u{owner}_a{mode}_...`.
+pub fn last_good_key(logical: &str) -> Option<String> {
+    let mut parts = logical.splitn(5, '_');
+    let version = parts.next()?;
+    let view = parts.next()?;
+    let owner = parts.next()?;
+    let mode = parts.next()?;
+    parts.next()?;
+    let version_ok = version.len() > 1
+        && version.starts_with('v')
+        && version[1..].bytes().all(|b| b.is_ascii_digit());
+    if !version_ok || !matches!(view, "home" | "local" | "feed") {
+        return None;
+    }
+    let owner: i64 = owner
+        .strip_prefix('u')
+        .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))?
+        .parse()
+        .ok()?;
+    let mode = mode
+        .strip_prefix('a')
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_lowercase()))?;
+    if owner < 1 {
+        return None;
+    }
+    Some(format!("vaak:timeline:last-good:v1:{owner}:{view}:a{mode}"))
+}
+
+/// Copy a ranked payload just written to its exact key into the owner's last
+/// good slot (PHP `admin_tl_last_good_put`).
+pub async fn last_good_set(
+    conn: &mut redis::aio::MultiplexedConnection,
+    logical: &str,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    let Some(key) = last_good_key(logical) else {
+        return Ok(());
+    };
+    let mut value = payload.clone();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("logical".to_string(), serde_json::Value::String(logical.to_string()));
+    }
+    json_set(conn, &key, &value, LAST_GOOD_TTL_SECS).await
+}
+
 pub async fn json_set(
     conn: &mut redis::aio::MultiplexedConnection,
     key: &str,
@@ -339,6 +391,35 @@ mod tests {
     use super::*;
     use redis::AsyncCommands;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn last_good_key_matches_php() {
+        assert_eq!(
+            last_good_key("v13_home_u1_aon_73c8dea2").as_deref(),
+            Some("vaak:timeline:last-good:v1:1:home:aon")
+        );
+        assert_eq!(
+            last_good_key("v13_local_u12_ana_e3b0c442").as_deref(),
+            Some("vaak:timeline:last-good:v1:12:local:ana")
+        );
+        assert_eq!(
+            last_good_key("v13_feed_u3_aoff_x").as_deref(),
+            Some("vaak:timeline:last-good:v1:3:feed:aoff")
+        );
+        for bad in [
+            "",
+            "v13_home_u0_aon_x",
+            "v13_home_u1_aon",
+            "v13_bsky_u1_aon_x",
+            "x13_home_u1_aon_x",
+            "v13_home_uX_aon_x",
+            "v13_home_u1_on_x",
+            "v13_home_u1_a1_x",
+            "v13_home_u1_fixture_1_2",
+        ] {
+            assert_eq!(last_good_key(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn ranked_key_includes_generation() {

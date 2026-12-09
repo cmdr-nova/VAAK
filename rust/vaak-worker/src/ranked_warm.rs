@@ -2015,6 +2015,9 @@ async fn write_ranked_cache(
         },
     });
     redis_util::json_set(redis, &redis_key, &payload, HOME_TTL_SECS).await?;
+    if let Err(err) = redis_util::last_good_set(redis, logical, &payload).await {
+        tracing::warn!(owner, %err, "ranked-warm: last good copy failed");
+    }
 
     let index_key = owner_index_key(owner);
     let mut keys: Vec<String> = match redis_util::json_get(redis, &index_key).await? {

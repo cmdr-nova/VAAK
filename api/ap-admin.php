@@ -9140,6 +9140,20 @@ if (
         }
         unset($adminTlStale);
     }
+    // Exact key gone (follow change, server-wide clear, or an owner the warm
+    // loop skipped): serve the owner's last good list and rebuild behind it.
+    if (!$adminTlFromCache && $adminTlCacheKey !== '') {
+        $adminTlLastGood = admin_tl_last_good_get($adminTlCacheKey);
+        if (is_array($adminTlLastGood)) {
+            $adminTlRankedCached = $adminTlLastGood;
+            $adminTlFromCache = true;
+            admin_tl_refresh_stale_ranked($view, $following, $adminTlCacheKey);
+            if (!headers_sent()) {
+                header('X-VAAK-TL-Source: last-good');
+            }
+        }
+        unset($adminTlLastGood);
+    }
     // Stampede lock: one PHP-FPM worker rebuilds a cold ranked TL; peers wait
     // briefly for the cache, then fall through to a slow rebuild if needed.
     if (
@@ -11669,6 +11683,7 @@ function admin_tl_cache_put(string $key, array $ranked): void
     if (function_exists('ap_redis_json_set')) {
         ap_redis_json_set(admin_tl_redis_key($key), $data, 300);
         admin_tl_cache_register_owner($key);
+        admin_tl_last_good_put($key, $data);
     }
     $payload = json_encode($data, JSON_UNESCAPED_SLASHES);
     if (!is_string($payload) || $payload === '') {
@@ -11778,6 +11793,66 @@ function admin_tl_prefetch_masto_for_slice(array $slice): void
 function admin_tl_stale_serve_secs(): int
 {
     return 3600;
+}
+
+/**
+ * How long a "last good" ranked index may be served when the exact key is
+ * gone. The exact key hashes the follow list and a server-wide generation, so
+ * one follow, unfollow, block, edit or delete makes it unreachable, and an
+ * owner the warm loop skipped (idle past a day) has none at all. Serving the
+ * previous list at once and rebuilding behind it beats rebuilding before
+ * paint. Same window as a stale exact key.
+ */
+function admin_tl_last_good_secs(): int
+{
+    return admin_tl_stale_serve_secs();
+}
+
+/**
+ * One slot per owner, view and Home algorithm mode, so turning the algorithm
+ * off never serves a ranked list (and the other way round). Same format as
+ * redis_util::last_good_key in vaak-worker. "" when the logical key is not a
+ * per-owner timeline key.
+ */
+function admin_tl_last_good_key(string $logical): string
+{
+    if (!preg_match('/^v\d+_(home|local|feed)_u(\d+)_a([a-z]+)_/', $logical, $m) || (int) $m[2] < 1) {
+        return '';
+    }
+    return 'vaak:timeline:last-good:v1:' . (int) $m[2] . ':' . $m[1] . ':a' . $m[3];
+}
+
+/** @param array<string,mixed> $data the payload just written to the exact key */
+function admin_tl_last_good_put(string $logical, array $data): void
+{
+    $secs = admin_tl_last_good_secs();
+    $key = admin_tl_last_good_key($logical);
+    if ($secs < 1 || $key === '' || !function_exists('ap_redis_json_set')) {
+        return;
+    }
+    $data['logical'] = $logical;
+    ap_redis_json_set($key, $data, $secs);
+}
+
+/** @return list<array{k:string,id:string,t:int,s:string}>|null */
+function admin_tl_last_good_get(string $logical): ?array
+{
+    $secs = admin_tl_last_good_secs();
+    $key = admin_tl_last_good_key($logical);
+    if ($secs < 1 || $key === '' || !function_exists('ap_redis_json_get')) {
+        return null;
+    }
+    $cached = ap_redis_json_get($key);
+    if (!is_array($cached) || !is_array($cached['ranked'] ?? null)) {
+        return null;
+    }
+    $ts = (int) ($cached['ts'] ?? 0);
+    if ($ts <= 0 || (time() - $ts) > $secs) {
+        return null;
+    }
+    $GLOBALS['admin_tl_cache_meta'] = is_array($cached['stage_meta'] ?? null) ? $cached['stage_meta'] : null;
+    $ranked = admin_tl_ranked_rows($cached['ranked']);
+    return $ranked !== [] ? $ranked : null;
 }
 
 /**
@@ -12411,18 +12486,8 @@ function admin_tl_cache_get(string $key, int $ttlSec = 300): ?array
         if (is_array($cached) && isset($cached['ranked']) && is_array($cached['ranked'])) {
             $ts = (int) ($cached['ts'] ?? 0);
             if ($ts > 0 && (time() - $ts) <= $ttlSec) {
-                /** @var list<array{k:string,id:string,t?:int,s?:string}> $ranked */
-                $ranked = [];
                 $GLOBALS['admin_tl_cache_meta'] = is_array($cached['stage_meta'] ?? null) ? $cached['stage_meta'] : null;
-                foreach ($cached['ranked'] as $row) {
-                    if (!is_array($row) || empty($row['k']) || empty($row['id'])) continue;
-                    $ranked[] = [
-                        'k' => (string) $row['k'],
-                        'id' => (string) $row['id'],
-                        't' => !empty($row['t']) ? 1 : 0,
-                        's' => trim((string) ($row['s'] ?? '')),
-                    ];
-                }
+                $ranked = admin_tl_ranked_rows($cached['ranked']);
                 if ($ranked !== []) return $ranked;
             }
         }
@@ -12444,10 +12509,21 @@ function admin_tl_cache_get(string $key, int $ttlSec = 300): ?array
     if ($ts <= 0 || (time() - $ts) > $ttlSec) {
         return null;
     }
-    /** @var list<array{k:string,id:string,t?:int,s?:string}> $ranked */
-    $ranked = [];
     $GLOBALS['admin_tl_cache_meta'] = is_array($data['stage_meta'] ?? null) ? $data['stage_meta'] : null;
-    foreach ($data['ranked'] as $row) {
+    $ranked = admin_tl_ranked_rows($data['ranked']);
+    return $ranked !== [] ? $ranked : null;
+}
+
+/**
+ * Ranked index rows as stored in Redis or the cache file, cleaned for hydrate.
+ *
+ * @param array<mixed> $rows
+ * @return list<array{k:string,id:string,t:int,s:string}>
+ */
+function admin_tl_ranked_rows(array $rows): array
+{
+    $ranked = [];
+    foreach ($rows as $row) {
         if (!is_array($row) || empty($row['k']) || empty($row['id'])) {
             continue;
         }
@@ -12458,7 +12534,7 @@ function admin_tl_cache_get(string $key, int $ttlSec = 300): ?array
             's' => trim((string) ($row['s'] ?? '')),
         ];
     }
-    return $ranked !== [] ? $ranked : null;
+    return $ranked;
 }
 
 /**
