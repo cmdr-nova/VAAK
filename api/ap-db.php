@@ -19327,6 +19327,10 @@ function ap_remote_actor_icon_miss_until(string $actorId): int
 
 function ap_remote_actor_icon_miss_set(string $actorId, int $seconds): void
 {
+    // A fetch cut by this request's deadline says nothing about the host.
+    if (function_exists('ap_req_deadline_was_cut') && ap_req_deadline_was_cut()) {
+        return;
+    }
     @file_put_contents(ap_remote_actor_icon_miss_path($actorId), (string) (time() + max(1, $seconds)), LOCK_EX);
 }
 

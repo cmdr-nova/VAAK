@@ -5366,6 +5366,10 @@ function ap_webfinger_should_skip(string $acct, string $host): bool
 
 function ap_webfinger_note_failure(string $acct, string $host, bool $networkFailed): void
 {
+    // A fetch cut by this request's deadline says nothing about the host.
+    if (function_exists('ap_req_deadline_was_cut') && ap_req_deadline_was_cut()) {
+        return;
+    }
     $secs = ap_webfinger_miss_secs();
     if ($secs < 1 || !function_exists('ap_redis_json_set')) {
         return;
@@ -6859,6 +6863,10 @@ function ap_remote_fetch_circuit_open(string $host): int
 
 function ap_remote_fetch_circuit_failure(string $host): void
 {
+    // A fetch cut by this request's deadline says nothing about the host.
+    if (function_exists('ap_req_deadline_was_cut') && ap_req_deadline_was_cut()) {
+        return;
+    }
     if ($host === '') return;
     $path = ap_remote_fetch_circuit_path($host);
     $state = is_file($path) ? json_decode((string) @file_get_contents($path), true) : [];

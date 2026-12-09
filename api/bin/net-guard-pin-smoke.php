@@ -8,7 +8,7 @@
 declare(strict_types=1);
 
 require __DIR__ . '/migration-reference-functions.php';
-reference_load(dirname(__DIR__) . '/ap-net-guard.php', ['ap_net_curl_pin', 'ap_net_curl_exec', 'ap_net_last_refusal']);
+reference_load(dirname(__DIR__) . '/ap-net-guard.php', ['ap_net_curl_pin', 'ap_net_curl_exec', 'ap_net_last_refusal', 'ap_req_deadline_left_ms', 'ap_req_deadline_clamp_window_ms', 'ap_req_deadline_clamp']);
 
 $port = 0;
 function ap_net_resolve_entry(string $url): ?string

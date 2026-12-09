@@ -172,12 +172,90 @@ function ap_net_format_resolve(string $host, int $port, array $ips): string
  */
 function ap_net_curl_pin(CurlHandle $ch, string $url): bool
 {
+    // A request that is out of time starts no new remote fetch.
+    if (!ap_req_deadline_clamp($ch)) {
+        $GLOBALS['ap_net_last_refusal'] = 'request deadline reached';
+        return false;
+    }
     $entry = ap_net_resolve_entry($url);
     if ($entry === null) {
         return false;
     }
     if ($entry !== '') {
         curl_setopt($ch, CURLOPT_RESOLVE, [$entry]);
+    }
+    // DNS can take a while; clamp again with what is left.
+    if (!ap_req_deadline_clamp($ch)) {
+        $GLOBALS['ap_net_last_refusal'] = 'request deadline reached';
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Request deadline. A Mastodon API GET gets one time budget
+ * (ap-mastodon.php starts it). Remote fetches made while it runs are pinned
+ * here, so this is the one place that sees all of them:
+ *   - with no time left, no new fetch starts (ap_net_curl_pin refuses it);
+ *   - in the last VAAK_MASTO_DEADLINE_CLAMP_MS a fetch is cut to the time
+ *     that is left (before that, each caller's own timeout applies).
+ * The app gets what VAAK already has instead of waiting on a slow server,
+ * which is what Mastodon does when it answers from its own database.
+ * A fetch cut by the deadline says nothing about the remote host, so the
+ * failure caches (WebFinger miss, host breakers, icon misses) skip it:
+ * see ap_req_deadline_was_cut().
+ */
+
+/** Start the budget for this request. 0 or less turns it off. */
+function ap_req_deadline_start(int $budgetMs): void
+{
+    $GLOBALS['ap_req_deadline_cut'] = false;
+    $GLOBALS['ap_req_deadline_at'] = $budgetMs > 0 ? hrtime(true) + $budgetMs * 1000000 : null;
+}
+
+/** Milliseconds left, or null when no deadline runs. */
+function ap_req_deadline_left_ms(): ?int
+{
+    $at = $GLOBALS['ap_req_deadline_at'] ?? null;
+    if (!is_int($at)) {
+        return null;
+    }
+    return intdiv($at - hrtime(true), 1000000);
+}
+
+/** True once the deadline refused or shortened a fetch in this request. */
+function ap_req_deadline_was_cut(): bool
+{
+    return !empty($GLOBALS['ap_req_deadline_cut']);
+}
+
+/** Window at the end of the budget in which fetches are cut short. */
+function ap_req_deadline_clamp_window_ms(): int
+{
+    $raw = trim((string) getenv('VAAK_MASTO_DEADLINE_CLAMP_MS'));
+    return $raw !== '' && ctype_digit($raw) ? (int) $raw : 4000;
+}
+
+/**
+ * Fit a curl handle to the time left. False means the request is out of
+ * time and the fetch must not start. No deadline: always true, handle
+ * untouched.
+ */
+function ap_req_deadline_clamp(CurlHandle $ch): bool
+{
+    $left = ap_req_deadline_left_ms();
+    if ($left === null) {
+        return true;
+    }
+    if ($left < 250) {
+        $GLOBALS['ap_req_deadline_cut'] = true;
+        return false;
+    }
+    if ($left < ap_req_deadline_clamp_window_ms()) {
+        $GLOBALS['ap_req_deadline_cut'] = true;
+        // Millisecond timeouts need NOSIGNAL, or libcurl rounds them to 1 s.
+        curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT_MS, $left);
     }
     return true;
 }
@@ -203,7 +281,9 @@ function ap_net_curl_exec(CurlHandle $ch, string $url, int $maxRedirects = 0, bo
     for ($hop = 0; ; $hop++) {
         curl_setopt($ch, CURLOPT_URL, $url);
         if (!ap_net_curl_pin($ch, $url)) {
-            $GLOBALS['ap_net_last_refusal'] = $hop === 0 ? 'host is not public' : 'redirect host is not public';
+            if (ap_net_last_refusal() === '') {
+                $GLOBALS['ap_net_last_refusal'] = $hop === 0 ? 'host is not public' : 'redirect host is not public';
+            }
             return false;
         }
         $result = curl_exec($ch);

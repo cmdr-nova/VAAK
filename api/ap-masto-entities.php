@@ -1452,6 +1452,10 @@ function ap_object_target_mark_warm_miss(string $objectUrl, string $reason = 'mi
         return;
     }
     $reason = in_array($reason, ['miss', 'deleted', 'tombstone'], true) ? $reason : 'miss';
+    // A plain miss after this request's deadline cut a fetch proves nothing.
+    if ($reason === 'miss' && function_exists('ap_req_deadline_was_cut') && ap_req_deadline_was_cut()) {
+        return;
+    }
     $path = sys_get_temp_dir() . '/vaak-quote-warm-miss-' . hash('sha256', $objectUrl);
     @file_put_contents($path, $reason, LOCK_EX);
 }
