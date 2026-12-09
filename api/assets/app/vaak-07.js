@@ -886,14 +886,28 @@
     }, 2000);
   }
 
+  // How far below the visible bottom the next page starts loading. Mastodon
+  // starts at 400 px; a couple of screens ahead means a reader scrolling at a
+  // normal pace never reaches the spinner (the page lands off screen).
+  function prefetchDistancePx() {
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    return Math.max(1200, Math.round(vh * 2.5));
+  }
+  // Scroll pages ask for at least 20 rows (Mastodon's default page); the
+  // first paint keeps its own smaller size so it stays quick.
+  function scrollPageLimit() {
+    const base = parseInt(String(limit || 15), 10) || 15;
+    return Math.max(base, 20);
+  }
+
   function sentinelNeedsMore() {
     if (!hasMore || loading || stickToTop || !sentinel) return false;
     try {
       const rect = sentinel.getBoundingClientRect();
       const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-      // Match the IO rootMargin (~180px): trigger when the sentinel is near
-      // or below the viewport bottom.
-      return rect.top < (vh + 220);
+      // Match the IO rootMargin: trigger when the sentinel is within the
+      // prefetch distance of the viewport bottom.
+      return rect.top < (vh + prefetchDistancePx());
     } catch (e) {
       return false;
     }
@@ -955,7 +969,7 @@
         } else {
           const requestOffset = offset;
           url = '?view=' + encodeURIComponent(viewName)
-            + '&partial=1&offset=' + requestOffset + '&limit=' + limit;
+            + '&partial=1&offset=' + requestOffset + '&limit=' + scrollPageLimit();
           if (['home', 'local', 'feed'].includes(viewName) && tlBefore) {
             url += '&max_id=' + encodeURIComponent(tlBefore);
           }
@@ -1010,7 +1024,7 @@
           const requestOffset = offset;
           const next = parseInt(res.headers.get('X-Next-Offset') || String(requestOffset), 10);
           // Guard against a broken cursor causing a tight request loop.
-          offset = next > requestOffset ? next : requestOffset + limit;
+          offset = next > requestOffset ? next : requestOffset + scrollPageLimit();
           items.dataset.offset = String(offset);
           if (['home', 'local', 'feed'].includes(viewName)) {
             const nextCur = res.headers.get('X-Next-Cursor') || '';
@@ -1121,7 +1135,7 @@
     io = new IntersectionObserver((entries) => {
       if (stickToTop) return;
       if (entries.some((en) => en.isIntersecting)) loadMore();
-    }, { root: sc.ioRoot, rootMargin: '180px', threshold: 0 });
+    }, { root: sc.ioRoot, rootMargin: '0px 0px ' + prefetchDistancePx() + 'px 0px', threshold: 0 });
     io.observe(sentinel);
     // Soft-nav / short feeds: sentinel may already be on screen with no crossing.
     window.requestAnimationFrame(() => maybeLoadMoreIfNeeded());
