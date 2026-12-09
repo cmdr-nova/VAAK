@@ -543,6 +543,10 @@ function ap_provider_circuit_success(string $provider): void
 
 function ap_provider_circuit_failure(string $provider, int $cooldown = 60): void
 {
+    // A fetch cut by this request's deadline says nothing about the host.
+    if (function_exists('ap_req_deadline_was_cut') && ap_req_deadline_was_cut()) {
+        return;
+    }
     $provider = trim($provider);
     if ($provider === '') return;
     $redis = ap_redis_client('cache');

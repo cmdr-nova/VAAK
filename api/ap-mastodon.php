@@ -21,6 +21,7 @@ require_once __DIR__ . '/ap-masto-entities.php';
 require_once __DIR__ . '/ap-lists.php';
 require_once __DIR__ . '/ap-visibility.php';
 require_once __DIR__ . '/ap-masto-gaps.php';
+require_once __DIR__ . '/ap-masto-request.php';
 
 if (!defined('AP_INBOX_LIB_ONLY')) {
     define('AP_INBOX_LIB_ONLY', true);
@@ -43,6 +44,9 @@ if (!defined('AP_MASTO_LIB_ONLY')) {
         exit;
     }
     header('Access-Control-Allow-Origin: *');
+
+    // Deadline for remote fetches + slow/unknown route counters.
+    ap_masto_request_begin($method, $path);
 
     try {
         ap_masto_dispatch($method, $path);
@@ -3474,13 +3478,17 @@ function ap_masto_api(string $method, string $path): void
         }
     }
 
-    // Catch-all empty arrays for many read endpoints Ice Cubes probes
+    // Catch-all empty arrays for many read endpoints Ice Cubes probes.
+    // Counted per route (api/bin/masto-route-report.php) so missing
+    // features show up instead of looking like empty lists.
     if ($method === 'GET' && preg_match('#^/api/v1/#', $path)) {
         ap_masto_require_token('read', 'read:statuses', 'read:accounts', 'read:notifications');
+        ap_masto_note_unknown_route();
         ap_masto_json([]);
         return;
     }
 
+    ap_masto_note_unknown_route();
     ap_masto_json(['error' => 'Not found', 'path' => $path], 404);
 }
 

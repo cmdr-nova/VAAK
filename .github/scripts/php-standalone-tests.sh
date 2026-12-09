@@ -36,6 +36,7 @@ php_tests=(
   api/bin/blog-service-smoke.php
   api/bin/oauth-granular-scopes-smoke.php
   api/bin/masto-api-gaps-smoke.php
+  api/bin/masto-request-budget-smoke.php
   api/bin/ap-collections-paging-smoke.php
   api/bin/ap-edit-reach-smoke.php
   api/bin/ap-poll-replies-smoke.php
