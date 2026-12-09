@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.123.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.123.0) - 2026-12-09
+
+### ✨ Features
+* Phone landscape: sticky top bar, notch-safe edges, centred column by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/540
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.122.4...v0.123.0
+
 ## [0.122.4](https://github.com/cmdr-nova/VAAK/releases/tag/v0.122.4) - 2026-12-09
 
 ### 🐛 Fixes
