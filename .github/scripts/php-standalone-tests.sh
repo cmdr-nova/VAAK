@@ -51,6 +51,7 @@ php_tests=(
   api/bin/bsky-block-follow-smoke.php
   api/bin/masto-timeline-paging-smoke.php
   api/bin/tl-stale-refresh-smoke.php
+  api/bin/webfinger-breaker-smoke.php
   api/bin/tl-last-good-smoke.php
   api/bin/tl-full-page-no-inline-rebuild-smoke.php
   api/bin/account-acct-key-error-smoke.php

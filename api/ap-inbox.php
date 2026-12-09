@@ -5319,6 +5319,76 @@ function ap_follow_request_decide(array $request, bool $approve): array
 /**
  * Resolve @user@host, acct:user@host, or https actor URL → canonical actor id URL.
  */
+/** Seconds a failed WebFinger handle is not retried. VAAK_WEBFINGER_MISS_SECS (default 300, 0 off). */
+function ap_webfinger_miss_secs(): int
+{
+    $raw = trim((string) getenv('VAAK_WEBFINGER_MISS_SECS'));
+    return ($raw === '' || !ctype_digit($raw)) ? 300 : min(86400, (int) $raw);
+}
+
+/** Network failures (no HTTP answer) inside the window that open a host's breaker. */
+function ap_webfinger_host_trip(): int
+{
+    return 2;
+}
+
+/** Window for those failures, and how long the breaker then stays open (s). */
+function ap_webfinger_host_open_secs(): int
+{
+    return 600;
+}
+
+function ap_webfinger_miss_key(string $acct): string
+{
+    return 'vaak:webfinger:miss:v1:' . hash('sha256', strtolower($acct));
+}
+
+function ap_webfinger_host_key(string $host): string
+{
+    return 'vaak:webfinger:host:v1:' . strtolower($host);
+}
+
+/** True when this handle failed recently or its host's breaker is open. */
+function ap_webfinger_should_skip(string $acct, string $host): bool
+{
+    if (ap_webfinger_miss_secs() < 1 || !function_exists('ap_redis_json_get')) {
+        return false;
+    }
+    if (is_array(ap_redis_json_get(ap_webfinger_miss_key($acct)))) {
+        return true;
+    }
+    if ($host === '') {
+        return false;
+    }
+    $state = ap_redis_json_get(ap_webfinger_host_key($host));
+    return is_array($state) && (int) ($state['fails'] ?? 0) >= ap_webfinger_host_trip();
+}
+
+function ap_webfinger_note_failure(string $acct, string $host, bool $networkFailed): void
+{
+    $secs = ap_webfinger_miss_secs();
+    if ($secs < 1 || !function_exists('ap_redis_json_set')) {
+        return;
+    }
+    ap_redis_json_set(ap_webfinger_miss_key($acct), ['ts' => time(), 'network' => $networkFailed], $secs);
+    if (!$networkFailed || $host === '' || !function_exists('ap_redis_json_get')) {
+        return;
+    }
+    // The first failure starts the window; the key's TTL is that window, and
+    // the failure that trips the breaker restarts it as the open period.
+    $state = ap_redis_json_get(ap_webfinger_host_key($host));
+    $fails = (is_array($state) ? (int) ($state['fails'] ?? 0) : 0) + 1;
+    ap_redis_json_set(ap_webfinger_host_key($host), ['fails' => $fails, 'ts' => time()], ap_webfinger_host_open_secs());
+}
+
+function ap_webfinger_note_success(string $acct, string $host): void
+{
+    if (!function_exists('ap_redis_delete')) {
+        return;
+    }
+    ap_redis_delete(ap_webfinger_miss_key($acct), $host !== '' ? ap_webfinger_host_key($host) : '');
+}
+
 function ap_resolve_actor_ref(string $input): ?string
 {
     $input = trim(ap_fix_utf8($input));
@@ -5417,18 +5487,34 @@ function ap_resolve_actor_ref(string $input): ?string
                 'User-Agent: ' . ap_http_user_agent(),
             ];
             $href = null;
+            $host = strtolower((string) (parse_url($wfUrl, PHP_URL_HOST) ?: ''));
+            // A handle that just failed, or a host that keeps timing out, is
+            // not tried again for a while (Mastodon puts a circuit breaker in
+            // front of its slow search backend the same way). One dead server
+            // used to hold Search or a follow for 16 s or more per try.
+            if (ap_webfinger_should_skip($acct, $host)) {
+                return null;
+            }
+            $networkFailed = false;
             if (function_exists('ap_http_curl_get_ex')) {
                 $curlRes = ap_http_curl_get_ex($wfUrl, $wfHeaders, 8);
                 $href = $parseWf(is_string($curlRes['body'] ?? null) ? $curlRes['body'] : null);
+                $networkFailed = $href === null && (int) ($curlRes['status'] ?? 0) === 0;
             }
             // No file_get_contents fallback: the stream wrapper resolves the
             // name itself, so it cannot be pinned to the checked addresses.
-            if ($href === null) {
-                // Last resort: signed GET (some locked-down hosts)
+            if ($href === null && !$networkFailed) {
+                // Last resort: signed GET (some locked-down hosts). Skipped when
+                // the host never answered: a signed GET would only wait again.
                 $href = $parseWf(ap_signed_get($wfUrl));
             }
-            if (is_string($href) && $href !== '' && function_exists('ap_remote_actor_acct_put')) {
-                ap_remote_actor_acct_put($acct, $href);
+            if (is_string($href) && $href !== '') {
+                if (function_exists('ap_remote_actor_acct_put')) {
+                    ap_remote_actor_acct_put($acct, $href);
+                }
+                ap_webfinger_note_success($acct, $host);
+            } else {
+                ap_webfinger_note_failure($acct, $host, $networkFailed);
             }
             return $href;
         };
