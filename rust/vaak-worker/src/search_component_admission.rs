@@ -81,6 +81,37 @@ async fn current_tags(db:&Client,owner:i64,actor:&str,key:&str,descriptor:&Compo
 }
 
 /// ap_masto_search_hashtags($query, 80) names, in PHP's order.
+/// The tag a search names exactly (`#Foo` or `foo`), as Mastodon's
+/// TagSearchService ensure_exact_match does. None for text that is not one
+/// whole tag, or for an all-digit tag (trends and Tags both drop those).
+fn exact_tag_query(q:&str)->Option<String>{
+    static WHOLE:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let whole=WHOLE.get_or_init(||regex::Regex::new(r"^[\p{L}\p{N}_]{1,100}$").unwrap());
+    let name=super::canonical_query::lowercase(super::trim(q).trim_start_matches('#'));
+    (whole.is_match(&name)&&!name.bytes().all(|b|b.is_ascii_digit())).then_some(name)
+}
+
+/// Exact tag first, once, capped. ap_masto_search_exact_tag_first.
+fn exact_tag_first(names:Vec<String>,exact:&str,cap:usize)->Vec<String>{
+    std::iter::once(exact.to_string()).chain(names.into_iter().filter(|n|n!=exact)).take(cap).collect()
+}
+
+/// Whether a Bluesky post in the trends window (the same 3000 newest posts
+/// of the last 7 days that On VAAK trends count) uses the tag. The Tags scan
+/// reads only outbox, events and mentions, so a tag trending from Bluesky
+/// came back with no Tags at all. ap_masto_search_bsky_tag_in_trend_window.
+async fn bsky_tag_in_trend_window(db:&Client,name:&str,now:i64)->bool{
+    let day=now.div_euclid(86400)*86400-6*86400;
+    let since=chrono::DateTime::from_timestamp(day,0).map(|d|d.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()).unwrap_or_default();
+    let needle=format!("#{name}");
+    let Ok(rows)=db.query("SELECT text FROM (SELECT text FROM bsky_posts WHERE published_at >= $1 AND text IS NOT NULL AND text <> '' ORDER BY indexed_at DESC LIMIT 3000) b WHERE strpos(super::canonical_query::lowercase(b.text),$2)>0 LIMIT 50",&[&since,&needle]).await else{return false};
+    static TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let tag=TAG.get_or_init(||regex::Regex::new(r"#([\p{L}\p{N}_]{1,100})").unwrap());
+    rows.iter().any(|row|{let text:String=row.get(0);tag.captures_iter(&text).any(|m|super::canonical_query::lowercase(&m[1])==name)})
+}
+
+/// Every Search tag list (collect, paging, re-admission) goes through here,
+/// so the exact tag stays in step everywhere.
 pub(crate) async fn ordered_tag_names(db:&Client,owner:i64,actor:&str,key:&str,raw_query:&str)->Result<Vec<String>> {
  static TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
  let tag=TAG.get_or_init(||regex::Regex::new(r"#([\p{L}\p{N}_]{1,100})").unwrap());
@@ -109,7 +140,27 @@ pub(crate) async fn ordered_tag_names(db:&Client,owner:i64,actor:&str,key:&str,r
  let mut ordered=counts.into_iter().filter(|(name,_)|query.is_empty()||(name.contains(&query)&&!int_key(name))).collect::<Vec<_>>();
  ordered.sort_by(|a,b|b.1.0.cmp(&a.1.0).then(a.1.1.cmp(&b.1.1)));
  static CHAR:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();let valid=CHAR.get_or_init(||regex::Regex::new(r"^[\p{L}\p{N}_]$").unwrap());
- Ok(ordered.into_iter().take(80).map(|(name,_)|name.chars().filter(|c|valid.is_match(&c.to_string())).take(100).collect::<String>()).collect())
+ let names:Vec<String>=ordered.into_iter().take(80).map(|(name,_)|name.chars().filter(|c|valid.is_match(&c.to_string())).take(100).collect::<String>()).collect();
+ if let Some(exact)=exact_tag_query(raw_query){
+  if names.contains(&exact)||bsky_tag_in_trend_window(db,&exact,chrono::Utc::now().timestamp()).await{return Ok(exact_tag_first(names,&exact,80))}
+ }
+ Ok(names)
+}
+
+#[cfg(test)]
+mod exact_tag_tests {
+ use super::*;
+    #[test]fn exact_tag_match(){
+        assert_eq!(exact_tag_query("#aiイラスト").as_deref(),Some("aiイラスト"));
+        assert_eq!(exact_tag_query("  #RustLang ").as_deref(),Some("rustlang"));
+        assert_eq!(exact_tag_query("rust lang"),None);
+        assert_eq!(exact_tag_query("#c++"),None);
+        assert_eq!(exact_tag_query("#2024"),None);
+        assert_eq!(exact_tag_query("#"),None);
+        let names=vec!["rustlang".to_string(),"rust".to_string(),"rustacean".to_string()];
+        assert_eq!(exact_tag_first(names.clone(),"rust",80),vec!["rust","rustlang","rustacean"]);
+        assert_eq!(exact_tag_first(names,"ru",2),vec!["ru","rustlang"]);
+    }
 }
 
 #[cfg(test)]

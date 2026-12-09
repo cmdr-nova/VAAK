@@ -17,7 +17,7 @@ $api=dirname(__DIR__);
 reference_load($api.'/ap-db.php',['ap_search_canonical_actor','ap_search_actor_ref_list','ap_search_owner_identity','ap_search_refs_are_self','ap_search_actor_hidden','ap_search_account_hidden','ap_search_status_hidden','ap_search_filter_statuses']);
 $dbSource=file_get_contents($api.'/ap-db.php');preg_match_all('/^function (ap_search_[a-z_]+)\(/m',$dbSource,$helpers);reference_load($api.'/ap-db.php',$helpers[1]);
 reference_load($api.'/ap-masto-entities.php',['ap_masto_search_sanitize_statuses']);
-reference_load($api.'/ap-masto-entities.php',['ap_masto_search_hashtags','ap_masto_tag_entity','ap_masto_normalize_tag_name','ap_masto_tag_is_following']);
+reference_load($api.'/ap-masto-entities.php',['ap_masto_search_hashtags','ap_masto_tag_entity','ap_masto_normalize_tag_name','ap_masto_tag_is_following','ap_masto_search_exact_tag_query','ap_masto_search_exact_tag_first','ap_masto_search_bsky_tag_in_trend_window']);
 reference_load($api.'/ap-masto-entities.php',['ap_masto_search','ap_masto_search_query_parts','ap_masto_search_accounts','ap_masto_search_sanitize_accounts']);
 // Dependency bootstrap is already loaded by the actual painter fixture. Extract
 // the production run unchanged except require_once IO, avoiding redeclarations.
