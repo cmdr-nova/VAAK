@@ -13268,7 +13268,9 @@ function ap_masto_search_hashtags(string $q, int $limit): array
         }
     }
     $exact = ap_masto_search_exact_tag_query($q);
-    if ($exact !== null && (in_array($exact, $names, true) || ap_masto_search_bsky_tag_in_trend_window($exact, time()))) {
+    if ($exact !== null && (in_array($exact, $names, true)
+        || ap_masto_search_tag_in_painted_trends($exact, ap_db_masto_owner_user_id())
+        || ap_masto_search_bsky_tag_in_trend_window($exact, time()))) {
         $names = ap_masto_search_exact_tag_first($names, $exact, $limit);
     }
     return array_map('ap_masto_tag_entity', $names);
@@ -13296,6 +13298,29 @@ function ap_masto_search_exact_tag_first(array $names, string $exact, int $limit
         }
     }
     return array_slice($out, 0, max(0, $limit));
+}
+
+/**
+ * Whether the tag is on this viewer's painted On VAAK trending list (the
+ * list the right rail shows), whatever source made it trend. Rust reads the
+ * same key in search_component_admission.rs tag_in_painted_trends.
+ */
+function ap_masto_search_tag_in_painted_trends(string $name, int $ownerUserId): bool
+{
+    try {
+        if (!function_exists('ap_trends_painted_read')) {
+            return false;
+        }
+        $row = ap_trends_painted_read('tags', $ownerUserId, 1);
+        foreach ((is_array($row) ? ($row['items'] ?? []) : []) as $item) {
+            if (is_array($item) && mb_strtolower(ltrim(trim((string) ($item['name'] ?? '')), '#')) === $name) {
+                return true;
+            }
+        }
+    } catch (Throwable $e) {
+        // No Redis: no painted list.
+    }
+    return false;
 }
 
 /**
