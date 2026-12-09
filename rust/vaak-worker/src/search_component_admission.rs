@@ -100,14 +100,40 @@ fn exact_tag_first(names:Vec<String>,exact:&str,cap:usize)->Vec<String>{
 /// of the last 7 days that On VAAK trends count) uses the tag. The Tags scan
 /// reads only outbox, events and mentions, so a tag trending from Bluesky
 /// came back with no Tags at all. ap_masto_search_bsky_tag_in_trend_window.
+pub(crate) const BSKY_TREND_WINDOW_SQL:&str="SELECT text FROM (SELECT text FROM bsky_posts WHERE published_at >= $1 AND text IS NOT NULL AND text <> '' ORDER BY indexed_at DESC LIMIT 3000) b WHERE strpos(lower(b.text),$2)>0 LIMIT 50";
+
 async fn bsky_tag_in_trend_window(db:&Client,name:&str,now:i64)->bool{
     let day=now.div_euclid(86400)*86400-6*86400;
     let since=chrono::DateTime::from_timestamp(day,0).map(|d|d.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()).unwrap_or_default();
     let needle=format!("#{name}");
-    let Ok(rows)=db.query("SELECT text FROM (SELECT text FROM bsky_posts WHERE published_at >= $1 AND text IS NOT NULL AND text <> '' ORDER BY indexed_at DESC LIMIT 3000) b WHERE strpos(super::canonical_query::lowercase(b.text),$2)>0 LIMIT 50",&[&since,&needle]).await else{return false};
+    let Ok(rows)=db.query(BSKY_TREND_WINDOW_SQL,&[&since,&needle]).await else{return false};
     static TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
     let tag=TAG.get_or_init(||regex::Regex::new(r"#([\p{L}\p{N}_]{1,100})").unwrap());
     rows.iter().any(|row|{let text:String=row.get(0);tag.captures_iter(&text).any(|m|super::canonical_query::lowercase(&m[1])==name)})
+}
+
+/// Whether the tag is on this viewer's painted On VAAK trending list (the
+/// list the right rail shows), whatever source made it trend. Same Redis key
+/// as PHP ap_trends_painted_key('tags', owner). A Redis miss or error is no.
+async fn tag_in_painted_trends(owner:i64,name:&str)->bool{
+    static CONN:tokio::sync::OnceCell<redis::aio::ConnectionManager>=tokio::sync::OnceCell::const_new();
+    let work=async{
+        let url=std::env::var("VAAK_REDIS_URL").unwrap_or_else(|_|"redis://127.0.0.1/0".to_string());
+        let conn=CONN.get_or_try_init(||async{redis::aio::ConnectionManager::new(redis::Client::open(url.as_str())?).await}).await.ok()?;
+        let mut conn=conn.clone();
+        let digits=|v:Option<String>|v.filter(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())).unwrap_or_else(||"0".into());
+        let server:Option<String>=redis::cmd("GET").arg("vaak:trends:policy-epoch:v1:server").query_async(&mut conn).await.ok()?;
+        let user:Option<String>=if owner>0{redis::cmd("GET").arg(format!("vaak:trends:policy-epoch:v1:{owner}")).query_async(&mut conn).await.ok()?}else{None};
+        let key=format!("vaak:trends:painted:v4:tags:{}:{}:{}",owner.max(0),digits(server),digits(user));
+        let raw:Option<String>=redis::cmd("GET").arg(key).query_async(&mut conn).await.ok()?;
+        Some(painted_has_tag(&raw?,name))
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(400),work).await.ok().flatten().unwrap_or(false)
+}
+
+fn painted_has_tag(raw:&str,name:&str)->bool{
+    serde_json::from_str::<Value>(raw).ok().and_then(|v|v.get("items").and_then(Value::as_array).cloned()).unwrap_or_default().iter()
+        .any(|item|item.get("name").and_then(Value::as_str).is_some_and(|n|super::canonical_query::lowercase(super::trim(n).trim_start_matches('#'))==name))
 }
 
 /// Every Search tag list (collect, paging, re-admission) goes through here,
@@ -142,7 +168,7 @@ pub(crate) async fn ordered_tag_names(db:&Client,owner:i64,actor:&str,key:&str,r
  static CHAR:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();let valid=CHAR.get_or_init(||regex::Regex::new(r"^[\p{L}\p{N}_]$").unwrap());
  let names:Vec<String>=ordered.into_iter().take(80).map(|(name,_)|name.chars().filter(|c|valid.is_match(&c.to_string())).take(100).collect::<String>()).collect();
  if let Some(exact)=exact_tag_query(raw_query){
-  if names.contains(&exact)||bsky_tag_in_trend_window(db,&exact,chrono::Utc::now().timestamp()).await{return Ok(exact_tag_first(names,&exact,80))}
+  if names.contains(&exact)||tag_in_painted_trends(owner,&exact).await||bsky_tag_in_trend_window(db,&exact,chrono::Utc::now().timestamp()).await{return Ok(exact_tag_first(names,&exact,80))}
  }
  Ok(names)
 }
@@ -160,6 +186,36 @@ mod exact_tag_tests {
         let names=vec!["rustlang".to_string(),"rust".to_string(),"rustacean".to_string()];
         assert_eq!(exact_tag_first(names.clone(),"rust",80),vec!["rust","rustlang","rustacean"]);
         assert_eq!(exact_tag_first(names,"ru",2),vec!["ru","rustlang"]);
+        assert!(painted_has_tag(r#"{"items":[{"name":"art"},{"name":"AIイラスト"}]}"#,"aiイラスト"));
+        assert!(!painted_has_tag(r#"{"items":[{"name":"art"}]}"#,"aiイラスト"));
+        assert!(!painted_has_tag("not json","art"));
+    }
+
+    /// Live check of the SQL and Redis reads (a bad SQL string here once
+    /// failed silently). Needs EXACT_TAG_TEST_DATABASE_URL and a Redis at
+    /// VAAK_REDIS_URL: cargo test --bin vaak-worker exact_tag_live -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn exact_tag_live()->Result<()>{
+        let url=std::env::var("EXACT_TAG_TEST_DATABASE_URL")?;
+        let (db,conn)=tokio_postgres::connect(&url,tokio_postgres::NoTls).await?;
+        tokio::spawn(conn);
+        db.batch_execute("DROP TABLE IF EXISTS bsky_posts;CREATE TABLE bsky_posts(bsky_uri TEXT PRIMARY KEY,indexed_at TEXT,published_at TEXT,text TEXT NOT NULL DEFAULT '')").await?;
+        db.execute("INSERT INTO bsky_posts VALUES('at://a/1','2026-12-09T10:00:00Z','2026-12-09T09:00:00.000Z','Sketch #AIイラスト done'),('at://a/2','2026-11-20T10:00:00Z','2026-11-20T09:00:00Z','Old #oldtag')",&[]).await?;
+        let now=chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")?.timestamp();
+        assert!(bsky_tag_in_trend_window(&db,"aiイラスト",now).await);
+        assert!(!bsky_tag_in_trend_window(&db,"oldtag",now).await);
+        assert!(!bsky_tag_in_trend_window(&db,"aiイラ",now).await);
+        let client=redis::Client::open(std::env::var("VAAK_REDIS_URL")?)?;
+        let mut r=client.get_multiplexed_async_connection().await?;
+        let _:()=redis::cmd("SET").arg("vaak:trends:policy-epoch:v1:server").arg("3").query_async(&mut r).await?;
+        let _:()=redis::cmd("DEL").arg("vaak:trends:policy-epoch:v1:7").query_async(&mut r).await?;
+        let _:()=redis::cmd("SET").arg("vaak:trends:painted:v4:tags:7:3:0").arg(r#"{"cached_at":1,"items":[{"name":"misskeyart"}]}"#).query_async(&mut r).await?;
+        assert!(tag_in_painted_trends(7,"misskeyart").await);
+        assert!(!tag_in_painted_trends(7,"other").await);
+        assert!(!tag_in_painted_trends(8,"misskeyart").await);
+        db.batch_execute("DROP TABLE bsky_posts").await?;
+        Ok(())
     }
 }
 
