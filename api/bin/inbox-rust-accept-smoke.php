@@ -413,4 +413,60 @@ $shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
 $check((int) ($shadow['disagree:relay_rejected'] ?? 0) === 1,
     'F7: a prediction naming a row PHP did not write is a disagreement (' . json_encode($shadow) . ')');
 
+// Cutover F8 shadow: Creates. Rust predicts the generic tail's result for
+// public firehose posts, public posts touching a local account and plain
+// private notes; the drain agrees on the result and the events row.
+$pub = 'https://www.w3.org/ns/activitystreams#Public';
+$f8Cases = [
+    // [label, activity, predicted result or null]
+    ['public post', ['id' => $alice . '/statuses/f8-1/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+        'object' => ['id' => $alice . '/statuses/f8-1', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>hello firehose</p>', 'to' => [$pub]]],
+        'log'],
+    ['public reply to a local account', ['id' => $alice . '/statuses/f8-2/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+        'cc' => ['https://mkultra.monster/users/f5_owner'],
+        'object' => ['id' => $alice . '/statuses/f8-2', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>hi there</p>',
+                     'to' => [$pub], 'cc' => ['https://mkultra.monster/users/f5_owner'],
+                     'tag' => [['type' => 'Mention', 'href' => 'https://mkultra.monster/users/f5_owner', 'name' => '@f5_owner@mkultra.monster']]]],
+        'local_observe'],
+    ['followers-only post', ['id' => $alice . '/statuses/f8-3/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$alice . '/followers'],
+        'object' => ['id' => $alice . '/statuses/f8-3', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>quiet</p>', 'to' => [$alice . '/followers']]],
+        'private_firehose_skipped'],
+    ['followers-only post with media', ['id' => $alice . '/statuses/f8-4/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$alice . '/followers'],
+        'object' => ['id' => $alice . '/statuses/f8-4', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>pic</p>', 'to' => [$alice . '/followers'],
+                     'attachment' => [['type' => 'Image', 'mediaType' => 'image/png', 'url' => 'https://remote.test/a.png']]]],
+        null],
+];
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+foreach ($f8Cases as [$label, $doc, $want]) {
+    $body = json_encode($doc, JSON_UNESCAPED_SLASHES);
+    [$status] = smoke_post($rust, '/inbox', $body, $aliceKey, $priv);
+    $check($status === 202, "F8: {$label} is spooled (got {$status})");
+    $predicted = $db->query("SELECT r.rust_result FROM ap_inbox_spool s JOIN ap_inbox_route_shadow r ON r.spool_id = s.id
+                             WHERE s.body = " . $db->quote($body))->fetchColumn();
+    $check($predicted === ($want ?? false), "F8: Rust predicts the {$label} (got " . var_export($predicted, true) . ')');
+}
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+foreach ($f8Cases as [$label, $doc, $want]) {
+    if ($want === null) {
+        continue;
+    }
+    $result = $db->query("SELECT result FROM ap_inbox_spool WHERE body = " . $db->quote(json_encode($doc, JSON_UNESCAPED_SLASHES)))->fetchColumn();
+    $check($result === $want, "F8: PHP routes the {$label} the same (got " . var_export($result, true) . ')');
+}
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['agree'] ?? 0) === 3 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
+    'F8: the drain agrees on every Create and its events row (' . json_encode($shadow) . ')');
+// A prediction PHP does not match is caught.
+$wrongDoc = ['id' => $alice . '/statuses/f8-5/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+    'object' => ['id' => $alice . '/statuses/f8-5', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>again</p>', 'to' => [$pub]]];
+$wrong = json_encode($wrongDoc, JSON_UNESCAPED_SLASHES);
+[$status] = smoke_post($rust, '/inbox', $wrong, $aliceKey, $priv);
+$db->exec("UPDATE ap_inbox_route_shadow SET rust_result = 'private_firehose_skipped'
+           WHERE spool_id = (SELECT id FROM ap_inbox_spool WHERE body = " . $db->quote($wrong) . ")");
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['disagree:create_private_firehose_skipped'] ?? 0) === 1,
+    'F8: a wrong Create prediction is a disagreement (' . json_encode($shadow) . ')');
+
 echo "inbox-rust-accept: {$n} checks passed\n";

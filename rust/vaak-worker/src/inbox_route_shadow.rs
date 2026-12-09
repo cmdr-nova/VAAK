@@ -29,7 +29,8 @@
 //! manually_approves`), else `local_accept_followback {owner_user_id}`. The
 //! drain checks the result and the `ap_follow_requests` or `followers` row.
 //!
-//! Cutover F7 adds `Accept` and `Reject` (`inbox_route_response`).
+//! Cutover F7 adds `Accept` and `Reject` (`inbox_route_response`), F8
+//! `Create` (`inbox_route_create`).
 
 use std::time::Duration;
 
@@ -172,6 +173,9 @@ pub(crate) async fn predict(db: &Client, body: &[u8], path: &str) -> Option<Stri
             Err(_) => None,
         };
     }
+    if let Some(r) = crate::inbox_route_create::predict(&doc) {
+        return Some(r.to_string());
+    }
     if let Some(target) = follow_target(&doc) {
         // None from the lookup: no active local account (PHP falls through).
         return match tokio::time::timeout(PREDICT_TIMEOUT, predict_follow(db, &target)).await {
@@ -284,7 +288,7 @@ fn php_string(v: &Value) -> String {
 
 /// `ap_audience_values`: to/cc/bto/bcc of the activity and of an embedded
 /// object.
-fn audience_values(doc: &Value) -> Vec<String> {
+pub(crate) fn audience_values(doc: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut collect = |v: Option<&Value>| match v {
         Some(Value::String(s)) if !s.is_empty() => out.push(s.clone()),
@@ -318,7 +322,7 @@ fn push_items<'a>(out: &mut Vec<String>, items: impl Iterator<Item = &'a Value>)
 }
 
 /// `ap_as_id_is_public_audience`.
-fn is_public_audience(id: &str) -> bool {
+pub(crate) fn is_public_audience(id: &str) -> bool {
     id == "https://www.w3.org/ns/activitystreams#Public" || id == "as:Public" || id == "Public" || id.ends_with("#Public")
 }
 

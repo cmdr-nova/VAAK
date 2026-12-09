@@ -212,6 +212,51 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
 }
 
 /**
+ * Cutover F8 shadow: a Create. Rust predicted "log", "local_observe" or
+ * "private_firehose_skipped" for the cases it covers. Agree needs the same
+ * result and an events row for the object with that action (a repeat Create
+ * of an object already logged keeps the earlier log/local_observe row). A
+ * dropped or rejected row counts as skipped.
+ */
+function inbox_drain_create_shadow_note(PDO $db, int $id, string $rust, string $state, string $php, string $body): void
+{
+    $field = 'skipped';
+    if ($state === 'done') {
+        $field = $php === $rust ? 'agree' : 'disagree';
+        $why = $field === 'disagree' ? 'result' : '';
+        if ($field === 'agree') {
+            try {
+                $doc = json_decode($body, true);
+                $objectId = is_array($doc) ? ap_as_id($doc['object'] ?? null) : null;
+                $actions = $rust === 'private_firehose_skipped' ? ['private_firehose_skipped'] : ['log', 'local_observe'];
+                $st = $db->prepare("SELECT 1 FROM events WHERE type = 'Create' AND object_id = ? AND action_taken IN (?, ?) LIMIT 1");
+                $st->execute([(string) $objectId, $actions[0], $actions[1] ?? $actions[0]]);
+                if (!is_string($objectId) || $objectId === '' || $st->fetchColumn() === false) {
+                    $field = 'disagree';
+                    $why = 'event_missing';
+                }
+            } catch (Throwable $e) {
+                $field = 'skipped';
+            }
+        }
+        if ($field === 'disagree') {
+            ap_log(sprintf('route_shadow_disagree id=%d rust=%s php=%s why=%s', $id, $rust, $php, $why));
+        }
+    }
+    $redis = function_exists('ap_redis_client') ? ap_redis_client() : null;
+    if (!$redis) {
+        return;
+    }
+    try {
+        $redis->hIncrBy('vaak:inbox_route_shadow:stats:v1', $field, 1);
+        $redis->hIncrBy('vaak:inbox_route_shadow:stats:v1', $field . ':create_' . $rust, 1);
+        $redis->expire('vaak:inbox_route_shadow:stats:v1', 14 * 86400);
+    } catch (Throwable $e) {
+        // Shadow stats only.
+    }
+}
+
+/**
  * Cutover F7 shadow: an Accept or Reject. Rust predicted "quote" (agrees with
  * any quote_* result), "relay_accepted|relay_rejected {relay_id}",
  * "follow_accepted|follow_rejected {owner} {followed}", "follow_accept_ack" or
@@ -468,6 +513,11 @@ while (time() < $deadline) {
             $rust = inbox_drain_route_shadow_result($db, $id);
             if ($rust !== null) {
                 inbox_drain_follow_shadow_note($db, $id, $rust, (string) $out['result'], (string) $row['body']);
+            }
+        } elseif ($shadowType === 'create') {
+            $rust = inbox_drain_route_shadow_result($db, $id);
+            if ($rust !== null) {
+                inbox_drain_create_shadow_note($db, $id, $rust, (string) $out['state'], (string) $out['result'], (string) $row['body']);
             }
         } elseif ($shadowType === 'accept' || $shadowType === 'reject') {
             $rust = inbox_drain_route_shadow_result($db, $id);
