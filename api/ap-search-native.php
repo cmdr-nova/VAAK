@@ -241,6 +241,36 @@ function ap_search_native_collect_enabled(): bool
  */
 function ap_search_native_prepare_index(): void
 {
+    // Mastodon indexes in background jobs and a search only reads the index.
+    // Here every search used to index up to 200 new posts (800 during a
+    // backfill) before it ran: the "every few seconds" guards in
+    // ap-search-fts.php are per-request statics, so under PHP-FPM they never
+    // held. Now one request every few seconds, across all workers, does that
+    // work after its response is sent. VAAK_SEARCH_INDEX_INLINE=1 restores
+    // the old inline run.
+    static $scheduled = false;
+    if ($scheduled) {
+        return;
+    }
+    $scheduled = true;
+    if (trim((string) getenv('VAAK_SEARCH_INDEX_INLINE')) === '1') {
+        ap_search_native_prepare_index_now();
+        return;
+    }
+    if (function_exists('ap_redis_lock') && !ap_redis_lock('search-index-prepare:v1', 5)) {
+        return;
+    }
+    register_shutdown_function(static function (): void {
+        if (function_exists('fastcgi_finish_request')) {
+            @fastcgi_finish_request();
+        }
+        ignore_user_abort(true);
+        ap_search_native_prepare_index_now();
+    });
+}
+
+function ap_search_native_prepare_index_now(): void
+{
     try {
         require_once __DIR__ . '/ap-search-fts.php';
         if (function_exists('ap_search_fts_available') && ap_search_fts_available()) {

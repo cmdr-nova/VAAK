@@ -1458,6 +1458,12 @@
     .search-head { --search-bsky: #4aa8ff; position: sticky; top: 0; z-index: 6; margin: 0 0 1rem;
       background: color-mix(in srgb, var(--bg) 94%, transparent); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
       border-bottom: 1px solid var(--border); padding-top: .2rem; }
+    /* Desktop: .feed is the scroller and Chromium sticks below its 1rem top
+       padding, so posts showed through a strip above the box. Stick at the
+       scroller's top edge and fill that strip with the head's own background. */
+    @media (min-width: 701px) and (min-height: 521px), (min-width: 951px) {
+      .search-head { top: -1rem; margin-top: -1rem; padding-top: 1.2rem; }
+    }
     .search-form { margin: 0; }
     .search-box { display: flex; align-items: center; gap: .45rem; background: var(--panel-2); border: 1px solid var(--border);
       border-radius: 999px; padding: 0 .35rem 0 .95rem; transition: border-color .15s, box-shadow .15s; }
