@@ -2462,6 +2462,92 @@ function ap_masto_parse_id_list_param(): array
  *
  * @return array<string,mixed>
  */
+/**
+ * Follow maps behind every Relationship: account id -> followed actor,
+ * followed actor URLs (AP + Bluesky DID and handle forms) and follower URLs.
+ *
+ * Building them costs an account-id lookup per followed actor and a profile
+ * cache read per Bluesky follow: 5-10 s for cmdr_nova, paid on every
+ * /accounts/relationships call because PHP-FPM drops statics between
+ * requests (Ice Cubes calls it after every search and per post row). The
+ * result is kept in Redis, keyed by the follow lists themselves, so any
+ * follow or unfollow makes a new key at once.
+ *
+ * @return array{by_id:array<string,string>,following:array<string,bool>,followers:array<string,bool>}
+ */
+function ap_masto_relationship_maps(): array
+{
+    $ownerId = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
+    $following = ap_following_list();
+    $followers = ap_followers_list();
+    $bskyFollows = ($ownerId > 0 && function_exists('ap_bsky_graph_sync_list'))
+        ? ap_bsky_graph_sync_list($ownerId, 'follow')
+        : [];
+    $fingerprint = hash('sha256', (string) json_encode([
+        $ownerId,
+        array_map(static fn($f) => rtrim((string) ($f['actor_id'] ?? ''), '/'), $following),
+        array_map(static fn($f) => rtrim((string) ($f['actor_id'] ?? ''), '/'), $followers),
+        array_map(static fn($r) => (string) ($r['target_did'] ?? ''), $bskyFollows),
+    ]));
+    $redisKey = 'vaak:masto-rel-maps:v1:' . $fingerprint;
+    if (function_exists('ap_redis_json_get')) {
+        $cached = ap_redis_json_get($redisKey);
+        if (is_array($cached) && is_array($cached['by_id'] ?? null)
+            && is_array($cached['following'] ?? null) && is_array($cached['followers'] ?? null)) {
+            return $cached;
+        }
+    }
+    $followById = [];
+    $followActors = [];
+    $followerActors = [];
+    foreach ($following as $f) {
+        $a = rtrim((string) ($f['actor_id'] ?? ''), '/');
+        if ($a === '') {
+            continue;
+        }
+        $followActors[$a] = true;
+        $followById[ap_masto_remote_account_id($a)] = $a;
+    }
+    // Bluesky follows are durable in bsky_graph_sync, not the AP following table.
+    foreach ($bskyFollows as $row) {
+        $did = trim((string) ($row['target_did'] ?? ''));
+        if (!str_starts_with($did, 'did:')) {
+            continue;
+        }
+        $urls = [
+            'https://bsky.app/profile/' . $did,
+            'https://bsky.app/profile/' . rawurlencode($did),
+        ];
+        $handle = '';
+        if (function_exists('ap_bsky_actor_profile_cache_get')) {
+            $cached = ap_bsky_actor_profile_cache_get($did, $ownerId);
+            $handle = strtolower(trim((string) (($cached['profile']['handle'] ?? '') ?: '')));
+        }
+        if ($handle !== '' && !str_starts_with($handle, 'did:')) {
+            $urls[] = 'https://bsky.app/profile/' . $handle;
+            $urls[] = 'https://bsky.app/profile/' . rawurlencode($handle);
+        }
+        foreach ($urls as $u) {
+            $u = rtrim($u, '/');
+            $followActors[$u] = true;
+            $followById[ap_masto_remote_account_id($u)] = $u;
+        }
+    }
+    foreach ($followers as $f) {
+        $a = rtrim((string) ($f['actor_id'] ?? ''), '/');
+        if ($a !== '') {
+            $followerActors[$a] = true;
+        }
+    }
+    $maps = ['by_id' => $followById, 'following' => $followActors, 'followers' => $followerActors];
+    if (function_exists('ap_redis_json_set')) {
+        // Handles can change without a follow change; an hour is the most a
+        // renamed Bluesky handle reads as not followed.
+        ap_redis_json_set($redisKey, $maps, 3600);
+    }
+    return $maps;
+}
+
 function ap_masto_relationship_for_account_id(string $accountId): array
 {
     $accountId = trim($accountId);
@@ -2492,51 +2578,8 @@ function ap_masto_relationship_for_account_id(string $accountId): array
     static $followerActors = null;
     static $cacheAt = 0;
     if ($followById === null || (time() - $cacheAt) >= 30) {
-        $followById = [];
-        $followActors = [];
-        $followerActors = [];
-        foreach (ap_following_list() as $f) {
-            $a = rtrim((string) ($f['actor_id'] ?? ''), '/');
-            if ($a === '') {
-                continue;
-            }
-            $followActors[$a] = true;
-            $followById[ap_masto_remote_account_id($a)] = $a;
-        }
-        // Bluesky follows are durable in bsky_graph_sync, not the AP following table.
-        $ownerId = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
-        if ($ownerId > 0 && function_exists('ap_bsky_graph_sync_list')) {
-            foreach (ap_bsky_graph_sync_list($ownerId, 'follow') as $row) {
-                $did = trim((string) ($row['target_did'] ?? ''));
-                if (!str_starts_with($did, 'did:')) {
-                    continue;
-                }
-                $urls = [
-                    'https://bsky.app/profile/' . $did,
-                    'https://bsky.app/profile/' . rawurlencode($did),
-                ];
-                $handle = '';
-                if (function_exists('ap_bsky_actor_profile_cache_get')) {
-                    $cached = ap_bsky_actor_profile_cache_get($did, $ownerId);
-                    $handle = strtolower(trim((string) (($cached['profile']['handle'] ?? '') ?: '')));
-                }
-                if ($handle !== '' && !str_starts_with($handle, 'did:')) {
-                    $urls[] = 'https://bsky.app/profile/' . $handle;
-                    $urls[] = 'https://bsky.app/profile/' . rawurlencode($handle);
-                }
-                foreach ($urls as $u) {
-                    $u = rtrim($u, '/');
-                    $followActors[$u] = true;
-                    $followById[ap_masto_remote_account_id($u)] = $u;
-                }
-            }
-        }
-        foreach (ap_followers_list() as $f) {
-            $a = rtrim((string) ($f['actor_id'] ?? ''), '/');
-            if ($a !== '') {
-                $followerActors[$a] = true;
-            }
-        }
+        ['by_id' => $followById, 'following' => $followActors, 'followers' => $followerActors]
+            = ap_masto_relationship_maps();
         $cacheAt = time();
     }
 
@@ -12995,6 +13038,46 @@ function ap_masto_search_remember_actor(string $actorId, ?string $handle): ?stri
 }
 
 /**
+ * Fill the Account fields Ice Cubes decodes without a fallback (avatar,
+ * header, note, fields, emojis, locked, bot, created_at). One null in any
+ * account, including a post's author, fails the whole search reply.
+ *
+ * @param array<string,mixed> $a
+ * @return array<string,mixed>
+ */
+function ap_masto_search_fill_account(array $a): array
+{
+    foreach (['avatar', 'header', 'avatar_static', 'header_static'] as $k) {
+        $u = (string) ($a[$k] ?? '');
+        $broken = function_exists('ap_account_media_is_broken_local') && ap_account_media_is_broken_local($u);
+        if ($u === '' || !str_starts_with($u, 'https://') || $broken) {
+            $a[$k] = 'https://mkultra.monster/img/avatar/default.jpg';
+        }
+    }
+    if (!is_string($a['note'] ?? null)) {
+        $a['note'] = '';
+    }
+    if (!is_array($a['fields'] ?? null)) {
+        $a['fields'] = [];
+    }
+    if (!is_array($a['emojis'] ?? null)) {
+        $a['emojis'] = [];
+    }
+    foreach (['bot', 'locked'] as $k) {
+        $a[$k] = (bool) ($a[$k] ?? false);
+    }
+    if (empty($a['created_at']) || !is_string($a['created_at'])) {
+        $a['created_at'] = '2020-01-01T00:00:00.000Z';
+    }
+    foreach (['username', 'acct', 'display_name'] as $k) {
+        if (isset($a[$k]) && !is_string($a[$k])) {
+            $a[$k] = (string) $a[$k];
+        }
+    }
+    return $a;
+}
+
+/**
  * @param list<array<string,mixed>> $accounts
  * @return list<array<string,mixed>>
  */
@@ -13006,31 +13089,7 @@ function ap_masto_search_sanitize_accounts(array $accounts): array
         if (!is_array($a)) {
             continue;
         }
-        foreach (['avatar', 'header', 'avatar_static', 'header_static'] as $k) {
-            $u = (string) ($a[$k] ?? '');
-            $broken = function_exists('ap_account_media_is_broken_local') && ap_account_media_is_broken_local($u);
-            if ($u === '' || !str_starts_with($u, 'https://') || $broken) {
-                $a[$k] = 'https://mkultra.monster/img/avatar/default.jpg';
-            }
-        }
-        if (!is_string($a['note'] ?? null)) {
-            $a['note'] = '';
-        }
-        if (!is_array($a['fields'] ?? null)) {
-            $a['fields'] = [];
-        }
-        if (!is_array($a['emojis'] ?? null)) {
-            $a['emojis'] = [];
-        }
-        if (!isset($a['bot'])) {
-            $a['bot'] = false;
-        }
-        if (!isset($a['locked'])) {
-            $a['locked'] = false;
-        }
-        if (empty($a['created_at']) || !is_string($a['created_at'])) {
-            $a['created_at'] = '2020-01-01T00:00:00.000Z';
-        }
+        $a = ap_masto_search_fill_account($a);
         // Drop keys Ice Cubes Account doesn't model (harmless, but keep payload lean)
         unset($a['group'], $a['uri'], $a['noindex'], $a['roles'], $a['indexable']);
         if (empty($a['id']) || empty($a['username']) || empty($a['acct'])) {
@@ -13117,15 +13176,11 @@ function ap_masto_search_sanitize_statuses(array $statuses): array
         if (!isset($st['account']) || !is_array($st['account'])) {
             continue;
         }
-        // Required Ice Cubes Account arrays
-        if (!isset($st['account']['fields']) || !is_array($st['account']['fields'])) {
-            $st['account']['fields'] = [];
-        }
-        if (!isset($st['account']['emojis']) || !is_array($st['account']['emojis'])) {
-            $st['account']['emojis'] = [];
-        }
-        if (!is_string($st['account']['note'] ?? null)) {
-            $st['account']['note'] = '';
+        // Required Ice Cubes Account fields (thin event/Bluesky authors had
+        // header/created_at/locked/bot null, which failed the whole reply).
+        $st['account'] = ap_masto_search_fill_account($st['account']);
+        if (is_array($st['quote']['quoted_status']['account'] ?? null)) {
+            $st['quote']['quoted_status']['account'] = ap_masto_search_fill_account($st['quote']['quoted_status']['account']);
         }
         if (!is_array($st['tags'] ?? null)) {
             $st['tags'] = [];
@@ -13275,6 +13330,10 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
         }
         foreach ($remoteRefs as $actorId) {
             if (count($out) >= $limit) {
+                break;
+            }
+            // Under the API budget, answer with the accounts built so far.
+            if ($out !== [] && !ap_masto_search_budget_allows()) {
                 break;
             }
             try {
