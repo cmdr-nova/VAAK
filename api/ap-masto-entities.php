@@ -2687,6 +2687,19 @@ function ap_masto_account_actor_remember(string $accountId, string $actorId): vo
     if ($accountId === '' || $actorId === '') {
         return;
     }
+    // Every account card calls this; the mapping almost never changes. It was
+    // a DELETE per alias plus an upsert for every account on every timeline
+    // page. Write once, then only again when the pair changes (or a day on).
+    static $done = [];
+    $pairKey = $accountId . "\n" . $actorId;
+    if (isset($done[$pairKey])) {
+        return;
+    }
+    $done[$pairKey] = true;
+    if (function_exists('ap_redis_client') && ap_redis_client('queue') !== null && function_exists('ap_redis_lock')
+        && !ap_redis_lock('acct-actor:v1:' . hash('sha256', $pairKey), 86400)) {
+        return;
+    }
     // Local accounts resolve via ap_users — never overwrite with remote IRIs.
     if (function_exists('ap_masto_local_user_by_account_id') && ap_masto_local_user_by_account_id($accountId)) {
         return;
@@ -2756,6 +2769,20 @@ function ap_masto_actor_id_aliases(string $actorId, bool $refresh = false, bool 
     $host = strtolower((string) (parse_url($actorId, PHP_URL_HOST) ?? ''));
     if ($host === '') {
         return $memo[$actorId] = [$actorId, $actorId . '/'];
+    }
+    // Every remote account card asks for this, and the answer counts the
+    // actor's Create events: tens of ms per account, every timeline page.
+    // Aliases change about never, so share the answer across requests.
+    $redisKey = 'vaak:actor-aliases:v1:' . hash('sha256', $actorId);
+    if (!$refresh && !$strict && function_exists('ap_redis_json_get')) {
+        $hit = ap_redis_json_get($redisKey);
+        $list = is_array($hit) ? ($hit['a'] ?? null) : null;
+        if (is_array($list) && $list !== [] && array_is_list($list)) {
+            $list = array_values(array_filter($list, 'is_string'));
+            if ($list !== []) {
+                return $memo[$actorId] = $list;
+            }
+        }
     }
 
     $pathUname = '';
@@ -2874,6 +2901,12 @@ function ap_masto_actor_id_aliases(string $actorId, bool $refresh = false, bool 
         if ($root !== '') {
             $memo[$root] = $ordered;
         }
+    }
+    if (!$strict && function_exists('ap_redis_json_set')) {
+        // VAAK_ACTOR_ALIASES_CACHE_SECS (default 6 h).
+        $ttl = getenv('VAAK_ACTOR_ALIASES_CACHE_SECS');
+        $ttl = ($ttl === false || trim((string) $ttl) === '') ? 21600 : max(1, min(604800, (int) $ttl));
+        ap_redis_json_set($redisKey, ['a' => $ordered], $ttl);
     }
     return $memo[$actorId] = $ordered;
 }
@@ -11596,7 +11629,10 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
         'returned' => count($out),
     ]);
     if ($mode !== 'home') {
-        $out = ap_timeline_author_diversity($out, $limit);
+        // Keep the hydrated overflow: the merged Federated page drops posts the
+        // viewer has hidden and needs spares to still fill a full page (Ice
+        // Cubes reads a page under 40 as the end of the timeline).
+        $out = ap_timeline_author_diversity($out, max($limit, count($out)));
     }
     return $out;
 }
@@ -11764,8 +11800,15 @@ function ap_masto_timeline_public_merged(int $limit = 40, ?string $maxId = null,
     $seenId = [];
     $ownLocalEmitted = 0;
     $ownBoostEmitted = 0;
+    $viewerId = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
     foreach ($all as $status) {
         if (!ap_visibility_public_status($status)) {
+            continue;
+        }
+        // Drop what the API layer would drop afterwards, so it does not leave
+        // the page short.
+        if ($viewerId > 0 && function_exists('ap_visibility_status_hidden')
+            && ap_visibility_status_hidden($status, $viewerId)) {
             continue;
         }
         $ts = (string) ($status['created_at'] ?? '');
@@ -12051,10 +12094,17 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     $exclusiveActors = function_exists('ap_list_exclusive_actor_map')
         ? ap_list_exclusive_actor_map()
         : [];
+    $viewerId = $standardApi && function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
     foreach ($all as $status) {
         $ts = (string) ($status['created_at'] ?? '');
         if ($before !== null && $ts !== '' && strcmp($ts, $before) >= 0) {
             continue; // not older than max_id cursor
+        }
+        // The API filters hidden posts after this merge; skipping them here
+        // lets the page fill instead of coming back short.
+        if ($viewerId > 0 && function_exists('ap_visibility_status_hidden')
+            && ap_visibility_status_hidden($status, $viewerId)) {
+            continue;
         }
         if ($after !== null && $ts !== '' && strcmp($ts, $after) <= 0) {
             continue; // not newer than since_id cursor

@@ -71,3 +71,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_outbox_notes_rtrim_id
     ON outbox_notes (rtrim(id, '/'));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_statuses_rtrim_note
     ON masto_statuses (rtrim(note_id, '/'));
+-- idx_remote_actors_lower_username matches the bare @user lookup in
+-- ap_masto_resolve_bare_username(): WHERE lower(username) = ?
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_lower_username
+    ON remote_actors (lower(username));
