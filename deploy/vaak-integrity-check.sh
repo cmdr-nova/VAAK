@@ -26,7 +26,7 @@ if ! systemctl is-active --quiet caddy; then crit "caddy inactive"; fi
 # Long-running VAAK units: only units that are enabled on this box are checked,
 # so an optional unit that was never installed stays quiet.
 for unit in vaak-worker-shadow-http vaak-worker-timeline-fanout vaak-worker-ranked-warm \
-  vaak-worker-notif vaak-worker-notif-list vaak-redis-queue-worker vaak-nostr-relay \
+  vaak-worker-notif vaak-worker-notif-list vaak-redis-queue-worker vaak-nostr-relay vaak-job-runner \
   ap-bsky-jetstream@0 ap-bsky-jetstream@1; do
   systemctl is-enabled --quiet "${unit}" 2>/dev/null || continue
   if ! systemctl is-active --quiet "${unit}"; then
@@ -130,10 +130,13 @@ fi
 # only logs "busy" (2026-10-29 Bluesky notifications, 2026-11-05 two days of
 # posts). Per-worker reapers cover the queues; this catches any api/*.php CLI
 # run that has outlived VAAK_WORKER_MAX_MINUTES, whatever the script.
-# Daemons that are meant to run for good are skipped.
+# Daemons that are meant to run for good are skipped. job-runner.php is the
+# PHP job runner daemon (vaak-job-runner.service); the jobs it starts are
+# separate php processes, still checked here, and the runner itself kills
+# each one at its per-type time limit.
 worker_max_min="${VAAK_WORKER_MAX_MINUTES:-20}"
 if [[ ! "${worker_max_min}" =~ ^[0-9]+$ ]] || (( worker_max_min < 5 || worker_max_min > 1440 )); then worker_max_min=20; fi
-worker_long_ok="${VAAK_WORKER_LONG_OK:-ap-redis-queue-worker.php ap-maintain.php ap-follow-import-continue.php}"
+worker_long_ok="${VAAK_WORKER_LONG_OK:-ap-redis-queue-worker.php ap-maintain.php ap-follow-import-continue.php job-runner.php}"
 hung="$(ps -eo pid=,etimes=,args= 2>/dev/null | awk -v max="$(( worker_max_min * 60 ))" -v ok="${worker_long_ok}" '
   BEGIN { n = split(ok, skip, " ") }
   $3 !~ /(^|\/)php[0-9.]*$/ { next }
