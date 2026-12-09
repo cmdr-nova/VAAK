@@ -46,6 +46,12 @@ fn env_flag_default_true(name: &str) -> bool {
     }
 }
 
+/// Cold newest page from the database (default on). `VAAK_NOTIF_NEWEST_DB=0`
+/// restores the miss that sends the first page to the PHP hydrate.
+fn newest_db_page_enabled() -> bool {
+    env_flag_default_true("VAAK_NOTIF_NEWEST_DB")
+}
+
 fn refresh_secs() -> i64 {
     std::env::var("VAAK_NOTIF_LIST_REFRESH_SECS")
         .ok()
@@ -1333,6 +1339,14 @@ async fn answer_from_database(
 ) -> Result<NotificationsShadowReport> {
     let want = expand_types(types);
     let db = crate::db::connect(&cfg.database_url).await?;
+    // Read the list epoch before the query (as mentions_html does), so a
+    // notification that lands during the read is never cached under the
+    // newer epoch with that notification missing.
+    let mut redis_conn = redis_util::connect(&cfg.redis_url).await.ok();
+    let epoch = match redis_conn.as_mut() {
+        Some(conn) => list_epoch(conn, owner_user_id).await,
+        None => None,
+    };
     match crate::notif_page::load_notification_page(
         &db, owner_user_id, limit, types, exclude, max_id, since_id,
     )
@@ -1358,13 +1372,24 @@ async fn answer_from_database(
         }),
         crate::notif_page::PageOutcome::Page { items, has_more, next_cursor } => {
             let now = chrono::Utc::now().timestamp();
-            let mut redis_conn = redis_util::connect(&cfg.redis_url).await.ok();
-            let epoch = match redis_conn.as_mut() {
-                Some(conn) => list_epoch(conn, owner_user_id).await.unwrap_or_default(),
-                None => String::new(),
-            };
-            let key = notifications_list_redis_key(owner_user_id, limit, max_id, since_id, types, exclude, &epoch);
-            if let Some(redis) = redis_conn.as_mut() {
+            let key = notifications_list_redis_key(
+                owner_user_id,
+                limit,
+                max_id,
+                since_id,
+                types,
+                exclude,
+                epoch.as_deref().unwrap_or(""),
+            );
+            let mut cache_conn = None;
+            if let (Some(redis), Some(read_epoch)) = (redis_conn.as_mut(), epoch.as_deref()) {
+                let still = list_epoch(redis, owner_user_id).await;
+                let full = items.len() as i64 >= limit || !has_more;
+                if still.as_deref() == Some(read_epoch) && full {
+                    cache_conn = Some(redis);
+                }
+            }
+            if let Some(redis) = cache_conn {
                 let envelope = json!({
                     "ts": now,
                     "items": items,
@@ -1406,7 +1431,8 @@ async fn answer_from_database(
 /// `max_id`, `since_id`, and `min_id` are database pages when the owner exists,
 /// including a disabled owner. A quiet enabled owner with no sources answers
 /// an empty newest page. An enabled owner who has sources and no warm envelope
-/// stays a miss so PHP can hydrate that first page. A short warm tail is not
+/// gets the database keyset page too (`VAAK_NOTIF_NEWEST_DB=0` keeps the old
+/// miss, which sends that first page to the PHP hydrate). A short warm tail is not
 /// the end of the list. Audience SQL runs on the exact key, or on the single
 /// head `plan_warm_heads` selects — not on every probed head. The quiet-owner
 /// lookup runs only on a newest-page miss.
@@ -1504,7 +1530,25 @@ pub async fn notifications_shadow_resolved(
             Ok(Some(true)) => {
                 answer_from_database(cfg, owner_user_id, limit, types, exclude, max_id, since_id).await
             }
-            Ok(Some(false)) => publish_quiet_empty(cfg, report).await,
+            Ok(Some(false)) => {
+                let report = publish_quiet_empty(cfg, report).await?;
+                if report.cache_hit || !newest_db_page_enabled() {
+                    return Ok(report);
+                }
+                // Mastodon reads every notifications page straight from the
+                // table. A cold newest page does the same here instead of
+                // sending the client (Ice Cubes included) to the PHP hydrate.
+                match answer_from_database(cfg, owner_user_id, limit, types, exclude, max_id, since_id).await {
+                    Ok(mut db_report) => {
+                        db_report.source = "db:cold".into();
+                        Ok(db_report)
+                    }
+                    Err(err) => {
+                        tracing::warn!(owner = owner_user_id, error = %err, "cold newest notification page: database read failed");
+                        Ok(report)
+                    }
+                }
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "notification owner lookup skipped");
                 Ok(report)
