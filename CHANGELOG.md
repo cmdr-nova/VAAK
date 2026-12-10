@@ -12,6 +12,19 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.129.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.129.0) - 2026-12-10
+
+### 🔒 Security
+* Profile posts API: real paging, fewer boost hydrates, hide non-public posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/554
+### ✨ Features
+* Create shadow: accept the Create row ap_metrics_record keeps by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/552
+* Deploys restart the job runner; install steps for it by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/553
+* Job runner: schedules for the crons and timers, all off until turned on by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/555
+### 🧹 Maintenance
+* Bump the cargo-minor-patch group in /rust with 4 updates by @dependabot[bot] in https://github.com/cmdr-nova/VAAK/pull/551
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.128.0...v0.129.0
+
 ## [0.128.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.128.0) - 2026-12-09
 
 ### ✨ Features
