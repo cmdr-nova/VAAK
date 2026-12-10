@@ -18856,7 +18856,12 @@ function ap_masto_status_from_reblog(array $reblogRow, array $original): array
  *
  * @return list<array<string,mixed>>
  */
-function ap_masto_own_reblogs_as_statuses(int $limit = 40, ?string $maxId = null, ?int $ownerUserId = null): array
+/**
+ * @param ?string $notBefore skip boosts older than this time (rows come newest
+ *        first, so the read stops there): a profile page already full of posts
+ *        has no room for them, and hydrating each one costs queries.
+ */
+function ap_masto_own_reblogs_as_statuses(int $limit = 40, ?string $maxId = null, ?int $ownerUserId = null, ?string $notBefore = null): array
 {
     static $didBackfill = false;
     if (!$didBackfill && function_exists('ap_masto_backfill_reblogs_from_events')) {
@@ -18869,7 +18874,14 @@ function ap_masto_own_reblogs_as_statuses(int $limit = 40, ?string $maxId = null
     }
     $limit = max(1, min(80, $limit));
     $out = [];
+    $notBeforeTs = ($notBefore !== null && $notBefore !== '') ? strtotime($notBefore) : false;
     foreach (ap_masto_reblog_rows($limit, $maxId, $ownerUserId) as $row) {
+        if ($notBeforeTs !== false) {
+            $rowTs = strtotime((string) ($row['created_at'] ?? ''));
+            if ($rowTs !== false && $rowTs < $notBeforeTs) {
+                break;
+            }
+        }
         $reblogStatusId = strtolower(trim((string) ($row['status_id'] ?? '')));
         $reblogObjectId = strtolower(trim((string) ($row['object_id'] ?? '')));
         // Bluesky-native reposts share the local reblog table, but are not

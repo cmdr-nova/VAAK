@@ -22,6 +22,7 @@ require_once __DIR__ . '/ap-lists.php';
 require_once __DIR__ . '/ap-visibility.php';
 require_once __DIR__ . '/ap-masto-gaps.php';
 require_once __DIR__ . '/ap-masto-request.php';
+require_once __DIR__ . '/ap-masto-account-statuses.php';
 
 if (!defined('AP_INBOX_LIB_ONLY')) {
     define('AP_INBOX_LIB_ONLY', true);
@@ -2485,18 +2486,15 @@ function ap_masto_api(string $method, string $path): void
 
     if (preg_match('#^/api/v1/accounts/(\d+)/statuses$#', $path, $am) && $method === 'GET') {
         ap_masto_require_token('read', 'read:statuses');
-        // Ice Cubes loads ?pinned=true first for every profile. Anything returned
-        // here is shown as pinned — so only real pins (local) or [] (remote).
-        $wantPinned = isset($_GET['pinned']) && ($_GET['pinned'] === '1' || $_GET['pinned'] === 'true');
-        $onlyReblogs = isset($_GET['only_reblogs']) && ($_GET['only_reblogs'] === '1' || $_GET['only_reblogs'] === 'true');
-        $excludeReblogs = isset($_GET['exclude_reblogs']) && ($_GET['exclude_reblogs'] === '1' || $_GET['exclude_reblogs'] === 'true');
-        $onlyMedia = isset($_GET['only_media']) && ($_GET['only_media'] === '1' || $_GET['only_media'] === 'true');
-        $excludeReplies = isset($_GET['exclude_replies']) && ($_GET['exclude_replies'] === '1' || $_GET['exclude_replies'] === 'true');
-        $limit = isset($_GET['limit']) ? max(1, min(80, (int) $_GET['limit'])) : 40;
-        $maxId = isset($_GET['max_id']) ? (string) $_GET['max_id'] : null;
+        // api/ap-masto-account-statuses.php
+        $req = ap_masto_account_statuses_request($_GET);
+        $viewerUserId = (int) ap_db_masto_owner_user_id();
         $localUser = function_exists('ap_masto_local_user_by_account_id')
             ? ap_masto_local_user_by_account_id($am[1])
             : ($am[1] === '1' ? ['actor_key' => 'cmdr_nova', 'id' => 1] : null);
+        $actorKey = '';
+        $ownerUserId = 0;
+        $actor = null;
         if (is_array($localUser)) {
             $actorKey = strtolower(trim((string) ($localUser['actor_key'] ?? '')));
             $ownerUserId = (int) ($localUser['id'] ?? 0);
@@ -2504,132 +2502,40 @@ function ap_masto_api(string $method, string $path): void
                 // Stable Mastodon id "1" even if ap_users.id differs
                 $ownerUserId = function_exists('ap_db_cmdr_nova_user_id') ? ap_db_cmdr_nova_user_id() : $ownerUserId;
             }
-            if ($wantPinned) {
-                $rows = ap_masto_pinned_statuses(5, $actorKey !== '' ? $actorKey : null);
-                $out = [];
-                foreach ($rows as $r) {
-                    $out[] = ap_masto_status_from_row($r);
-                }
-                ap_masto_json($out);
-                return;
-            }
-            // Profile → Boosts tab
-            if ($onlyReblogs) {
-                ap_masto_json(ap_masto_own_reblogs_as_statuses($limit, $maxId, $ownerUserId > 0 ? $ownerUserId : null));
-                return;
-            }
-            // Over-fetch when filtering replies/media so we still fill $limit
-            $fetchN = ($excludeReplies || $onlyMedia) ? min(80, max($limit * 3, $limit + 20)) : $limit;
+        } else {
+            $actor = ap_masto_actor_id_from_account_id($am[1]);
+        }
+        // Ice Cubes loads ?pinned=true first for every profile. Anything returned
+        // here is shown as pinned, so only real pins (local) or [] (remote).
+        if ($req['pinned']) {
             $out = [];
-            foreach (ap_masto_statuses_recent($fetchN, null, null, $actorKey !== '' ? $actorKey : null) as $r) {
-                $status = ap_masto_status_from_row($r);
-                if (!is_array($status)) {
-                    continue;
-                }
-                // Ice Cubes Posts tab: exclude_replies=true
-                // Replies tab is actually "posts and replies" (exclude_replies=false)
-                if ($excludeReplies && ($status['in_reply_to_id'] ?? null) !== null) {
-                    continue;
-                }
-                if ($onlyMedia && empty($status['media_attachments'])) {
-                    continue;
-                }
-                $out[] = $status;
-                if (count($out) >= $limit) {
-                    break;
-                }
-            }
-            // Mastodon default: mix own boosts into the posts list unless excluded
-            if (!$excludeReblogs) {
-                foreach (ap_masto_own_reblogs_as_statuses($limit, $maxId, $ownerUserId > 0 ? $ownerUserId : null) as $boost) {
-                    $out[] = $boost;
-                }
-                usort($out, static function ($a, $b) {
-                    $cmp = strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? ''));
-                    if ($cmp !== 0) {
-                        return $cmp;
+            if (is_array($localUser)) {
+                foreach (ap_masto_pinned_statuses(5, $actorKey !== '' ? $actorKey : null) as $r) {
+                    $status = ap_masto_status_from_row($r);
+                    if (is_array($status) && ap_masto_account_statuses_allowed($status, $viewerUserId)) {
+                        $out[] = $status;
                     }
-                    return strcmp((string) ($b['id'] ?? ''), (string) ($a['id'] ?? ''));
-                });
-                $out = array_slice($out, 0, $limit);
+                }
             }
             ap_masto_json($out);
             return;
         }
-        // Remote account: we don't mirror their featured/pins collection.
-        if ($wantPinned) {
+        if (!is_array($localUser) && ($actor === null || $req['only_reblogs'])) {
+            // Unknown account, or the boosts of a remote account (not stored).
             ap_masto_json([]);
             return;
         }
-        $actor = ap_masto_actor_id_from_account_id($am[1]);
-        if ($actor === null) {
-            ap_masto_json([]);
-            return;
-        }
-        // Mastodon often has /users/name and /ap/users/{id} for the same person —
-        // posts may be stored under only one IRI.
-        $actorAliases = function_exists('ap_masto_actor_id_aliases')
-            ? ap_masto_actor_id_aliases($actor)
-            : [$actor, rtrim($actor, '/') . '/'];
-        if ($actorAliases === []) {
-            $actorAliases = [$actor];
-        }
-        // only_media / exclude_replies already parsed above (shared with local account path)
-        $fetchLimit = ($excludeReplies || $onlyMedia) ? 120 : 40;
-        $ors = [];
-        $bind = [];
-        foreach ($actorAliases as $a) {
-            $a = rtrim((string) $a, '/');
-            if ($a === '') {
-                continue;
+        ap_masto_timeline_page_respond(
+            '/api/v1/accounts/' . $am[1] . '/statuses',
+            (int) $req['limit'],
+            $req['max_id'],
+            ap_masto_account_statuses_link_query($req),
+            static function () use ($localUser, $actorKey, $ownerUserId, $actor, $req, $viewerUserId): array {
+                return is_array($localUser)
+                    ? ap_masto_account_statuses_local($actorKey, $ownerUserId, $req, $viewerUserId)
+                    : ap_masto_account_statuses_remote((string) $actor, $req, $viewerUserId);
             }
-            $ors[] = 'actor_id = ? OR actor_id = ?';
-            $bind[] = $a;
-            $bind[] = $a . '/';
-        }
-        if ($ors === []) {
-            ap_masto_json([]);
-            return;
-        }
-        $bind[] = $fetchLimit;
-        $st = ap_db()->prepare(
-            "SELECT * FROM events WHERE type = 'Create' AND (" . implode(' OR ', $ors) . ")
-             AND (
-               (summary IS NOT NULL AND summary != '')
-               OR (media_urls IS NOT NULL AND media_urls != '' AND media_urls != '[]')
-             )
-             AND (action_taken = 'log' OR action_taken = 'local_observe')
-             ORDER BY created_at DESC, id DESC LIMIT ?"
         );
-        foreach ($bind as $i => $v) {
-            $st->bindValue($i + 1, $v, is_int($v) ? PDO::PARAM_INT : PDO::PARAM_STR);
-        }
-        $st->execute();
-        $out = [];
-        foreach ($st->fetchAll() as $row) {
-            // Prefer DB column — status entity used to omit in_reply_to_id when parent wasn't cached
-            $eventIsReply = trim((string) ($row['in_reply_to'] ?? '')) !== '';
-            if ($excludeReplies && $eventIsReply) {
-                continue;
-            }
-            $status = ap_masto_status_from_event($row);
-            if ($status === null) {
-                continue;
-            }
-            if ($onlyMedia && empty($status['media_attachments'])) {
-                continue;
-            }
-            // Belt-and-suspenders if entity has reply marker but event column was empty
-            if ($excludeReplies && ($status['in_reply_to_id'] ?? null) !== null) {
-                continue;
-            }
-            $status['pinned'] = false;
-            $out[] = $status;
-            if (count($out) >= $limit) {
-                break;
-            }
-        }
-        ap_masto_json($out);
         return;
     }
 
