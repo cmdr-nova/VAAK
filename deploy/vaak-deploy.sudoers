@@ -29,6 +29,7 @@ vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-worker-shadow-h
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-worker-shadow.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-nostr-relay.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-trends-service.service
+vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-job-runner.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart ap-bsky-jetstream@0.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart ap-bsky-jetstream@1.service
 vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart ap-bsky-jetstream-asks.service

@@ -205,9 +205,11 @@ restart_units() {
     done
   fi
   # Optional and installed by hand. A missing sudoers line only warns, so
-  # it can never fail a deploy.
+  # it can never fail a deploy. vaak-job-runner loads api/ap-jobs.php once,
+  # so a changed job registry only takes effect after this restart; the jobs
+  # it is running finish on their own (KillMode=process).
   local optional
-  for optional in vaak-nostr-relay.service vaak-trends-service.service; do
+  for optional in vaak-nostr-relay.service vaak-trends-service.service vaak-job-runner.service; do
     if unit_installed "$optional" && unit_enabled "$optional"; then
       sudo_restart "$optional" || echo "vaak-release: warn: could not restart ${optional} (sudoers line missing?)" >&2
     else
@@ -627,6 +629,7 @@ PY
   grep -q -F "restart vaak-worker-shadow-http.service" "${SYSTEMCTL_LOG}"
   grep -q -F "restart vaak-worker-shadow.service" "${SYSTEMCTL_LOG}"
   grep -q -F "restart vaak-nostr-relay.service" "${SYSTEMCTL_LOG}"
+  grep -q -F "restart vaak-job-runner.service" "${SYSTEMCTL_LOG}"
   grep -q -F "restart ap-bsky-jetstream@0.service" "${SYSTEMCTL_LOG}"
   grep -q -F "restart ap-bsky-jetstream@1.service" "${SYSTEMCTL_LOG}"
   if grep -E 'restart ap-bsky-jetstream\.service( |$)' "${SYSTEMCTL_LOG}"; then
