@@ -214,9 +214,11 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
 /**
  * Cutover F8 shadow: a Create. Rust predicted "log", "local_observe" or
  * "private_firehose_skipped" for the cases it covers. Agree needs the same
- * result and an events row for the object with that action (a repeat Create
- * of an object already logged keeps the earlier log/local_observe row). A
- * dropped or rejected row counts as skipped.
+ * result and the events row: for private_firehose_skipped that action, for
+ * log/local_observe any Create row of the object, since ap_metrics_record
+ * keeps an existing one (an earlier delivery, or a local post's own compose
+ * row when it reaches another local inbox). A dropped or rejected row counts
+ * as skipped.
  */
 function inbox_drain_create_shadow_note(PDO $db, int $id, string $rust, string $state, string $php, string $body): void
 {
@@ -228,9 +230,15 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rust, string $
             try {
                 $doc = json_decode($body, true);
                 $objectId = is_array($doc) ? ap_as_id($doc['object'] ?? null) : null;
-                $actions = $rust === 'private_firehose_skipped' ? ['private_firehose_skipped'] : ['log', 'local_observe'];
-                $st = $db->prepare("SELECT 1 FROM events WHERE type = 'Create' AND object_id = ? AND action_taken IN (?, ?) LIMIT 1");
-                $st->execute([(string) $objectId, $actions[0], $actions[1] ?? $actions[0]]);
+                // ap_metrics_record skips a log/local_observe Create when any
+                // Create row of the object exists (a local post arriving at
+                // another local inbox keeps its own "compose" row).
+                if ($rust === 'private_firehose_skipped') {
+                    $st = $db->prepare("SELECT 1 FROM events WHERE type = 'Create' AND object_id = ? AND action_taken = 'private_firehose_skipped' LIMIT 1");
+                } else {
+                    $st = $db->prepare("SELECT 1 FROM events WHERE type = 'Create' AND object_id = ? LIMIT 1");
+                }
+                $st->execute([(string) $objectId]);
                 if (!is_string($objectId) || $objectId === '' || $st->fetchColumn() === false) {
                     $field = 'disagree';
                     $why = 'event_missing';

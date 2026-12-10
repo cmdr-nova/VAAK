@@ -436,6 +436,15 @@ $f8Cases = [
                      'attachment' => [['type' => 'Image', 'mediaType' => 'image/png', 'url' => 'https://remote.test/a.png']]]],
         null],
 ];
+// A local post reaching another local inbox: ap_metrics_record keeps its
+// own compose row instead of writing a local_observe one.
+$composed = 'https://mkultra.monster/users/f6_private/notes/f8-local';
+$db->prepare("INSERT INTO events (created_at, type, actor_id, object_id, target_actor, host, bytes, action_taken, spoiler_text, sensitive, visibility)
+              VALUES ('2026-01-01T00:00:00Z', 'Create', 'https://mkultra.monster/users/f6_private', ?, NULL, 'mkultra.monster', 0, 'compose', '', 0, 'public')")
+    ->execute([$composed]);
+$f8Cases[] = ['local post already composed', ['id' => $composed . '/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+    'object' => ['id' => $composed, 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>mine</p>', 'to' => [$pub]]],
+    'local_observe'];
 $redis->del('vaak:inbox_route_shadow:stats:v1');
 foreach ($f8Cases as [$label, $doc, $want]) {
     $body = json_encode($doc, JSON_UNESCAPED_SLASHES);
@@ -454,7 +463,7 @@ foreach ($f8Cases as [$label, $doc, $want]) {
     $check($result === $want, "F8: PHP routes the {$label} the same (got " . var_export($result, true) . ')');
 }
 $shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
-$check((int) ($shadow['agree'] ?? 0) === 3 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
+$check((int) ($shadow['agree'] ?? 0) === 4 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
     'F8: the drain agrees on every Create and its events row (' . json_encode($shadow) . ')');
 // A prediction PHP does not match is caught.
 $wrongDoc = ['id' => $alice . '/statuses/f8-5/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
