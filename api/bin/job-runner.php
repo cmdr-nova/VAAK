@@ -7,7 +7,8 @@
  *   php api/bin/job-runner.php --status   queue lengths, today's counts, last dead jobs
  *
  * VAAK_JOB_SLOTS (default 2) jobs at once; VAAK_JOB_LOG for job output
- * (default /var/log/mkultra/vaak-jobs.log).
+ * (default /var/log/mkultra/vaak-jobs.log); VAAK_JOB_SCHEDULE lists the
+ * scheduled types this runner starts (default none; see ap-jobs.php).
  */
 declare(strict_types=1);
 
@@ -44,11 +45,30 @@ if (in_array('--status', $argv, true)) {
         $rows[$type][$stat] = (int) $v;
     }
     ksort($rows);
-    printf("%-20s %6s %6s %7s %6s %5s %8s %8s\n", 'today (UTC)', 'ok', 'fail', 'timeout', 'retry', 'dead', 'avg ms', 'max ms');
+    printf("%-21s %6s %6s %7s %6s %5s %5s %8s %8s\n", 'today (UTC)', 'ok', 'fail', 'timeout', 'retry', 'dead', 'busy', 'avg ms', 'max ms');
     foreach ($rows as $type => $r) {
         $n = ($r['ok'] ?? 0) + ($r['fail'] ?? 0) + ($r['timeout'] ?? 0);
-        printf("%-20s %6d %6d %7d %6d %5d %8d %8d\n", $type, $r['ok'] ?? 0, $r['fail'] ?? 0, $r['timeout'] ?? 0,
-            $r['retry'] ?? 0, $r['dead'] ?? 0, $n > 0 ? intdiv($r['ms'] ?? 0, $n) : 0, $r['max'] ?? 0);
+        printf("%-21s %6d %6d %7d %6d %5d %5d %8d %8d\n", $type, $r['ok'] ?? 0, $r['fail'] ?? 0, $r['timeout'] ?? 0,
+            $r['retry'] ?? 0, $r['dead'] ?? 0, $r['busy'] ?? 0, $n > 0 ? intdiv($r['ms'] ?? 0, $n) : 0, $r['max'] ?? 0);
+    }
+
+    // Schedules: on/off as the live runner reported it in its heartbeat
+    // (it reads VAAK_JOB_SCHEDULE from its unit and /etc/mkultra/vaak.env).
+    $reg = ap_jobs_registry();
+    $hb = is_string($beat) ? json_decode($beat, true) : null;
+    $on = is_array($hb) && is_array($hb['schedule'] ?? null) ? array_map('strval', $hb['schedule']) : [];
+    $last = $redis->hGetAll(AP_JOBS_PREFIX . 'sched:last');
+    $ok = $redis->hGetAll(AP_JOBS_PREFIX . 'sched:ok');
+    $ago = static fn($ts): string => is_numeric($ts) ? (time() - (int) $ts) . 's ago' : '-';
+    echo "\nschedules" . (is_array($hb) ? '' : ' (runner not running, so none are on)') . ":\n";
+    printf("  %-21s %-4s %-12s %-12s %-12s\n", 'type', 'on', 'runs', 'last queued', 'last ok');
+    foreach ($reg as $type => $def) {
+        if (!ap_jobs_is_scheduled($def)) {
+            continue;
+        }
+        $when = isset($def['every']) ? 'every ' . $def['every'] . 's' : 'at ' . $def['at'];
+        printf("  %-21s %-4s %-12s %-12s %-12s\n", $type, in_array($type, $on, true) ? 'yes' : 'no', $when,
+            $ago($last[$type] ?? null), $ago($ok[$type] ?? null));
     }
     $dead = $redis->lRange(AP_JOBS_PREFIX . 'dead', 0, 9);
     if (is_array($dead) && $dead !== []) {
