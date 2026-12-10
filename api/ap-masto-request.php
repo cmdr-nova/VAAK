@@ -105,6 +105,40 @@ function ap_masto_note_unknown_route(): void
     }
 }
 
+/**
+ * Extra context for a [masto-slow] line: which query keys were sent (names
+ * only, never values, and never access_token) and VAAK's own stage/source
+ * response headers (X-VAAK-*, X-TL-*), so a slow route can be split into
+ * head vs scroll page and cache vs build without a second request.
+ *
+ * @param array<string,mixed> $query
+ * @param list<string> $headers headers_list()
+ */
+function ap_masto_slow_log_detail(array $query, array $headers): string
+{
+    $keys = [];
+    foreach (array_keys($query) as $k) {
+        $k = (string) $k;
+        if ($k === 'access_token' || !preg_match('/^[a-z_\[\]]{1,32}$/', $k)) {
+            continue;
+        }
+        $keys[] = $k;
+    }
+    $out = $keys !== [] ? ' q=' . implode(',', array_slice($keys, 0, 12)) : '';
+    $n = 0;
+    foreach ($headers as $h) {
+        if (!preg_match('/^(X-VAAK-[A-Za-z0-9-]+|X-TL-[A-Za-z0-9-]+):\s*(.*)$/i', (string) $h, $m)) {
+            continue;
+        }
+        $v = preg_replace('/[^\x21-\x7e]+/', '_', substr(trim($m[2]), 0, 120)) ?? '';
+        $out .= ' ' . $m[1] . '=' . $v;
+        if (++$n >= 8) {
+            break;
+        }
+    }
+    return $out;
+}
+
 function ap_masto_request_finish(): void
 {
     $req = $GLOBALS['ap_masto_req'] ?? null;
@@ -122,11 +156,12 @@ function ap_masto_request_finish(): void
 
     if ($slow) {
         error_log(sprintf(
-            '[masto-slow] %s %dms status=%d deadline_cut=%d',
+            '[masto-slow] %s %dms status=%d deadline_cut=%d%s',
             $field,
             $ms,
             $status,
-            $cut ? 1 : 0
+            $cut ? 1 : 0,
+            ap_masto_slow_log_detail($_GET, function_exists('headers_list') ? headers_list() : [])
         ));
     }
     if (ap_masto_env_int('VAAK_MASTO_ROUTE_STATS', 1) === 0) {

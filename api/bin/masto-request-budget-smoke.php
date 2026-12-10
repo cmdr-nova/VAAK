@@ -188,4 +188,16 @@ if (class_exists('Redis') && is_file($api . '/ap-redis.php')) {
     }
 }
 
+// Slow-log detail: query key names only (no values, no access_token), and
+// VAAK stage headers with unsafe characters squashed.
+$detail = ap_masto_slow_log_detail(
+    ['max_id' => '123', 'access_token' => 'secret', 'limit' => '40', 'Bad Key' => '1'],
+    ['Content-Type: application/json', 'X-VAAK-TL-Cache: page', "X-TL-Home-Stages: sql=10 hydrate=900\x01"]
+);
+check(str_contains($detail, ' q=max_id,limit '), 'slow detail names query keys: ' . $detail);
+check(!str_contains($detail, 'secret') && !str_contains($detail, 'access_token') && !str_contains($detail, '123'), 'slow detail has no values or token');
+check(str_contains($detail, 'X-VAAK-TL-Cache=page') && str_contains($detail, 'X-TL-Home-Stages=sql=10_hydrate=900_'), 'slow detail keeps stage headers');
+check(!str_contains($detail, 'Content-Type'), 'slow detail skips other headers');
+check(ap_masto_slow_log_detail([], []) === '', 'slow detail empty');
+
 echo "masto_request_budget_smoke_ok checks={$checks}" . ($redisChecked ? ' redis=1' : ' redis=0') . "\n";
