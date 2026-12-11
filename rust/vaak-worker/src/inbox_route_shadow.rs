@@ -173,8 +173,8 @@ pub(crate) async fn predict(db: &Client, body: &[u8], path: &str) -> Option<Stri
             Err(_) => None,
         };
     }
-    if let Some(r) = crate::inbox_route_create::predict(&doc) {
-        return Some(r.to_string());
+    if let Some(r) = crate::inbox_route_create::predict_stored(&doc) {
+        return Some(r);
     }
     if let Some(target) = follow_target(&doc) {
         // None from the lookup: no active local account (PHP falls through).

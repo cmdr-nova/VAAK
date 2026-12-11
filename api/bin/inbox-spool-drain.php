@@ -212,17 +212,22 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
 }
 
 /**
- * Cutover F8 shadow: a Create. Rust predicted "log", "local_observe" or
- * "private_firehose_skipped" for the cases it covers. Agree needs the same
- * result and the events row: for private_firehose_skipped that action, for
- * log/local_observe any Create row of the object, since ap_metrics_record
- * keeps an existing one (an earlier delivery, or a local post's own compose
- * row when it reaches another local inbox). A dropped or rejected row counts
- * as skipped.
+ * Cutover F8 shadow: an incoming Create. Rust stored the result it predicts
+ * ("log", "local_observe", "private_firehose_skipped"), for a public text-only
+ * Note followed by the events row fields as JSON (slice 2,
+ * rust/vaak-worker/src/inbox_route_create.rs row_fields). Agree needs the same
+ * result and an events row; the fields are counted on their own
+ * (fields_agree / fields_disagree / fields_skipped). PHP outcomes from before
+ * the router (blocked, forward_dropped) count as skipped.
  */
-function inbox_drain_create_shadow_note(PDO $db, int $id, string $rust, string $state, string $php, string $body): void
+function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, string $state, string $php, string $body): void
 {
+    $parts = explode(' ', $rustStored, 2);
+    $rust = $parts[0];
+    $fields = isset($parts[1]) ? json_decode($parts[1], true) : null;
     $field = 'skipped';
+    $fieldsField = null;
+    $diff = [];
     if ($state === 'done') {
         $field = $php === $rust ? 'agree' : 'disagree';
         $why = $field === 'disagree' ? 'result' : '';
@@ -242,6 +247,8 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rust, string $
                 if (!is_string($objectId) || $objectId === '' || $st->fetchColumn() === false) {
                     $field = 'disagree';
                     $why = 'event_missing';
+                } elseif (is_array($fields)) {
+                    [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields);
                 }
             } catch (Throwable $e) {
                 $field = 'skipped';
@@ -250,18 +257,65 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rust, string $
         if ($field === 'disagree') {
             ap_log(sprintf('route_shadow_disagree id=%d rust=%s php=%s why=%s', $id, $rust, $php, $why));
         }
+        if ($fieldsField === 'fields_disagree') {
+            ap_log(sprintf('route_shadow_fields_disagree id=%d rust=%s fields=%s', $id, $rust, implode(',', $diff)));
+        }
     }
     $redis = function_exists('ap_redis_client') ? ap_redis_client() : null;
     if (!$redis) {
         return;
     }
     try {
-        $redis->hIncrBy('vaak:inbox_route_shadow:stats:v1', $field, 1);
-        $redis->hIncrBy('vaak:inbox_route_shadow:stats:v1', $field . ':create_' . $rust, 1);
-        $redis->expire('vaak:inbox_route_shadow:stats:v1', 14 * 86400);
+        $key = 'vaak:inbox_route_shadow:stats:v1';
+        $redis->hIncrBy($key, $field, 1);
+        $redis->hIncrBy($key, $field . ':create_' . $rust, 1);
+        if ($fieldsField !== null) {
+            $redis->hIncrBy($key, $fieldsField . ':create_' . $rust, 1);
+            foreach ($diff as $name) {
+                $redis->hIncrBy($key, 'fields_diff:create_' . $name, 1);
+            }
+        }
+        $redis->expire($key, 14 * 86400);
     } catch (Throwable $e) {
         // Shadow stats only.
     }
+}
+
+/**
+ * Compare the predicted events row fields (s summary hash, r in_reply_to,
+ * cw spoiler hash, sen sensitive, v visibility, m media) with the stored
+ * Create row. A row some other path wrote (a local "compose" row) is skipped.
+ *
+ * @return array{0: string, 1: list<string>} [fields_agree|fields_disagree|fields_skipped, differing names]
+ */
+function inbox_drain_create_fields_compare(PDO $db, string $objectId, array $want): array
+{
+    $st = $db->prepare("SELECT action_taken, summary, in_reply_to, spoiler_text, sensitive, visibility, media_urls
+        FROM events WHERE type = 'Create' AND object_id = ? ORDER BY id LIMIT 1");
+    $st->execute([$objectId]);
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if (!is_array($row) || !in_array((string) $row['action_taken'], ['log', 'local_observe'], true)) {
+        return ['fields_skipped', []];
+    }
+    $hash = static fn (?string $v): ?string => ($v === null || $v === '') ? null : substr(hash('sha256', $v), 0, 16);
+    $media = trim((string) ($row['media_urls'] ?? ''));
+    $sen = $row['sensitive'];
+    $have = [
+        's' => $hash($row['summary'] !== null ? (string) $row['summary'] : null),
+        'r' => ($row['in_reply_to'] ?? '') === '' ? null : (string) $row['in_reply_to'],
+        'cw' => $hash($row['spoiler_text'] !== null ? (string) $row['spoiler_text'] : null),
+        'sen' => $sen === true || $sen === 1 || $sen === '1' || $sen === 't' || $sen === 'true',
+        'v' => ap_normalize_visibility($row['visibility'] ?? 'public'),
+        'm' => ($media === '' || $media === '[]' || $media === 'null') ? null : $media,
+    ];
+    $names = ['s' => 'summary', 'r' => 'in_reply_to', 'cw' => 'spoiler', 'sen' => 'sensitive', 'v' => 'visibility', 'm' => 'media'];
+    $diff = [];
+    foreach ($names as $k => $name) {
+        if (array_key_exists($k, $want) && $want[$k] !== $have[$k]) {
+            $diff[] = $name;
+        }
+    }
+    return [$diff === [] ? 'fields_agree' : 'fields_disagree', $diff];
 }
 
 /**
