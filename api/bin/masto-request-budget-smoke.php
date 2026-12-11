@@ -171,6 +171,15 @@ if (class_exists('Redis') && is_file($api . '/ap-redis.php')) {
         }
         $redisChecked = true;
 
+        // Newest slow lines kept in Redis for masto-route-report.php.
+        $marker = 'GET /api/v1/__smoke__/' . bin2hex(random_bytes(4)) . ' 2500ms';
+        ap_masto_slow_recent_add($marker);
+        $head = $redis->lRange(AP_MASTO_SLOW_RECENT_KEY, 0, 0);
+        check(is_array($head) && ($head[0] ?? '') === $marker, 'slow line is newest in redis');
+        check($redis->lLen(AP_MASTO_SLOW_RECENT_KEY) <= AP_MASTO_SLOW_RECENT_MAX, 'slow list is capped');
+        check($redis->ttl(AP_MASTO_SLOW_RECENT_KEY) > 0, 'slow list has a TTL');
+        $redis->lRem(AP_MASTO_SLOW_RECENT_KEY, $marker, 0);
+
         // Over the limit: 429 body and exit, in a child process.
         $ip = '198.51.100.' . random_int(1, 254);
         $code = 'require ' . var_export($api . '/ap-redis.php', true) . '; require ' . var_export($api . '/ap-masto-request.php', true) . ';'

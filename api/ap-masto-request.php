@@ -154,15 +154,17 @@ function ap_masto_request_finish(): void
     $unknown = !empty($req['unknown']);
     $field = $req['method'] . ' ' . ap_masto_route_template((string) $req['path']);
 
+    $slowLine = '';
     if ($slow) {
-        error_log(sprintf(
-            '[masto-slow] %s %dms status=%d deadline_cut=%d%s',
+        $slowLine = sprintf(
+            '%s %dms status=%d deadline_cut=%d%s',
             $field,
             $ms,
             $status,
             $cut ? 1 : 0,
             ap_masto_slow_log_detail($_GET, function_exists('headers_list') ? headers_list() : [])
-        ));
+        );
+        error_log('[masto-slow] ' . $slowLine);
     }
     if (ap_masto_env_int('VAAK_MASTO_ROUTE_STATS', 1) === 0) {
         return;
@@ -172,6 +174,40 @@ function ap_masto_request_finish(): void
         @fastcgi_finish_request();
     }
     ap_masto_route_stats_add($field, $ms, $slow, $cut, $unknown, !empty($req['limited']));
+    if ($slowLine !== '') {
+        ap_masto_slow_recent_add(gmdate('Y-m-d\TH:i:s\Z') . ' ' . $slowLine);
+    }
+}
+
+const AP_MASTO_SLOW_RECENT_KEY = 'vaak:masto:slow:v1';
+const AP_MASTO_SLOW_RECENT_MAX = 200;
+
+/**
+ * Keep the newest slow-request lines in Redis as well as error_log: on
+ * prod the FPM pool's error_log did not end up anywhere the [masto-slow]
+ * lines could be found (2026-12-11), while the counters worked.
+ * masto-route-report.php prints them.
+ */
+function ap_masto_slow_recent_add(string $line): void
+{
+    if (!function_exists('ap_redis_client')) {
+        return;
+    }
+    $redis = ap_redis_client('cache');
+    if (!$redis) {
+        return;
+    }
+    try {
+        $redis->multi(Redis::PIPELINE)
+            ->lPush(AP_MASTO_SLOW_RECENT_KEY, substr($line, 0, 1500))
+            ->lTrim(AP_MASTO_SLOW_RECENT_KEY, 0, AP_MASTO_SLOW_RECENT_MAX - 1)
+            ->expire(AP_MASTO_SLOW_RECENT_KEY, AP_MASTO_ROUTE_STATS_TTL)
+            ->exec();
+    } catch (Throwable $e) {
+        if (function_exists('ap_redis_fail')) {
+            ap_redis_fail('cache', $e, 'masto slow recent');
+        }
+    }
 }
 
 function ap_masto_route_stats_key(?int $ts = null): string

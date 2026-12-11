@@ -92,3 +92,13 @@ $print('Routes VAAK does not answer (catch-all [] or 404)', $unknown, $top);
 $limited = array_filter($rows, static fn(array $r): bool => $r['limited'] > 0);
 uasort($limited, static fn(array $a, array $b): int => $b['limited'] <=> $a['limited']);
 $print('Routes over a rate limit', $limited, $top);
+
+$recent = $redis->lRange(AP_MASTO_SLOW_RECENT_KEY, 0, max(1, $top) * 2 - 1);
+echo "\nNewest slow requests (query key names and VAAK stage headers)\n";
+if (!is_array($recent) || $recent === []) {
+    echo "  (none)\n";
+} else {
+    foreach ($recent as $line) {
+        echo '  ' . $line . "\n";
+    }
+}
