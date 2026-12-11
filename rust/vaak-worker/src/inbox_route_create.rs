@@ -15,10 +15,16 @@
 //!   object, poll options), so the remote fetch `ap_enrich_activity_for_feed`
 //!   may do cannot add any.
 //!
-//! The prediction is the result only; the drain checks the `events` row with
-//! that action. Summary text, media and the fan-out are later slices.
+//! The drain checks the `events` row with that action.
+//!
+//! Second slice: for a public text-only `Note` (no attachment, image, poll,
+//! quote, nested object or 3D model notice, so `ap_enrich_activity_for_feed`
+//! fetches nothing and adds nothing), the prediction also carries the fields
+//! `ap_metrics_record` stores: `log {json}` / `local_observe {json}`, see
+//! [`row_fields`]. Media and the fan-out are later slices.
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::inbox_route_shadow::{as_id, audience_values, is_public_audience};
 
@@ -160,6 +166,96 @@ fn strip_tags(html: &str) -> String {
     out
 }
 
+/// The stored prediction: the result, plus the row fields when this slice
+/// can derive them (`log {"s":…}`).
+pub(crate) fn predict_stored(doc: &Value) -> Option<String> {
+    let result = predict(doc)?;
+    Some(match result {
+        "log" | "local_observe" => match row_fields(doc) {
+            Some(f) => format!("{result} {f}"),
+            None => result.to_string(),
+        },
+        _ => result.to_string(),
+    })
+}
+
+/// First 16 hex chars of sha256, as PHP `substr(hash('sha256', $s), 0, 16)`.
+fn short_hash(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))[..16].to_string()
+}
+
+/// PHP `!empty($v)` for a decoded JSON value.
+fn php_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty() && s != "0",
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+fn tags(obj: &serde_json::Map<String, Value>) -> Vec<&Value> {
+    match obj.get("tag") {
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(t @ Value::Object(o)) if o.contains_key("type") || o.contains_key("href") => vec![t],
+        Some(Value::Object(o)) => o.values().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The `events` columns `ap_metrics_record` writes for a public text-only
+/// Note, as compact JSON: `s` summary hash (plain text, 4000 chars) or null,
+/// `r` in_reply_to or null, `cw` spoiler hash or null, `sen` sensitive,
+/// `v` visibility, `m` media (always null here). None outside that shape.
+pub(crate) fn row_fields(doc: &Value) -> Option<String> {
+    let Some(Value::Object(obj)) = doc.get("object") else { return None };
+    if obj.get("type").and_then(Value::as_str) != Some("Note") {
+        return None;
+    }
+    let content = crate::library::card::php_trim(obj.get("content").and_then(Value::as_str)?);
+    if content.is_empty() || crate::library::body::looks_like_as2(content) {
+        return None;
+    }
+    // Anything that could add media, a fetch, a poll or a quote line.
+    let blocked = ["attachment", "image", "object", "oneOf", "anyOf", "quote", "quoteUri", "quoteUrl", "_misskey_quote"];
+    if blocked.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    if doc.get("object").and_then(as_id).is_some_and(|id| id.trim_end_matches('/').ends_with("/QuotePost")) {
+        return None;
+    }
+    if tags(obj).iter().any(|t| {
+        t.get("rel").is_some() || t.get("type").and_then(Value::as_str) == Some("3DModelNotice")
+    }) {
+        return None;
+    }
+    let plain: String = crate::library::body::html_to_plain(content).chars().take(4000).collect();
+    let summary = (!plain.is_empty()).then(|| short_hash(&plain));
+
+    let reply = obj
+        .get("inReplyTo")
+        .and_then(as_id)
+        .map(|r| crate::library::card::php_trim(&r).to_string())
+        .filter(|r| r.starts_with("https://") && r.len() <= 800)
+        .map(|r| r.trim_end_matches('/').to_string());
+
+    let mut spoiler = String::new();
+    if let Some(raw) = obj.get("summary").and_then(Value::as_str) {
+        if !crate::library::card::php_trim(raw).is_empty() {
+            let text = crate::library::body::html_to_plain(raw);
+            spoiler = crate::library::card::php_trim(&text).chars().take(500).collect();
+        }
+    }
+    let sensitive = php_truthy(obj.get("sensitive")) || !spoiler.is_empty();
+    let cw = (!spoiler.is_empty()).then(|| short_hash(&spoiler));
+    Some(
+        json!({"s": summary, "r": reply, "cw": cw, "sen": sensitive, "v": visibility(doc), "m": Value::Null})
+            .to_string(),
+    )
+}
+
 /// The predicted router result for a `Create`, or None (not a Create, no
 /// actor, or a case this slice leaves alone).
 pub(crate) fn predict(doc: &Value) -> Option<&'static str> {
@@ -235,6 +331,46 @@ mod tests {
     fn only_creates_with_actors() {
         assert_eq!(predict(&json!({"type": "Update", "actor": "https://r.test/a", "to": [PUB], "object": {}})), None);
         assert_eq!(predict(&json!({"type": "Create", "to": [PUB], "object": {"type": "Note", "content": "x"}})), None);
+    }
+
+    #[test]
+    fn row_fields_for_text_notes() {
+        let note = json!({"type": "Note", "content": "<p>hi <b>there</b></p>", "inReplyTo": "https://r.test/n/0/", "summary": "spoilers", "sensitive": false});
+        let stored = predict_stored(&create(note, json!([PUB]), json!([]))).unwrap();
+        let (result, fields) = stored.split_once(' ').unwrap();
+        assert_eq!(result, "log");
+        let f: Value = serde_json::from_str(fields).unwrap();
+        assert_eq!(f["s"], json!(short_hash("hi there")));
+        assert_eq!(f["r"], json!("https://r.test/n/0"));
+        assert_eq!(f["cw"], json!(short_hash("spoilers")));
+        assert_eq!(f["sen"], json!(true));
+        assert_eq!(f["v"], json!("public"));
+        // Unlisted, no CW, sensitive as a string.
+        let quiet = json!({"type": "Note", "content": "x", "sensitive": "1"});
+        let f = row_fields(&create(quiet, json!(["https://r.test/f"]), json!([PUB]))).unwrap();
+        let f: Value = serde_json::from_str(&f).unwrap();
+        assert_eq!((f["cw"].clone(), f["sen"].clone(), f["v"].clone(), f["r"].clone()), (Value::Null, json!(true), json!("unlisted"), Value::Null));
+    }
+
+    #[test]
+    fn row_fields_skip_media_quotes_and_polls() {
+        for extra in [
+            json!({"attachment": []}),
+            json!({"image": "https://r.test/a.png"}),
+            json!({"quoteUrl": "https://r.test/n/2"}),
+            json!({"oneOf": []}),
+            json!({"tag": [{"type": "Link", "rel": "https://misskey-hub.net/ns#_misskey_quote", "href": "https://r.test/n/2"}]}),
+        ] {
+            let mut note = json!({"type": "Note", "content": "x"});
+            for (k, v) in extra.as_object().unwrap() {
+                note[k] = v.clone();
+            }
+            assert_eq!(predict_stored(&create(note, json!([PUB]), json!([]))).as_deref(), Some("log"));
+        }
+        assert_eq!(row_fields(&create(json!({"type": "Article", "content": "x"}), json!([PUB]), json!([]))), None);
+        // Other results carry no fields.
+        let text = json!({"type": "Note", "content": "<p>quiet</p>"});
+        assert_eq!(predict_stored(&create(text, json!(["https://r.test/f"]), json!([]))).as_deref(), Some("private_firehose_skipped"));
     }
 
     #[test]

@@ -420,7 +420,8 @@ $pub = 'https://www.w3.org/ns/activitystreams#Public';
 $f8Cases = [
     // [label, activity, predicted result or null]
     ['public post', ['id' => $alice . '/statuses/f8-1/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
-        'object' => ['id' => $alice . '/statuses/f8-1', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>hello firehose</p>', 'to' => [$pub]]],
+        'object' => ['id' => $alice . '/statuses/f8-1', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>hello <b>firehose</b></p><p>two &amp; three</p>',
+                     'to' => [$pub], 'summary' => 'cw <i>here</i>', 'inReplyTo' => 'https://elsewhere.test/n/9/']],
         'log'],
     ['public reply to a local account', ['id' => $alice . '/statuses/f8-2/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
         'cc' => ['https://mkultra.monster/users/f5_owner'],
@@ -452,7 +453,12 @@ foreach ($f8Cases as [$label, $doc, $want]) {
     $check($status === 202, "F8: {$label} is spooled (got {$status})");
     $predicted = $db->query("SELECT r.rust_result FROM ap_inbox_spool s JOIN ap_inbox_route_shadow r ON r.spool_id = s.id
                              WHERE s.body = " . $db->quote($body))->fetchColumn();
-    $check($predicted === ($want ?? false), "F8: Rust predicts the {$label} (got " . var_export($predicted, true) . ')');
+    $predictedResult = is_string($predicted) ? explode(' ', $predicted, 2)[0] : $predicted;
+    $check($predictedResult === ($want ?? false), "F8: Rust predicts the {$label} (got " . var_export($predicted, true) . ')');
+    if (in_array($want, ['log', 'local_observe'], true)) {
+        $check(is_string($predicted) && is_array(json_decode(explode(' ', $predicted, 2)[1] ?? '', true)),
+            "F8: Rust predicts the row fields of the {$label}");
+    }
 }
 shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
 foreach ($f8Cases as [$label, $doc, $want]) {
@@ -465,6 +471,28 @@ foreach ($f8Cases as [$label, $doc, $want]) {
 $shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
 $check((int) ($shadow['agree'] ?? 0) === 4 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
     'F8: the drain agrees on every Create and its events row (' . json_encode($shadow) . ')');
+// Slice 2: the stored summary, reply, CW, sensitive and visibility match;
+// the composed local post's row is not one Rust would write.
+$check((int) ($shadow['fields_agree:create_log'] ?? 0) === 1
+    && (int) ($shadow['fields_agree:create_local_observe'] ?? 0) === 1
+    && (int) ($shadow['fields_skipped:create_local_observe'] ?? 0) === 1
+    && !isset($shadow['fields_disagree:create_log']) && !isset($shadow['fields_disagree:create_local_observe']),
+    'F8: the drain agrees on the events row fields (' . json_encode($shadow) . ')');
+// A wrong field is caught and named.
+$fieldsDoc = ['id' => $alice . '/statuses/f8-6/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+    'object' => ['id' => $alice . '/statuses/f8-6', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>fields</p>', 'to' => [$pub]]];
+$fieldsBody = json_encode($fieldsDoc, JSON_UNESCAPED_SLASHES);
+[$status] = smoke_post($rust, '/inbox', $fieldsBody, $aliceKey, $priv);
+$db->exec("UPDATE ap_inbox_route_shadow SET rust_result = 'log {\"s\":\"0000000000000000\",\"r\":null,\"cw\":null,\"sen\":false,\"v\":\"public\",\"m\":null}'
+           WHERE spool_id = (SELECT id FROM ap_inbox_spool WHERE body = " . $db->quote($fieldsBody) . ")");
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['agree:create_log'] ?? 0) === 1
+    && (int) ($shadow['fields_disagree:create_log'] ?? 0) === 1
+    && (int) ($shadow['fields_diff:create_summary'] ?? 0) === 1
+    && !isset($shadow['fields_diff:create_visibility']),
+    'F8: a wrong row field is a field disagreement (' . json_encode($shadow) . ')');
 // A prediction PHP does not match is caught.
 $wrongDoc = ['id' => $alice . '/statuses/f8-5/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
     'object' => ['id' => $alice . '/statuses/f8-5', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>again</p>', 'to' => [$pub]]];
