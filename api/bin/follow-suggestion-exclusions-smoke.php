@@ -13,6 +13,8 @@ reference_load(__DIR__ . '/../ap-masto-entities.php', [
     'ap_masto_suggestion_identity_keys',
     'ap_masto_suggestion_keys_hit',
     'ap_masto_suggestion_exclusions',
+    'ap_masto_suggestion_linked_keys',
+    'ap_masto_suggestion_cross_keys',
 ]);
 
 $checks = 0;
@@ -37,6 +39,7 @@ $db->exec("CREATE TABLE nostr_follows (owner_user_id INTEGER, pubkey TEXT)");
 $db->exec("CREATE TABLE nostr_links (owner_user_id INTEGER, pubkey TEXT)");
 $db->exec("CREATE TABLE nostr_mutes (owner_user_id INTEGER, pubkey TEXT)");
 $db->exec("CREATE TABLE nostr_blocks (pubkey TEXT)");
+$db->exec("CREATE TABLE remote_actors (actor_id TEXT, summary TEXT, profile_json TEXT)");
 
 $me = 'https://mkultra.monster/users/cmdr_nova';
 $nostrFollowed = str_repeat('a', 64);
@@ -61,11 +64,27 @@ $db->exec("INSERT INTO nostr_follows VALUES (1, '$nostrFollowed')");
 $db->exec("INSERT INTO nostr_links VALUES (1, '$nostrSelf')");
 $db->exec("INSERT INTO nostr_mutes VALUES (1, '$nostrMuted')");
 
+// Same person on both networks, unbridged: a followed fediverse account's
+// profile field names its Bluesky account, and a followed Bluesky account's
+// bio names its fediverse account.
+$db->exec("INSERT INTO remote_actors VALUES ('https://art.example/users/painter', '<p>I paint things</p>', '[{\"name\":\"Bluesky\",\"value\":\"<a href=\\\"https://bsky.app/profile/painter.bsky.social\\\">bsky.app/profile/painter.bsky.social</a>\"}]')");
+$db->exec("INSERT INTO bsky_posts VALUES ('did:plc:painter', 'painter.bsky.social')");
+$db->exec("INSERT INTO bsky_graph_sync VALUES (1, 'follow', 'did:plc:writer')");
+$db->exec("INSERT INTO bsky_actor_profiles VALUES ('did:plc:writer', 'did:plc:writer', '{\"handle\":\"writer.example.com\",\"description\":\"Words. Also @writer@books.example and https://other.example/@writer2\"}')");
+// A stranger fediverse account that links a followed Bluesky account in its bio,
+// and a Bluesky stranger whose bio links a followed fediverse account.
+$db->exec("INSERT INTO remote_actors VALUES ('https://fedi.example/users/twin', '<p>Bluesky: <span>@friend.bsky.social</span></p>', NULL)");
+$db->exec("INSERT INTO bsky_actor_profiles VALUES ('did:plc:alicetwin', 'did:plc:alicetwin', '{\"handle\":\"alice.example.org\",\"description\":\"fedi: @Alice@mastodon.example\"}')");
+$db->exec("INSERT INTO bsky_posts VALUES ('did:plc:alicetwin', 'alice.example.org')");
+$db->exec("INSERT INTO bsky_posts VALUES ('did:plc:handleonly2', 'renamed.bsky.social')");
+$db->exec("INSERT INTO bsky_graph_sync VALUES (1, 'follow', 'did:plc:handleonly2')");
+
 $following = [
     ['actor_id' => 'https://mastodon.example/users/Alice', 'follow_state' => 'accepted'],
     ['actor_id' => 'https://locked.example/users/bob', 'follow_state' => 'pending'],
     ['actor_id' => 'https://bsky.brid.gy/ap/did:plc:bridged'],
     ['actor_id' => 'https://social.example/users/under_score'],
+    ['actor_id' => 'https://art.example/users/painter'],
 ];
 $sets = ap_masto_suggestion_exclusions(
     $db,
@@ -103,6 +122,33 @@ check(!$skipped('https://bsky.app/profile/did:plc:fan'), 'a follower is not a fo
 check($skipped('https://bsky.app/profile/legacy.bsky.social'), 'legacy bsky_follow event');
 check($skipped('https://bsky.app/profile/under-score.social.example.ap.brid.gy'), 'Bridgy Bluesky copy of a fediverse follow');
 check($skipped('https://bsky.app/profile/alice.mastodon.example.ap.brid.gy'), 'Bridgy handle is case-insensitive');
+
+// Cross-network twins of follows, read from bios and profile fields.
+check($skipped('https://bsky.app/profile/painter.bsky.social'), 'Bluesky account linked from a followed fediverse profile field');
+check($skipped('https://bsky.app/profile/did:plc:painter'), 'same linked Bluesky account by DID');
+check($skipped('https://books.example/users/writer'), 'fediverse account linked from a followed Bluesky bio');
+check($skipped('https://other.example/@writer2'), 'fediverse profile URL in a followed Bluesky bio');
+check(!$skipped('https://bsky.app/profile/stranger2.bsky.social'), 'unlinked Bluesky account stays suggestible');
+$cross = static function (string $ref) use ($db, $ex, $hid): bool {
+    foreach (ap_masto_suggestion_cross_keys($db, $ref) as $key) {
+        if (isset($ex[$key]) || isset($hid[$key])) return true;
+    }
+    return false;
+};
+check($cross('https://fedi.example/users/twin'), 'fediverse candidate whose bio links a followed Bluesky account');
+check($cross('https://bsky.app/profile/did:plc:alicetwin'), 'Bluesky candidate whose bio links a followed fediverse account');
+check($cross('https://bsky.app/profile/alice.example.org'), 'same, by handle');
+check($cross('https://bsky.app/profile/renamed.bsky.social'), 'handle of a followed DID, via the post cache');
+check(!$cross('https://mastodon.example/users/carol'), 'stranger has no cross keys hit');
+check(!$cross('https://bsky.app/profile/stranger.bsky.social'), 'Bluesky stranger has no cross keys hit');
+
+// Bio parsing.
+check(ap_masto_suggestion_linked_keys('<p>me@example.com and @bob@mastodon.example</p>', 'bsky') === [], 'no Bluesky links in a fediverse-only bio');
+check(in_array('url:https://mastodon.example/@bob', ap_masto_suggestion_linked_keys('ping @bob@mastodon.example', 'fedi'), true), 'fediverse handle');
+check(ap_masto_suggestion_linked_keys('mail me at bob@mastodon.example', 'fedi') === [], 'an email address is not a handle');
+check(ap_masto_suggestion_linked_keys('see https://bsky.app/profile/x.bsky.social', 'fedi') === [], 'Bluesky link is not a fediverse account');
+check(ap_masto_suggestion_linked_keys('site: notbsky.social.example.com', 'bsky') === [], 'lookalike domain');
+check(in_array('bsky:did:plc:abcdefghijklmnopqrstuvwx', ap_masto_suggestion_linked_keys('did:plc:abcdefghijklmnopqrstuvwx', 'bsky'), true), 'DID in bio');
 
 // Nostr.
 check($skipped('https://mostr.pub/users/' . $nostrFollowed), 'Nostr contact via Mostr');
