@@ -421,7 +421,8 @@ $f8Cases = [
     // [label, activity, predicted result or null]
     ['public post', ['id' => $alice . '/statuses/f8-1/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
         'object' => ['id' => $alice . '/statuses/f8-1', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>hello <b>firehose</b></p><p>two &amp; three</p>',
-                     'to' => [$pub], 'summary' => 'cw <i>here</i>', 'inReplyTo' => 'https://elsewhere.test/n/9/']],
+                     'to' => [$pub], 'summary' => 'cw <i>here</i>', 'inReplyTo' => 'https://elsewhere.test/n/9/',
+                     'attachment' => [], 'quote' => null, 'sensitive' => false, 'tag' => []]],
         'log'],
     ['public reply to a local account', ['id' => $alice . '/statuses/f8-2/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
         'cc' => ['https://mkultra.monster/users/f5_owner'],
