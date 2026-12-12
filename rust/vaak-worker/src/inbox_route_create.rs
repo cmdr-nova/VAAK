@@ -218,9 +218,11 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
     if content.is_empty() || crate::library::body::looks_like_as2(content) {
         return None;
     }
-    // Anything that could add media, a fetch, a poll or a quote line.
+    // Anything that could add media, a fetch, a poll or a quote line. Empty
+    // values do nothing in PHP (`isset`/`!empty`): Mastodon sends
+    // `"attachment": []` and `"quote": null` on every text post.
     let blocked = ["attachment", "image", "object", "oneOf", "anyOf", "quote", "quoteUri", "quoteUrl", "_misskey_quote"];
-    if blocked.iter().any(|k| obj.contains_key(*k)) {
+    if blocked.iter().any(|k| nonempty(obj.get(*k))) {
         return None;
     }
     if doc.get("object").and_then(as_id).is_some_and(|id| id.trim_end_matches('/').ends_with("/QuotePost")) {
@@ -355,10 +357,10 @@ mod tests {
     #[test]
     fn row_fields_skip_media_quotes_and_polls() {
         for extra in [
-            json!({"attachment": []}),
+            json!({"attachment": [{"type": "Document", "url": "https://r.test/a.png"}]}),
             json!({"image": "https://r.test/a.png"}),
             json!({"quoteUrl": "https://r.test/n/2"}),
-            json!({"oneOf": []}),
+            json!({"oneOf": [{"type": "Note", "name": "a"}]}),
             json!({"tag": [{"type": "Link", "rel": "https://misskey-hub.net/ns#_misskey_quote", "href": "https://r.test/n/2"}]}),
         ] {
             let mut note = json!({"type": "Note", "content": "x"});
@@ -368,6 +370,9 @@ mod tests {
             assert_eq!(predict_stored(&create(note, json!([PUB]), json!([]))).as_deref(), Some("log"));
         }
         assert_eq!(row_fields(&create(json!({"type": "Article", "content": "x"}), json!([PUB]), json!([]))), None);
+        // Mastodon's text post: empty attachment list, null quote and summary.
+        let masto = json!({"type": "Note", "content": "<p>plain</p>", "attachment": [], "quote": null, "summary": null, "sensitive": false, "tag": []});
+        assert!(row_fields(&create(masto, json!([PUB]), json!([]))).is_some());
         // Other results carry no fields.
         let text = json!({"type": "Note", "content": "<p>quiet</p>"});
         assert_eq!(predict_stored(&create(text, json!(["https://r.test/f"]), json!([]))).as_deref(), Some("private_firehose_skipped"));
