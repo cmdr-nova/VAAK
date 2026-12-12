@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.132.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.132.1) - 2026-12-12
+
+### 🐛 Fixes
+* Inbox Create shadow: predict row fields for Mastodon text posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/559
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.132.0...v0.132.1
+
 ## [0.132.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.132.0) - 2026-12-12
 
 ### ✨ Features
