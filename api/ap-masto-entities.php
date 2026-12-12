@@ -16901,6 +16901,159 @@ function ap_masto_suggestion_keys_hit(array $set, string ...$refs): bool
 }
 
 /**
+ * Accounts a profile text links to on the OTHER network, as identity keys.
+ * Many people run a fediverse account and a separate (unbridged) Bluesky
+ * account and say so in their bio or profile fields. $want 'bsky' reads a
+ * fediverse bio for Bluesky links (bsky.app/profile/..., name.bsky.social,
+ * did:plc:...); $want 'fedi' reads a Bluesky bio for fediverse handles
+ * (@user@host) and profile links (https://host/@user). Same-network mentions
+ * are ignored on purpose: a bio that names friends should not hide them.
+ * Pure string work: no DB, no network.
+ *
+ * @return list<string>
+ */
+function ap_masto_suggestion_linked_keys(string $text, string $want): array
+{
+    if (trim($text) === '') {
+        return [];
+    }
+    // Keep link targets (Mastodon bios show a shortened link text) next to
+    // the visible text, then drop the markup.
+    $plain = preg_replace('~<a\b[^>]*\bhref\s*=\s*["\']([^"\']+)["\'][^>]*>~i', ' $1 ', $text) ?? $text;
+    $plain = html_entity_decode(strip_tags(str_replace(['<br>', '<br/>', '<br />', '</p>'], ' ', $plain)), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $keys = [];
+    if ($want === 'bsky') {
+        if (preg_match_all('~https?://(?:www\.|staging\.)?bsky\.app/profile/([A-Za-z0-9._:%-]+)~i', $plain, $m)) {
+            foreach ($m[1] as $who) {
+                $who = strtolower(ltrim(rawurldecode($who), '@'));
+                if ($who !== '') $keys['bsky:' . $who] = true;
+            }
+        }
+        if (preg_match_all('~(?<![A-Za-z0-9.@/_-])@?([a-z0-9][a-z0-9-]{0,62}\.bsky\.social)(?![A-Za-z0-9.-]*[A-Za-z0-9])~i', $plain, $m)) {
+            foreach ($m[1] as $h) $keys['bsky:' . strtolower($h)] = true;
+        }
+        if (preg_match_all('~\bdid:plc:([a-z2-7]{24})\b~i', $plain, $m)) {
+            foreach ($m[1] as $d) $keys['bsky:did:plc:' . strtolower($d)] = true;
+        }
+    } elseif ($want === 'fedi') {
+        $urls = [];
+        if (preg_match_all('~(?<![A-Za-z0-9_.@/-])@([A-Za-z0-9_]{1,64})@([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})~', $plain, $m, PREG_SET_ORDER)) {
+            foreach ($m as $hit) $urls[] = 'https://' . strtolower(rtrim($hit[2], '.')) . '/@' . $hit[1];
+        }
+        if (preg_match_all('~https://([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})/(@|users/)([A-Za-z0-9_]{1,64})(?![A-Za-z0-9_@/.-])~', $plain, $m, PREG_SET_ORDER)) {
+            foreach ($m as $hit) $urls[] = 'https://' . strtolower($hit[1]) . '/' . $hit[2] . $hit[3];
+        }
+        foreach ($urls as $url) {
+            $host = (string) parse_url($url, PHP_URL_HOST);
+            if ($host === 'bsky.app' || str_ends_with($host, 'brid.gy')) continue;
+            foreach (ap_masto_suggestion_identity_keys($url) as $key) {
+                if (str_starts_with($key, 'url:')) $keys[$key] = true;
+            }
+        }
+    }
+    return array_keys($keys);
+}
+
+/**
+ * Extra identity keys for one candidate from the profile caches (no
+ * network): a Bluesky account's other spelling (DID <-> handle) and the
+ * fediverse account its bio links; a fediverse account's linked Bluesky
+ * account (with that account's DID/handle twin). Lets the suggestion guard
+ * see that a candidate is someone the viewer follows on the other network.
+ *
+ * @return list<string>
+ */
+function ap_masto_suggestion_cross_keys(PDO $db, string $ref): array
+{
+    static $memo = [];
+    $ref = rtrim(trim($ref), '/');
+    if ($ref === '') {
+        return [];
+    }
+    if (array_key_exists($ref, $memo)) {
+        return $memo[$ref];
+    }
+    $rows = static function (string $sql, array $args) use ($db): array {
+        try {
+            $st = $db->prepare($sql);
+            $st->execute($args);
+            return $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {
+            return [];
+        }
+    };
+    // Bluesky DID/handle twins plus fediverse links from the Bluesky bio.
+    $bsky = static function (string $who) use ($rows): array {
+        $who = strtolower(ltrim($who, '@'));
+        $out = ['bsky:' . $who => true];
+        $dids = [];
+        $profiles = [];
+        if (str_starts_with($who, 'did:')) {
+            $dids[$who] = true;
+        } else {
+            foreach ($rows('SELECT author_did FROM bsky_posts WHERE lower(author_handle) = ? LIMIT 1', [$who]) as $r) {
+                $d = strtolower(trim((string) ($r['author_did'] ?? '')));
+                if (str_starts_with($d, 'did:')) $dids[$d] = true;
+            }
+            foreach ($rows('SELECT did, profile_json FROM bsky_actor_profiles WHERE actor_ref IN (?, ?)', [$who, 'https://bsky.app/profile/' . $who]) as $r) {
+                $d = strtolower(trim((string) ($r['did'] ?? '')));
+                if (str_starts_with($d, 'did:')) $dids[$d] = true;
+                $profiles[] = (string) ($r['profile_json'] ?? '');
+            }
+        }
+        foreach (array_slice(array_keys($dids), 0, 2) as $did) {
+            $out['bsky:' . $did] = true;
+            foreach ($rows('SELECT profile_json FROM bsky_actor_profiles WHERE did = ? LIMIT 3', [$did]) as $r) {
+                $profiles[] = (string) ($r['profile_json'] ?? '');
+            }
+            foreach ($rows('SELECT author_handle FROM bsky_posts WHERE author_did = ? LIMIT 1', [$did]) as $r) {
+                $h = strtolower(trim((string) ($r['author_handle'] ?? '')));
+                if ($h !== '') $out['bsky:' . $h] = true;
+            }
+        }
+        foreach ($profiles as $json) {
+            $p = json_decode($json, true);
+            if (!is_array($p)) continue;
+            $h = strtolower(trim((string) ($p['handle'] ?? '')));
+            if ($h !== '' && !str_starts_with($h, 'did:') && $h !== 'handle.invalid') $out['bsky:' . $h] = true;
+            foreach (ap_masto_suggestion_linked_keys((string) ($p['description'] ?? ''), 'fedi') as $k) $out[$k] = true;
+        }
+        return $out;
+    };
+    $keys = [];
+    $own = ap_masto_suggestion_identity_keys($ref);
+    $bskyWho = '';
+    foreach ($own as $key) {
+        if (str_starts_with($key, 'bsky:') && !str_ends_with($key, '.ap.brid.gy')) {
+            $bskyWho = substr($key, 5);
+            break;
+        }
+    }
+    if ($bskyWho !== '' && (str_starts_with($ref, 'https://bsky.app/') || str_starts_with($ref, 'did:')
+        || str_starts_with($ref, 'at://') || str_contains($ref, '/did:'))) {
+        $keys = $bsky($bskyWho);
+    } elseif (str_starts_with($ref, 'https://')) {
+        $text = '';
+        foreach ($rows('SELECT summary, profile_json FROM remote_actors WHERE actor_id = ? OR actor_id = ? LIMIT 1', [$ref, $ref . '/']) as $r) {
+            $text = (string) ($r['summary'] ?? '');
+            $fields = json_decode((string) ($r['profile_json'] ?? ''), true);
+            if (is_array($fields)) {
+                foreach ($fields as $f) {
+                    if (is_array($f)) $text .= ' ' . (string) ($f['name'] ?? '') . ' ' . (string) ($f['value'] ?? '');
+                }
+            }
+        }
+        foreach (array_slice(ap_masto_suggestion_linked_keys($text, 'bsky'), 0, 3) as $key) {
+            $keys += $bsky(substr($key, 5));
+        }
+    }
+    if (count($memo) > 2000) {
+        $memo = [];
+    }
+    return $memo[$ref] = array_keys($keys);
+}
+
+/**
  * Everyone the viewer should not be offered, as identity keys:
  * follows on every network (fediverse incl. pending requests and still-queued
  * follows, Bluesky, Nostr), the viewer's own identities, and dismissals go in
@@ -17010,7 +17163,9 @@ function ap_masto_suggestion_exclusions(
         }
     }
     // Handles those DIDs go by, from the post and profile caches.
-    $handleKeys = static function (array $didList) use ($rows): array {
+    // With $links, a followed Bluesky account's bio links to its fediverse
+    // twin too (people often keep an unbridged account on each network).
+    $handleKeys = static function (array $didList, bool $links = false) use ($rows): array {
         $out = [];
         foreach ($didList as $did) {
             $out['bsky:' . $did] = true;
@@ -17026,11 +17181,57 @@ function ap_masto_suggestion_exclusions(
                 $profile = json_decode((string) ($r['profile_json'] ?? ''), true);
                 $h = is_array($profile) ? strtolower(trim((string) ($profile['handle'] ?? ''))) : '';
                 if ($h !== '' && !str_starts_with($h, 'did:')) $out['bsky:' . $h] = true;
+                if ($links && is_array($profile)) {
+                    foreach (ap_masto_suggestion_linked_keys((string) ($profile['description'] ?? ''), 'fedi') as $k) $out[$k] = true;
+                }
             }
         }
         return $out;
     };
-    $exclude += $handleKeys(array_keys($dids));
+    // Fediverse follows whose bio or profile fields link their Bluesky
+    // account: that account counts as followed too.
+    $fediIds = [];
+    foreach ($followingRows as $row) {
+        $id = is_array($row) ? rtrim(trim((string) ($row['actor_id'] ?? '')), '/') : '';
+        if ($id !== '' && str_starts_with($id, 'https://') && !str_contains($id, 'brid.gy/')) {
+            $fediIds[$id] = true;
+        }
+    }
+    $linkedHandles = [];
+    foreach (array_chunk(array_keys($fediIds), 200) as $chunk) {
+        $args = [];
+        foreach ($chunk as $id) {
+            $args[] = $id;
+            $args[] = $id . '/';
+        }
+        $ph = implode(',', array_fill(0, count($args), '?'));
+        foreach ($rows("SELECT summary, profile_json FROM remote_actors WHERE actor_id IN ($ph)", $args) as $r) {
+            $text = (string) ($r['summary'] ?? '');
+            $fields = json_decode((string) ($r['profile_json'] ?? ''), true);
+            if (is_array($fields)) {
+                foreach ($fields as $f) {
+                    if (is_array($f)) $text .= ' ' . (string) ($f['name'] ?? '') . ' ' . (string) ($f['value'] ?? '');
+                }
+            }
+            foreach (ap_masto_suggestion_linked_keys($text, 'bsky') as $key) {
+                $exclude[$key] = true;
+                if (str_starts_with($key, 'bsky:did:')) {
+                    $dids[substr($key, 5)] = true;
+                } else {
+                    $linkedHandles[substr($key, 5)] = true;
+                }
+            }
+        }
+    }
+    // Their DIDs, so a candidate shown by DID matches a handle in a bio.
+    foreach (array_chunk(array_keys($linkedHandles), 200) as $chunk) {
+        $ph = implode(',', array_fill(0, count($chunk), '?'));
+        foreach ($rows("SELECT DISTINCT author_did FROM bsky_posts WHERE lower(author_handle) IN ($ph)", $chunk) as $r) {
+            $d = strtolower(trim((string) ($r['author_did'] ?? '')));
+            if (str_starts_with($d, 'did:')) $dids[$d] = true;
+        }
+    }
+    $exclude += $handleKeys(array_keys($dids), true);
     $hidden += $handleKeys(array_keys($hiddenDids));
     // Nostr: contact list and own key; mutes and admin blocks.
     foreach ($rows('SELECT pubkey FROM nostr_follows WHERE owner_user_id = ? UNION SELECT pubkey FROM nostr_links WHERE owner_user_id = ?',
@@ -17271,6 +17472,22 @@ function ap_masto_suggestions_v2_uncached(int $limit = 40): array
         if ($skip((string) ($account['uri'] ?? '')) || $skip((string) ($account['url'] ?? ''))) {
             continue;
         }
+        // Followed under another spelling or on the other network: a Bluesky
+        // handle whose DID is followed, or a fediverse account whose bio links
+        // a followed Bluesky account (and the other way round). Cache reads
+        // only, and only for the few candidates that reach the list.
+        $crossHit = false;
+        foreach (array_unique([(string) $actorId, (string) ($account['uri'] ?? ''), (string) ($account['url'] ?? '')]) as $ref) {
+            foreach (ap_masto_suggestion_cross_keys(ap_db(), $ref) as $key) {
+                if (isset($excludeKeys[$key]) || isset($hiddenKeys[$key])) {
+                    $crossHit = true;
+                    break 2;
+                }
+            }
+        }
+        if ($crossHit) {
+            continue;
+        }
         $sources = array_keys($meta['sources']);
         // Prefer past_interactions label when both apply (official apps show one primary source)
         $primary = in_array('past_interactions', $sources, true) ? 'past_interactions' : ($sources[0] ?? 'global');
@@ -17325,14 +17542,16 @@ function ap_masto_suggestions_can_defer(): bool
 }
 
 /** Rebuild one suggestions list and store it in Redis and the file cache. */
-function ap_masto_suggestions_v2_store(int $limit, string $redisKey, string $path, int $keepSecs): array
+function ap_masto_suggestions_v2_store(int $limit, string $redisKey, string $path, int $keepSecs, string $gen = ''): array
 {
     $now = time();
     $items = ap_masto_suggestions_v2_uncached($limit);
     if (function_exists('ap_redis_json_set')) {
         ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], max(300, $keepSecs));
     }
-    @file_put_contents($path, json_encode(['created_at' => $now, 'items' => $items], JSON_UNESCAPED_SLASHES), LOCK_EX);
+    // The file copy carries the invalidation generations it was built under,
+    // so a follow made since (epoch bump) never reads it back.
+    @file_put_contents($path, json_encode(['created_at' => $now, 'gen' => $gen, 'items' => $items], JSON_UNESCAPED_SLASHES), LOCK_EX);
     return $items;
 }
 
@@ -17347,6 +17566,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     $fresh = ap_masto_suggestions_fresh_secs();
     $staleSecs = ap_masto_suggestions_stale_secs();
     $redisKey = 'vaak:recommend:v1:suggestions:' . $owner . ':' . $suggestServer . ':' . $suggestOwner . ':' . $limit;
+    $gen = $suggestServer . ':' . $suggestOwner;
     $path = ap_masto_suggestions_cache_path($owner, $limit);
     $now = time();
     // Only the Redis copy may be served stale: its key carries the
@@ -17368,9 +17588,16 @@ function ap_masto_suggestions_v2(int $limit = 40): array
     $cached = null;
     if (is_file($path)) {
         $decoded = json_decode((string) @file_get_contents($path), true);
+        // A file written before the last follow/unfollow/dismiss (or by an
+        // older release with no generation) still lists who was just followed:
+        // skip it. Clearing the file on invalidate is not enough, because the
+        // process that bumps the epoch (graph sync, inbox) may not be able to
+        // unlink a file another user wrote.
+        // (A build that fails still falls back to it below.)
         if (is_array($decoded) && is_array($decoded['items'] ?? null)) {
             $cached = $decoded;
-            if (($now - (int) ($decoded['created_at'] ?? 0)) <= $fresh) {
+            if ((string) ($decoded['gen'] ?? '') === $gen
+                && ($now - (int) ($decoded['created_at'] ?? 0)) <= $fresh) {
                 return $decoded['items'];
             }
         }
@@ -17380,7 +17607,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
         if (!isset($scheduled[$redisKey])) {
             $scheduled[$redisKey] = true;
             $keep = $fresh + $staleSecs;
-            register_shutdown_function(static function () use ($limit, $redisKey, $path, $keep): void {
+            register_shutdown_function(static function () use ($limit, $redisKey, $path, $keep, $gen): void {
                 if (function_exists('fastcgi_finish_request')) {
                     @fastcgi_finish_request();
                 }
@@ -17389,7 +17616,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
                     return; // another request is already rebuilding this list
                 }
                 try {
-                    ap_masto_suggestions_v2_store($limit, $redisKey, $path, $keep);
+                    ap_masto_suggestions_v2_store($limit, $redisKey, $path, $keep, $gen);
                 } catch (Throwable $e) {
                     error_log('[ap-masto] deferred suggestions refresh: ' . $e->getMessage());
                 } finally {
@@ -17402,7 +17629,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
         return $staleItems;
     }
     try {
-        return ap_masto_suggestions_v2_store($limit, $redisKey, $path, $fresh + $staleSecs);
+        return ap_masto_suggestions_v2_store($limit, $redisKey, $path, $fresh + $staleSecs, $gen);
     } catch (Throwable $e) {
         if (is_array($cached) && is_array($cached['items'] ?? null)
             && ($now - (int) ($cached['created_at'] ?? 0)) <= 300) {

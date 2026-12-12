@@ -40,7 +40,10 @@ $GLOBALS['redis'][$key]['created_at'] = time() - 1200;
 file_put_contents(ap_masto_suggestions_cache_path(1, 12), json_encode(['created_at' => time() - 1200, 'items' => []]));
 if ($id(ap_masto_suggestions_v2(12)) !== 'build1' || $GLOBALS['builds'] !== 1) $fail[] = 'stale not served';
 ap_masto_suggestions_v2(12); // same request: only one deferred rebuild
-// 4. New invalidation generation: stale copy unreachable, inline build.
+// 4. New invalidation generation: stale copy unreachable, inline build. A
+// fresh file written under the old generation (it still lists who was just
+// followed) must not be served either.
+file_put_contents(ap_masto_suggestions_cache_path(1, 12), json_encode(['created_at' => time(), 'gen' => '0:1', 'items' => [['account' => ['id' => 'old-file']]]]));
 $GLOBALS['gen'] = '2';
 if ($id(ap_masto_suggestions_v2(12)) !== 'build2' || $GLOBALS['builds'] !== 2) $fail[] = 'generation bump must rebuild inline';
 $GLOBALS['gen'] = '1';
