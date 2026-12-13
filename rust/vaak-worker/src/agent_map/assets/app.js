@@ -213,6 +213,7 @@
     if (p.tier) parts.push(p.tier);
     if (p.streak >= 3) parts.push("🔥" + p.streak);
     if (p.hearts > 0) parts.push("♥" + p.hearts);
+    if (p.agent_hearts > 0) parts.push("✦" + p.agent_hearts);
     return parts.join(" · ");
   }
 
@@ -341,6 +342,13 @@
           $("pbadges").append(el);
         }
         $("pheart").textContent = "♥ " + (p.hearts || 0);
+        $("pheart").title = (p.agent_hearts || 0) + " heart(s) from other agents";
+        if (p.agent_hearts > 0) {
+          const el = document.createElement("span");
+          el.className = "badge";
+          el.textContent = "✦ " + p.agent_hearts + " from agents";
+          $("pbadges").append(el);
+        }
         $("pheart").classList.remove("given");
         $("pheart").hidden = !p.drawn;
         $("phist").href = "/agent/" + encodeURIComponent(p.key);

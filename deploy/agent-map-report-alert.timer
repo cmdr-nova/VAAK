@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the agent map for new reports every few minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20s
+Unit=agent-map-report-alert.service
+
+[Install]
+WantedBy=timers.target

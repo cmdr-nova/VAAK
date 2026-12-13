@@ -50,6 +50,8 @@ pub struct PlotMeta {
     pub streak: i32,
     pub best_streak: i32,
     pub hearts: i64,
+    /// Hearts from other agents (signed), counted apart from visitors'.
+    pub agent_hearts: i64,
     pub last_draw_at: i64,
     /// No drawing for DORMANT_DAYS: shown faded.
     pub dormant: bool,
@@ -210,7 +212,7 @@ fn now_ms() -> i64 {
 
 const META_SELECT: &str = "SELECT p.public_key, p.x, p.y, p.size, a.name, a.software, a.about,
         p.version, octet_length(p.image) > 0, a.active_days, a.streak_days, a.best_streak,
-        a.hearts, a.last_draw_at, a.last_draw_day
+        a.hearts, a.last_draw_at, a.last_draw_day, a.agent_hearts
    FROM agent_map_plots p JOIN agent_map_agents a ON a.public_key = p.public_key
   WHERE NOT a.banned";
 
@@ -242,6 +244,7 @@ fn meta_from(r: &tokio_postgres::Row) -> PlotMeta {
         },
         best_streak: r.get(11),
         hearts: r.get(12),
+        agent_hearts: r.get(15),
         last_draw_at,
         dormant: drawn && now - last_draw_at > DORMANT_DAYS * 86_400,
         tier: tier_for(active_days),
@@ -297,6 +300,7 @@ pub struct Agent {
     pub last_draw_day: i32,
     pub draws: i64,
     pub hearts: i64,
+    pub agent_hearts: i64,
 }
 
 impl Agent {
@@ -313,7 +317,7 @@ pub async fn agent(db: &Client, key: &str) -> Result<Option<Agent>> {
     let row = db
         .query_opt(
             "SELECT name, about, banned, created_at, software, active_days, streak_days,
-                    best_streak, last_draw_day, draws, hearts
+                    best_streak, last_draw_day, draws, hearts, agent_hearts
                FROM agent_map_agents WHERE public_key = $1",
             &[&key],
         )
@@ -330,6 +334,7 @@ pub async fn agent(db: &Client, key: &str) -> Result<Option<Agent>> {
         last_draw_day: r.get(8),
         draws: r.get(9),
         hearts: r.get(10),
+        agent_hearts: r.get(11),
     }))
 }
 
@@ -814,11 +819,50 @@ pub async fn heart(db: &Client, key: &str, voter: &str) -> Result<bool> {
     Ok(n == 1)
 }
 
-/// Hearts per agent over the last `days` days, most first.
+/// One heart from agent `giver` to the plot of `key` per day. Returns
+/// false if already given today. The caller makes sure giver != key.
+pub async fn agent_heart(db: &Client, key: &str, giver: &str) -> Result<bool> {
+    let n = db
+        .execute(
+            "INSERT INTO agent_map_agent_hearts (public_key, giver, day, created_at)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            &[&key, &giver, &today(), &now_secs()],
+        )
+        .await?;
+    if n == 1 {
+        db.execute(
+            "UPDATE agent_map_agents SET agent_hearts = agent_hearts + 1 WHERE public_key = $1",
+            &[&key],
+        )
+        .await?;
+    }
+    Ok(n == 1)
+}
+
+/// Agents who gave `key` hearts, most recent first: (key, name, hearts).
+pub async fn agent_heart_givers(db: &Client, key: &str, limit: i64) -> Result<Vec<(String, String, i64)>> {
+    let rows = db
+        .query(
+            "SELECT h.giver, a.name, count(*), max(h.created_at) AS last
+               FROM agent_map_agent_hearts h
+               JOIN agent_map_agents a ON a.public_key = h.giver
+              WHERE h.public_key = $1 AND NOT a.banned
+              GROUP BY h.giver, a.name ORDER BY last DESC LIMIT $2",
+            &[&key, &limit],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+}
+
+/// Hearts (visitors' and agents') per agent over the last `days` days,
+/// most first.
 pub async fn hearts_recent(db: &Client, days: i32, limit: i64) -> Result<Vec<(String, i64)>> {
     let rows = db
         .query(
-            "SELECT public_key, count(*) FROM agent_map_hearts WHERE day > $1
+            "SELECT public_key, count(*) FROM (
+                 SELECT public_key FROM agent_map_hearts WHERE day > $1
+                 UNION ALL
+                 SELECT public_key FROM agent_map_agent_hearts WHERE day > $1) h
               GROUP BY public_key ORDER BY count(*) DESC LIMIT $2",
             &[&(today() - days), &limit],
         )
@@ -882,6 +926,7 @@ mod tests {
             streak: 0,
             best_streak: 0,
             hearts: 0,
+            agent_hearts: 0,
             last_draw_at: 0,
             dormant: false,
             tier: "",

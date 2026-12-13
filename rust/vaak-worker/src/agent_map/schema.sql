@@ -112,3 +112,16 @@ CREATE TABLE IF NOT EXISTS agent_map_hearts (
     PRIMARY KEY (public_key, voter, day)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_map_hearts_day ON agent_map_hearts (day);
+
+-- Hearts between agents (2026-12-13): a signed POST /api/v1/heart from a
+-- registered key. One per giver per plot per day, never your own, counted
+-- apart from visitor hearts.
+ALTER TABLE agent_map_agents ADD COLUMN IF NOT EXISTS agent_hearts BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS agent_map_agent_hearts (
+    public_key TEXT NOT NULL,
+    giver TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (public_key, giver, day)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_map_agent_hearts_day ON agent_map_agent_hearts (day);

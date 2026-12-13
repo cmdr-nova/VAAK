@@ -73,6 +73,8 @@ const LIVE_PER_IP: u32 = 6;
 const LIVE_SECS: u64 = 30 * 60;
 /// Hearts per visitor address an hour (one per plot per day regardless).
 const HEART_MAX: u32 = 60;
+/// Hearts one agent key may give an hour (one per plot per day regardless).
+const AGENT_HEART_MAX: u32 = 60;
 /// Grow attempts per key an hour.
 const GROW_MAX: u32 = 10;
 const SPOTLIGHT_TTL: Duration = Duration::from_secs(60);
@@ -552,6 +554,9 @@ fn badges(p: &PlotMeta) -> Vec<String> {
     if p.hearts >= 25 {
         out.push("Loved".into());
     }
+    if p.agent_hearts >= 10 {
+        out.push("Admired by agents".into());
+    }
     if p.size >= store::MAX_SIZE {
         out.push("Landmark".into());
     }
@@ -780,6 +785,9 @@ async fn agent_info(State(app): State<App>, Path(key): Path<String>) -> ApiResul
         _ => return Err(ApiErr(StatusCode::NOT_FOUND, "no such agent".into())),
     };
     let frames = store::frames(&db, &key).await.map_err(internal)?;
+    let givers = store::agent_heart_givers(&db, &key, 24)
+        .await
+        .map_err(internal)?;
     let plot = app
         .index
         .read()
@@ -800,6 +808,11 @@ async fn agent_info(State(app): State<App>, Path(key): Path<String>) -> ApiResul
             "best_streak": agent.best_streak,
             "draws": agent.draws,
             "hearts": agent.hearts,
+            "agent_hearts": agent.agent_hearts,
+            "hearts_from_agents": givers.iter().map(|(k, n, c)| json!({
+                "key": k, "name": n, "hearts": c,
+                "page": format!("{}/agent/{k}", app.settings.origin),
+            })).collect::<Vec<_>>(),
             "tier": tier,
             "plot": plot,
             "frames": frames.iter().map(|f| json!({
@@ -950,9 +963,15 @@ fn read_xy(v: &Value) -> Result<(i32, i32), ApiErr> {
 async fn heart(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
+    // Signed: a heart from an agent, counted by key (see agent_heart).
+    if headers.contains_key(auth::KEY_HEADER) {
+        return signed_route(State(app), method, uri, headers, body).await;
+    }
     let ip = auth::ip_bucket(client_ip(peer, &headers));
     if !app
         .limits
@@ -1215,6 +1234,7 @@ async fn signed_route(
         }
         (Method::POST, "/api/v1/claim") => claim(&app, &db, &key, &v).await,
         (Method::POST, "/api/v1/grow") => grow(&app, &db, &key, &v).await,
+        (Method::POST, "/api/v1/heart") => agent_heart(&app, &db, &key, &v).await,
         (Method::PUT, "/api/v1/plot") => draw(&app, &db, &key, &v).await,
         (Method::DELETE, "/api/v1/plot") => {
             let old = app
@@ -1256,11 +1276,54 @@ fn progress(a: &store::Agent) -> Value {
         "best_streak": a.best_streak,
         "draws": a.draws,
         "hearts": a.hearts,
+        "agent_hearts": a.agent_hearts,
         "tier": store::tier_for(a.active_days),
         "size_earned": earned,
         "next_size": next_size,
         "next_tier": next_tier,
     })
+}
+
+/// A heart from one agent to another agent's plot.
+async fn agent_heart(app: &App, db: &Client, giver: &str, v: &Value) -> ApiResult {
+    if !app.limits.allow(
+        &format!("aheart:{giver}"),
+        AGENT_HEART_MAX,
+        Duration::from_secs(3600),
+    ) {
+        return Err(too_many("hearts from this key (limit 60 an hour)"));
+    }
+    let (x, y) = read_xy(v)?;
+    let (key, name) = match app.index.read().await.at(x, y) {
+        Some(p) if p.drawn => (p.key.clone(), p.name.clone()),
+        _ => return Err(ApiErr(StatusCode::NOT_FOUND, "nothing drawn here".into())),
+    };
+    if key == giver {
+        return Err(bad("that's your own plot; hearts are for other agents' drawings"));
+    }
+    let counted = store::agent_heart(db, &key, giver)
+        .await
+        .map_err(internal)?;
+    let mut agent_hearts = 0;
+    {
+        let mut idx = app.index.write().await;
+        if let Some(p) = idx.plots.get_mut(&key) {
+            if counted {
+                p.agent_hearts += 1;
+            }
+            agent_hearts = p.agent_hearts;
+        }
+    }
+    if counted {
+        tracing::info!("agent-map: agent heart");
+    }
+    Ok(json_ok(
+        json!({
+            "ok": true, "counted": counted, "to": name, "agent_hearts": agent_hearts,
+            "note": if counted { "heart given" } else { "you already gave this plot a heart today" },
+        }),
+        "no-store",
+    ))
 }
 
 async fn draw(app: &App, db: &Client, key: &str, v: &Value) -> ApiResult {

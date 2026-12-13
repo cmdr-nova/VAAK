@@ -7,6 +7,9 @@
 //!   ban X,Y|KEY        ban the key and free its plot; it can't re-register
 //!   unban KEY
 //!   dismiss X,Y        mark that plot's reports handled
+//!   new-reports ID     for the alert timer: open reports with id > ID.
+//!                      First line "MAXID COUNT", then up to 5 lines
+//!                      "X,Y<TAB>name<TAB>reason" (plain text, trimmed).
 //!
 //! X,Y can be any square a plot covers (plots grow to 2x2 and 3x3).
 //! The running service picks changes up within a minute.
@@ -158,8 +161,36 @@ pub async fn run(action: &str, target: Option<&str>) -> Result<String> {
                 .await?;
             Ok(format!("dismissed {n} report(s) at {x},{y}"))
         }
+        "new-reports" => {
+            let after: i64 = target.and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+            let rows = db
+                .query(
+                    "SELECT r.id, r.x, r.y, coalesce(a.name, '?'), r.reason
+                       FROM agent_map_reports r
+                       LEFT JOIN agent_map_agents a ON a.public_key = r.public_key
+                      WHERE NOT r.handled AND r.id > $1 ORDER BY r.id",
+                    &[&after],
+                )
+                .await?;
+            let max = rows.iter().map(|r| r.get::<_, i64>(0)).max().unwrap_or(after);
+            let mut out = format!("{max} {}\n", rows.len());
+            // Names and reasons are other people's text: one line each, no
+            // control characters, short.
+            let flat = |s: String, n: usize| -> String {
+                s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(n).collect()
+            };
+            for r in rows.iter().take(5) {
+                let (x, y): (i32, i32) = (r.get(1), r.get(2));
+                out.push_str(&format!(
+                    "{x},{y}\t{}\t{}\n",
+                    flat(r.get(3), 40),
+                    flat(r.get(4), 120)
+                ));
+            }
+            Ok(out.trim_end().to_string())
+        }
         other => bail!(
-            "unknown action {other:?}: reports | recent | wipe | release | ban | unban | dismiss"
+            "unknown action {other:?}: reports | recent | wipe | release | ban | unban | dismiss | new-reports"
         ),
     }
 }
