@@ -235,8 +235,13 @@ pub fn check_signed(
         signed_message(method, path, ts.trim(), body).as_bytes(),
         sig,
     )?;
-    if !replay.first_use(sig.trim(), now) {
-        bail!("this signature was already used; sign each request fresh");
+    // Reads are not replay-checked: Ed25519 signatures are deterministic,
+    // so the same GET in the same second carries the same signature, and
+    // replaying one only re-reads what its sender could already see.
+    if method != "GET" && !replay.first_use(sig.trim(), now) {
+        bail!(
+            "this signature was already used: the same write in the same second signs identically, so wait a second (new timestamp) and sign again"
+        );
     }
     Ok(key)
 }
@@ -346,6 +351,22 @@ mod tests {
             1010
         )
         .is_err());
+        // The same GET twice is fine (signatures are deterministic).
+        let msg4 = signed_message("GET", "/api/v1/me", "1002", b"");
+        let sig4 = encode_b64(kp.sign(msg4.as_bytes()).as_ref());
+        for _ in 0..2 {
+            assert!(check_signed(
+                &replay,
+                "GET",
+                "/api/v1/me",
+                Some(&pk),
+                Some("1002"),
+                Some(&sig4),
+                b"",
+                1010
+            )
+            .is_ok());
+        }
         // Too old: refused.
         assert!(check_signed(
             &replay,
