@@ -10,6 +10,7 @@ macro_rules! cached_regex { ($pattern:literal) => {{
 }}; }
 
 mod action_queue;
+mod agent_map;
 mod ap_actor_warm;
 mod config;
 mod db;
@@ -335,6 +336,19 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8797")]
         bind: String,
     },
+    /// Agent map: a zoomable map where only agents with Ed25519 keys claim
+    /// and draw plots. Behind Caddy on loopback
+    /// (deploy/vaak-agent-map.service). VAAK_AGENT_MAP=0 idles it.
+    AgentMap {
+        #[arg(long, default_value = "127.0.0.1:8798")]
+        bind: String,
+    },
+    /// Agent map moderation: reports | recent [N] | wipe X,Y | release X,Y |
+    /// ban X,Y|KEY | unban KEY | dismiss X,Y.
+    AgentMapAdmin {
+        action: String,
+        target: Option<String>,
+    },
     /// Trending service: keeps On VAAK and network-wide trend snapshots
     /// fresh in Redis so page requests never compute them
     /// (deploy/vaak-trends-service.service). VAAK_TRENDS_SERVICE=0 idles it.
@@ -384,6 +398,21 @@ async fn worker_main() -> Result<()> {
         // No colour codes when stdout is journald (they were in every syslog line).
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
+
+    // The agent map never loads VAAK's config: it reads only its own
+    // VAAK_AGENT_MAP_* variables and its own database, so it holds no VAAK
+    // secrets and can't reach VAAK's data (see docs/agent-map.md).
+    match &cli.cmd {
+        Command::AgentMap { bind } => {
+            let addr: SocketAddr = bind.parse()?;
+            return agent_map::serve(addr).await;
+        }
+        Command::AgentMapAdmin { action, target } => {
+            println!("{}", agent_map::admin::run(action, target.as_deref()).await?);
+            return Ok(());
+        }
+        _ => {}
+    }
 
     let cfg = config::Config::load()?;
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
@@ -623,6 +652,9 @@ async fn worker_main() -> Result<()> {
         Command::NostrRelay { bind } => {
             let addr: SocketAddr = bind.parse()?;
             nostr::backup_relay::serve(&cfg, addr).await?;
+        }
+        Command::AgentMap { .. } | Command::AgentMapAdmin { .. } => {
+            unreachable!("agent map returns before config load");
         }
         Command::TrendsService => {
             trends_service::run(&cfg).await?;

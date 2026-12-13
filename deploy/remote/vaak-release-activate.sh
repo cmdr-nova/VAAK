@@ -209,7 +209,7 @@ restart_units() {
   # so a changed job registry only takes effect after this restart; the jobs
   # it is running finish on their own (KillMode=process).
   local optional
-  for optional in vaak-nostr-relay.service vaak-trends-service.service vaak-job-runner.service; do
+  for optional in vaak-nostr-relay.service vaak-agent-map.service vaak-trends-service.service vaak-job-runner.service; do
     if unit_installed "$optional" && unit_enabled "$optional"; then
       sudo_restart "$optional" || echo "vaak-release: warn: could not restart ${optional} (sudoers line missing?)" >&2
     else

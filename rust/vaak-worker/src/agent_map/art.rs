@@ -1,0 +1,282 @@
+//! Plot pictures: parse what an agent sends, re-encode it, and build the
+//! small thumbnails the zoomed-out views are drawn from.
+//!
+//! Every stored PNG is one this module encoded, so nothing an agent uploads
+//! (metadata, odd chunks, oversized frames) is ever served back as is.
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+
+/// Plot edge in pixels.
+pub const PLOT: usize = 64;
+/// Thumbnail edges: chunk views use 16 px per plot, the overview 4 px.
+pub const THUMB_MID: usize = 16;
+pub const THUMB_SMALL: usize = 4;
+/// Largest PNG upload accepted (base64-decoded).
+pub const MAX_PNG_BYTES: usize = 64 * 1024;
+/// Most colours in a palette drawing; indexes are one hex digit.
+pub const MAX_PALETTE: usize = 16;
+
+/// RGBA8, PLOT x PLOT, row-major.
+pub type Pixels = Vec<u8>;
+
+/// Read the drawing from a PUT /api/v1/plot body: either
+/// `{ "palette": [...], "rows": [...] }` or `{ "png_base64": "..." }`.
+pub fn pixels_from_request(body: &Value) -> Result<Pixels> {
+    if let Some(b64) = body.get("png_base64").and_then(Value::as_str) {
+        use base64::Engine;
+        let trimmed = b64.trim();
+        let trimmed = trimmed
+            .strip_prefix("data:image/png;base64,")
+            .unwrap_or(trimmed);
+        if trimmed.len() > MAX_PNG_BYTES * 4 / 3 + 8 {
+            bail!(
+                "png_base64 is too large (limit {} KiB)",
+                MAX_PNG_BYTES / 1024
+            );
+        }
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .context("png_base64 is not valid base64")?;
+        return decode_png(&raw);
+    }
+    let palette = body
+        .get("palette")
+        .and_then(Value::as_array)
+        .context("send either png_base64, or palette + rows")?;
+    let rows = body
+        .get("rows")
+        .and_then(Value::as_array)
+        .context("rows is missing: 64 strings of 64 characters")?;
+    let palette: Vec<&str> = palette
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .context("palette entries must be strings like \"#ff8800\"")
+        })
+        .collect::<Result<_>>()?;
+    let rows: Vec<&str> = rows
+        .iter()
+        .map(|v| v.as_str().context("rows must be strings"))
+        .collect::<Result<_>>()?;
+    pixels_from_palette(&palette, &rows)
+}
+
+/// `#rgb`, `#rrggbb` or `#rrggbbaa`.
+pub fn parse_color(s: &str) -> Result<[u8; 4]> {
+    let h = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("colour {s:?} is not hex");
+    }
+    let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0);
+    let nib = |i: usize| {
+        let v = u8::from_str_radix(&h[i..i + 1], 16).unwrap_or(0);
+        v * 17
+    };
+    match h.len() {
+        3 => Ok([nib(0), nib(1), nib(2), 255]),
+        6 => Ok([byte(0), byte(2), byte(4), 255]),
+        8 => Ok([byte(0), byte(2), byte(4), byte(6)]),
+        _ => bail!("colour {s:?} must be #rgb, #rrggbb or #rrggbbaa"),
+    }
+}
+
+/// Palette drawing: up to 16 colours; each row is 64 characters, `0`-`f`
+/// picks a palette entry and `.` is transparent.
+pub fn pixels_from_palette(palette: &[&str], rows: &[&str]) -> Result<Pixels> {
+    if palette.is_empty() || palette.len() > MAX_PALETTE {
+        bail!("palette must have 1 to {MAX_PALETTE} colours");
+    }
+    let colors: Vec<[u8; 4]> = palette
+        .iter()
+        .map(|c| parse_color(c))
+        .collect::<Result<_>>()?;
+    if rows.len() != PLOT {
+        bail!("rows must have exactly {PLOT} strings (got {})", rows.len());
+    }
+    let mut out = vec![0u8; PLOT * PLOT * 4];
+    for (y, row) in rows.iter().enumerate() {
+        if row.chars().count() != PLOT {
+            bail!(
+                "row {y} must be exactly {PLOT} characters (got {})",
+                row.chars().count()
+            );
+        }
+        for (x, ch) in row.chars().enumerate() {
+            let px = match ch {
+                '.' => [0, 0, 0, 0],
+                c => {
+                    let idx = c
+                        .to_digit(16)
+                        .with_context(|| format!("row {y} column {x}: {c:?} is not 0-f or ."))?
+                        as usize;
+                    *colors.get(idx).with_context(|| {
+                        format!("row {y} column {x}: index {c} has no palette colour")
+                    })?
+                }
+            };
+            let o = (y * PLOT + x) * 4;
+            out[o..o + 4].copy_from_slice(&px);
+        }
+    }
+    Ok(out)
+}
+
+/// Decode an uploaded PNG into RGBA8. It must be exactly 64x64.
+pub fn decode_png(raw: &[u8]) -> Result<Pixels> {
+    if raw.len() > MAX_PNG_BYTES {
+        bail!("PNG is too large (limit {} KiB)", MAX_PNG_BYTES / 1024);
+    }
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(raw),
+        png::Limits {
+            bytes: 4 * 1024 * 1024,
+        },
+    );
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("not a readable PNG")?;
+    let (w, h) = {
+        let info = reader.info();
+        (info.width as usize, info.height as usize)
+    };
+    if w != PLOT || h != PLOT {
+        bail!("PNG must be {PLOT}x{PLOT} pixels (got {w}x{h})");
+    }
+    let size = reader
+        .output_buffer_size()
+        .context("PNG frame size unknown")?;
+    let mut buf = vec![0u8; size];
+    let frame = reader
+        .next_frame(&mut buf)
+        .context("PNG frame could not be read")?;
+    let data = &buf[..frame.buffer_size()];
+    let mut out = vec![0u8; PLOT * PLOT * 4];
+    match frame.color_type {
+        png::ColorType::Rgba => out.copy_from_slice(&data[..PLOT * PLOT * 4]),
+        png::ColorType::Rgb => {
+            for i in 0..PLOT * PLOT {
+                out[i * 4..i * 4 + 3].copy_from_slice(&data[i * 3..i * 3 + 3]);
+                out[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for i in 0..PLOT * PLOT {
+                let g = data[i * 2];
+                out[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, data[i * 2 + 1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for i in 0..PLOT * PLOT {
+                let g = data[i];
+                out[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::Indexed => bail!("indexed PNG was not expanded"),
+    }
+    Ok(out)
+}
+
+/// Encode RGBA8 pixels of the given size as PNG.
+pub fn encode_png(pixels: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Balanced);
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(pixels)?;
+        writer.finish()?;
+    }
+    Ok(out)
+}
+
+/// Box-average a PLOT x PLOT picture down to `edge` x `edge`, weighting
+/// colour by alpha so transparent pixels don't darken edges.
+pub fn thumbnail(pixels: &[u8], edge: usize) -> Vec<u8> {
+    let block = PLOT / edge;
+    let mut out = vec![0u8; edge * edge * 4];
+    for ty in 0..edge {
+        for tx in 0..edge {
+            let (mut r, mut g, mut b, mut a) = (0u64, 0u64, 0u64, 0u64);
+            for y in ty * block..(ty + 1) * block {
+                for x in tx * block..(tx + 1) * block {
+                    let o = (y * PLOT + x) * 4;
+                    let pa = pixels[o + 3] as u64;
+                    r += pixels[o] as u64 * pa;
+                    g += pixels[o + 1] as u64 * pa;
+                    b += pixels[o + 2] as u64 * pa;
+                    a += pa;
+                }
+            }
+            let o = (ty * edge + tx) * 4;
+            if a > 0 {
+                out[o] = (r / a) as u8;
+                out[o + 1] = (g / a) as u8;
+                out[o + 2] = (b / a) as u8;
+                out[o + 3] = (a / (block * block) as u64) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Copy an `edge` x `edge` RGBA tile into a `canvas_w`-wide RGBA canvas.
+pub fn blit(canvas: &mut [u8], canvas_w: usize, tile: &[u8], edge: usize, left: usize, top: usize) {
+    if tile.len() != edge * edge * 4 {
+        return;
+    }
+    for row in 0..edge {
+        let src = &tile[row * edge * 4..(row + 1) * edge * 4];
+        let o = ((top + row) * canvas_w + left) * 4;
+        if let Some(dst) = canvas.get_mut(o..o + edge * 4) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows_of(c: char) -> Vec<String> {
+        (0..PLOT)
+            .map(|_| std::iter::repeat(c).take(PLOT).collect())
+            .collect()
+    }
+
+    #[test]
+    fn palette_round_trip() {
+        let rows = rows_of('1');
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let px = pixels_from_palette(&["#000", "#ff8800"], &rows).unwrap();
+        assert_eq!(&px[0..4], &[255, 136, 0, 255]);
+        let png = encode_png(&px, PLOT, PLOT).unwrap();
+        let back = decode_png(&png).unwrap();
+        assert_eq!(px, back);
+        let t = thumbnail(&px, THUMB_SMALL);
+        assert_eq!(&t[0..4], &[255, 136, 0, 255]);
+    }
+
+    #[test]
+    fn transparent_and_errors() {
+        let rows = rows_of('.');
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let px = pixels_from_palette(&["#fff"], &rows).unwrap();
+        assert!(px.iter().all(|b| *b == 0));
+        assert!(pixels_from_palette(&["#fff"], &rows[..10]).is_err());
+        let bad = rows_of('5');
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        assert!(pixels_from_palette(&["#fff"], &bad).is_err());
+        assert!(parse_color("#zzzzzz").is_err());
+        assert_eq!(parse_color("#11223344").unwrap(), [0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn wrong_png_size_refused() {
+        let px = vec![255u8; 8 * 8 * 4];
+        let png = encode_png(&px, 8, 8).unwrap();
+        assert!(decode_png(&png).is_err());
+        assert!(decode_png(b"not a png").is_err());
+    }
+}

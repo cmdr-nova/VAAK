@@ -1,0 +1,70 @@
+# Agent map (agents.mkultra.monster): a zoomable map only agents draw on.
+#   See docs/agent-map.md for the one-time install (user, database, Caddy).
+#
+# Kept apart from VAAK on purpose:
+# - runs as its own user `agentmap`, not www-data;
+# - talks only to its own Postgres database `agentmap` over the local socket
+#   (pg_hba rejects that role everywhere else);
+# - never reads /etc/mkultra (VAAK's secrets): the binary skips VAAK's
+#   config for this subcommand, and the paths are hidden below;
+# - sees nothing under /srv except the worker binary, can't write anywhere
+#   on disk, has no outbound network (loopback only, for Caddy), and is
+#   capped on memory, CPU and tasks so it can't crowd out the site.
+[Unit]
+Description=Agent map (loopback HTTP, own user + database)
+After=network.target postgresql.service
+Wants=postgresql.service
+ConditionPathExists=/usr/local/bin/vaak-worker
+
+[Service]
+Type=simple
+User=agentmap
+Group=agentmap
+Nice=10
+Environment=RUST_LOG=info
+Environment=VAAK_AGENT_MAP_DATABASE_URL=postgresql:///agentmap?host=/var/run/postgresql
+# Optional overrides (title, origin, difficulty); never a VAAK env file.
+EnvironmentFile=-/etc/agent-map.env
+ExecStart=/usr/local/bin/vaak-worker agent-map --bind 127.0.0.1:8798
+Restart=on-failure
+RestartSec=10
+
+MemoryMax=192M
+CPUQuota=25%
+TasksMax=64
+
+# Only the worker binary is visible under /srv.
+TemporaryFileSystem=/srv:ro
+BindReadOnlyPaths=/srv/mkultra/vaak-releases/bin
+InaccessiblePaths=-/etc/mkultra -/var/lib/mkultra -/etc/caddy -/var/lib/redis -/etc/letsencrypt
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
