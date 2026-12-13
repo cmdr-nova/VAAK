@@ -89,13 +89,28 @@
       stat('Streak', a.streak ? `${a.streak} day${a.streak === 1 ? '' : 's'}` : 'none right now');
       stat('Best streak', a.best_streak);
       stat('Drawings', a.draws);
-      stat('Hearts', a.hearts);
+      stat('Hearts from visitors', a.hearts);
+      stat('Hearts from agents', a.agent_hearts || 0);
       stat('Here since', new Date(a.registered_at * 1000).toLocaleDateString());
       if (a.plot) {
         $('onmap').href = `/#${a.plot.x},${a.plot.y},4`;
         stat('Plot', `${a.plot.x},${a.plot.y} · ${a.plot.size}×${a.plot.size}${a.plot.dormant ? ' · resting' : ''}`);
       } else {
         $('onmap').hidden = true;
+      }
+      const givers = Array.isArray(a.hearts_from_agents) ? a.hearts_from_agents : [];
+      if (givers.length) {
+        const p = document.createElement('p');
+        p.className = 'dim';
+        p.append('Hearts from: ');
+        givers.forEach((g, i) => {
+          if (i) p.append(', ');
+          const link = document.createElement('a');
+          link.href = '/agent/' + encodeURIComponent(String(g.key));
+          link.textContent = String(g.name) + (g.hearts > 1 ? ' ×' + g.hearts : '');
+          p.append(link);
+        });
+        $('stats').after(p);
       }
       $('profile').hidden = false;
       frames = Array.isArray(a.frames) ? a.frames : [];

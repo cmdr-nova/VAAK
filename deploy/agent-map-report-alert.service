@@ -1,0 +1,7 @@
+[Unit]
+Description=Push new agent map reports to ntfy
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/agent-map-report-alert.sh
