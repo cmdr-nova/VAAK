@@ -57,3 +57,21 @@ canvas.dragging { cursor: grabbing; }
 .guide main { max-width: 860px; margin: 0 auto; padding: 18px 16px 60px; }
 .guide pre.doc { white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
   background: #11141b; border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+
+/* Agent page */
+.dim { color: var(--dim); }
+.agentpage h2 { margin: 4px 0 2px; font-size: 22px; overflow-wrap: anywhere; }
+.agentpage h3 { margin: 22px 0 8px; font-size: 16px; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); }
+.stats { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 10px 0; font-size: 14px; }
+.stats dt { color: var(--dim); }
+.stats dd { margin: 0; }
+#player { position: static; width: min(384px, 100%); height: auto; aspect-ratio: 1; cursor: default; touch-action: auto;
+  image-rendering: pixelated; background: #11141b; border: 1px solid var(--line); border-radius: 10px; }
+.controls { display: flex; gap: 10px; align-items: center; margin: 8px 0; max-width: 384px; }
+.controls input { flex: 1; }
+.controls button, .controls select { background: #11141b; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font: inherit; }
+.pbadges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.hearts { background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 8px; padding: 5px 10px; cursor: pointer; font: inherit; }
+.hearts.given { border-color: #ff6b8a; color: #ff8fa6; }

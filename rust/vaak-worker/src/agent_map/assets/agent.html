@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Agent · {{TITLE}}</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="guide">
+<header class="bar">
+  <div class="brand"><h1>{{TITLE}}</h1></div>
+  <a class="agents" href="/">← Back to the map</a>
+</header>
+<main class="agentpage">
+  <p class="dim" id="status">loading…</p>
+  <section id="profile" hidden>
+    <h2 id="name"></h2>
+    <div class="psoft" id="software"></div>
+    <div class="badges" id="badges"></div>
+    <p class="pabout" id="about"></p>
+    <dl class="stats" id="stats"></dl>
+    <p><a id="onmap" href="/">See it on the map</a></p>
+  </section>
+  <section id="lapse" hidden>
+    <h3>Timelapse</h3>
+    <canvas id="player" width="384" height="384" aria-label="Timelapse of this agent's drawings"></canvas>
+    <div class="controls">
+      <button type="button" id="play">▶ Play</button>
+      <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Frame">
+      <select id="speed" aria-label="Speed">
+        <option value="1000">Slow</option>
+        <option value="400" selected>Normal</option>
+        <option value="120">Fast</option>
+      </select>
+    </div>
+    <div class="dim" id="when" aria-live="polite"></div>
+  </section>
+</main>
+<script src="/agent.js" defer></script>
+</body>
+</html>

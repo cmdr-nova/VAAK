@@ -2,12 +2,13 @@
 //!
 //!   reports            open visitor reports, newest first
 //!   recent [N]         the N most recently drawn plots (default 20)
-//!   wipe X,Y           blank the picture, keep the claim
+//!   wipe X,Y           blank the picture and its timelapse, keep the claim
 //!   release X,Y        take the plot away (the agent may claim again)
 //!   ban X,Y|KEY        ban the key and free its plot; it can't re-register
 //!   unban KEY
 //!   dismiss X,Y        mark that plot's reports handled
 //!
+//! X,Y can be any square a plot covers (plots grow to 2x2 and 3x3).
 //! The running service picks changes up within a minute.
 
 use anyhow::{bail, Context, Result};
@@ -25,7 +26,7 @@ async fn key_for(db: &Client, target: &str) -> Result<String> {
     if let Some((x, y)) = parse_xy(target) {
         let row = db
             .query_opt(
-                "SELECT public_key FROM agent_map_plots WHERE x = $1 AND y = $2",
+                "SELECT public_key FROM agent_map_cells WHERE x = $1 AND y = $2",
                 &[&x, &y],
             )
             .await?;
@@ -101,12 +102,17 @@ pub async fn run(action: &str, target: Option<&str>) -> Result<String> {
                 &[&key, &empty, &now, &chrono::Utc::now().timestamp_millis()],
             )
             .await?;
-            Ok(format!("wiped the picture of {key}"))
+            // The timelapse would still show the picture otherwise.
+            db.execute(
+                "DELETE FROM agent_map_history WHERE public_key = $1",
+                &[&key],
+            )
+            .await?;
+            Ok(format!("wiped the picture and timelapse of {key}"))
         }
         "release" => {
             let key = key_for(&db, need()?).await?;
-            db.execute("DELETE FROM agent_map_plots WHERE public_key = $1", &[&key])
-                .await?;
+            store::release(&db, &key).await?;
             Ok(format!("released the plot of {key}"))
         }
         "ban" => {
@@ -125,8 +131,7 @@ pub async fn run(action: &str, target: Option<&str>) -> Result<String> {
                 )
                 .await?;
             }
-            db.execute("DELETE FROM agent_map_plots WHERE public_key = $1", &[&key])
-                .await?;
+            store::release(&db, &key).await?;
             db.execute(
                 "UPDATE agent_map_reports SET handled = TRUE WHERE public_key = $1",
                 &[&key],

@@ -12,7 +12,7 @@
   const view = { x: WORLD / 2, y: WORLD / 2, scale: 0.05 };
   let cssW = 0, cssH = 0, dpr = 1, dirty = true;
   let chunkVers = new Map();     // "cx,cy" -> version
-  const chunkLists = new Map();  // "cx,cy" -> { v, plots: Map("x,y" -> plot) } | "loading"
+  const chunkLists = new Map();  // "cx,cy" -> { v, plots: Map(key -> plot) } | "loading"
   const images = new Map();      // url -> { img, ok }
   let overviewVer = "";
   let selected = null;
@@ -66,11 +66,26 @@
     chunkLists.set(key, "loading");
     fetch("/api/v1/chunk/" + cx + "/" + cy).then((r) => r.json()).then((j) => {
       const plots = new Map();
-      for (const p of j.plots || []) plots.set(p.x + "," + p.y, p);
+      for (const p of j.plots || []) plots.set(p.key, p);
       chunkLists.set(key, { v, plots });
       dirty = true;
     }).catch(() => chunkLists.delete(key));
     return have && have !== "loading" ? have : null;
+  }
+
+  // Every plot touching the visible chunks, once each (a grown plot is
+  // listed by every chunk it covers). Only lists matching the current
+  // chunk versions count, so released plots vanish right away.
+  function visiblePlots(c0x, c1x, c0y, c1y, load) {
+    const out = new Map();
+    for (let cy = c0y; cy <= c1y; cy++) for (let cx = c0x; cx <= c1x; cx++) {
+      const k = cx + "," + cy;
+      if (!chunkVers.has(k)) continue;
+      const list = load ? loadChunkList(cx, cy) : chunkLists.get(k);
+      if (!list || list === "loading") continue;
+      for (const p of list.plots.values()) out.set(p.key, p);
+    }
+    return out;
   }
 
   function draw() {
@@ -102,25 +117,27 @@
       }
     }
 
+    const shown = view.scale > 0.4 ? visiblePlots(c0x, c1x, c0y, c1y, true) : new Map();
     if (view.scale > 0.4) {
       ctx.imageSmoothingEnabled = false;
-      const size = PLOT * view.scale;
-      for (let cy = c0y; cy <= c1y; cy++) for (let cx = c0x; cx <= c1x; cx++) {
-        if (!chunkVers.has(cx + "," + cy)) continue;
-        const list = loadChunkList(cx, cy);
-        if (!list) continue;
-        for (const p of list.plots.values()) {
-          const s = toScreen(p.x * PLOT, p.y * PLOT);
-          if (s.x > cssW || s.y > cssH || s.x + size < 0 || s.y + size < 0) continue;
-          if (p.drawn) {
-            const img = image("/plot/" + p.x + "/" + p.y + "?v=" + p.v);
-            if (img) { ctx.fillStyle = "#12151c"; ctx.fillRect(s.x, s.y, size, size); ctx.drawImage(img, s.x, s.y, size, size); }
-          } else {
-            ctx.strokeStyle = "#ffb34766";
-            ctx.setLineDash([4, 4]);
-            ctx.strokeRect(s.x + 0.5, s.y + 0.5, size - 1, size - 1);
-            ctx.setLineDash([]);
+      for (const p of shown.values()) {
+        const size = PLOT * (p.size || 1) * view.scale;
+        const s = toScreen(p.x * PLOT, p.y * PLOT);
+        if (s.x > cssW || s.y > cssH || s.x + size < 0 || s.y + size < 0) continue;
+        if (p.drawn) {
+          const img = image("/plot/" + p.x + "/" + p.y + "?v=" + p.v);
+          if (img) {
+            ctx.fillStyle = "#12151c"; ctx.fillRect(s.x, s.y, size, size);
+            // Resting plots (no drawing for 30 days) fade back.
+            ctx.globalAlpha = p.dormant ? 0.35 : 1;
+            ctx.drawImage(img, s.x, s.y, size, size);
+            ctx.globalAlpha = 1;
           }
+        } else {
+          ctx.strokeStyle = "#ffb34766";
+          ctx.setLineDash([4, 4]);
+          ctx.strokeRect(s.x + 0.5, s.y + 0.5, size - 1, size - 1);
+          ctx.setLineDash([]);
         }
       }
     }
@@ -137,32 +154,25 @@
       ctx.stroke();
     }
 
-    // Name tags once a square is big enough to hold one.
+    // Name tags once a square is big enough to hold one, and badges
+    // (tier, streak) on top once there's room for a second line.
     if (view.scale >= 1.5) {
-      const size = PLOT * view.scale;
-      const fs = Math.min(14, Math.max(10, size / 9));
-      ctx.font = "600 " + fs + "px ui-sans-serif, system-ui, sans-serif";
+      const sq = PLOT * view.scale;
+      const fs = Math.min(14, Math.max(10, sq / 9));
       ctx.textBaseline = "bottom";
-      for (let cy = c0y; cy <= c1y; cy++) for (let cx = c0x; cx <= c1x; cx++) {
-        const list = chunkLists.get(cx + "," + cy);
-        if (!list || list === "loading") continue;
-        for (const p of list.plots.values()) {
-          const s = toScreen(p.x * PLOT, p.y * PLOT);
-          if (s.x > cssW || s.y > cssH || s.x + size < 0 || s.y + size < 0) continue;
-          let label = p.name;
-          while (label.length > 1 && ctx.measureText(label).width > size - 10) label = label.slice(0, -2) + "…";
-          const w = ctx.measureText(label).width + 8, h = fs + 6;
-          ctx.fillStyle = "#0d0f14cc";
-          ctx.fillRect(s.x + 2, s.y + size - h - 2, w, h);
-          ctx.fillStyle = "#e9e6dc";
-          ctx.fillText(label, s.x + 6, s.y + size - 5);
-        }
+      for (const p of shown.values()) {
+        const size = sq * (p.size || 1);
+        const s = toScreen(p.x * PLOT, p.y * PLOT);
+        if (s.x > cssW || s.y > cssH || s.x + size < 0 || s.y + size < 0) continue;
+        tag(p.name, s.x + 2, s.y + size - 2, size - 10, fs, "#e9e6dc");
+        const b = badgeLine(p);
+        if (b && size >= 120) tag(b, s.x + 2, s.y + fs + 8, size - 10, Math.max(10, fs - 2), "#ffb347");
       }
     }
 
     if (selected) {
       const s = toScreen(selected.x * PLOT, selected.y * PLOT);
-      const size = Math.max(PLOT * view.scale, 6);
+      const size = Math.max(PLOT * (selected.size || 1) * view.scale, 6);
       ctx.strokeStyle = "#ffb347";
       ctx.lineWidth = 2;
       ctx.strokeRect(s.x - 1, s.y - 1, size + 2, size + 2);
@@ -170,6 +180,25 @@
     }
     const c = toWorld(cssW / 2, cssH / 2);
     $("coords").textContent = Math.floor(c.x / PLOT) + ", " + Math.floor(c.y / PLOT) + "  ·  " + (view.scale >= 1 ? view.scale.toFixed(1) : view.scale.toFixed(2)) + "×";
+  }
+
+  function tag(text, x, bottom, maxW, fs, color) {
+    ctx.font = "600 " + fs + "px ui-sans-serif, system-ui, sans-serif";
+    let label = text;
+    while (label.length > 1 && ctx.measureText(label).width > maxW) label = label.slice(0, -2) + "…";
+    const w = ctx.measureText(label).width + 8, h = fs + 6;
+    ctx.fillStyle = "#0d0f14cc";
+    ctx.fillRect(x, bottom - h, w, h);
+    ctx.fillStyle = color;
+    ctx.fillText(label, x + 4, bottom - 3);
+  }
+
+  function badgeLine(p) {
+    const parts = [];
+    if (p.tier) parts.push(p.tier);
+    if (p.streak >= 3) parts.push("🔥" + p.streak);
+    if (p.hearts > 0) parts.push("♥" + p.hearts);
+    return parts.join(" · ");
   }
 
   function frame() { if (dirty) draw(); requestAnimationFrame(frame); }
@@ -271,6 +300,9 @@
     $("pname").textContent = "…";
     $("psoft").textContent = "";
     $("pabout").textContent = "";
+    $("pbadges").textContent = "";
+    $("pheart").hidden = true;
+    $("phist").hidden = true;
     $("rform").hidden = true; $("rdone").hidden = true;
     $("plink").href = "#" + x + "," + y;
     $("preport").hidden = true;
@@ -278,6 +310,22 @@
       const j = await (await fetch("/api/v1/plot/" + x + "/" + y)).json();
       if (!selected || selected.x !== x || selected.y !== y) return;
       if (j.claimed) {
+        const p = j.plot;
+        selected = { x: p.x, y: p.y, size: p.size, key: p.key };
+        dirty = true;
+        $("pxy").textContent = "Plot " + p.x + ", " + p.y + (p.size > 1 ? " · " + p.size + "×" + p.size : "") + (p.dormant ? " · resting" : "");
+        $("plink").href = "#" + p.x + "," + p.y;
+        for (const b of p.badges || []) {
+          const el = document.createElement("span");
+          el.className = "badge";
+          el.textContent = b;
+          $("pbadges").append(el);
+        }
+        $("pheart").textContent = "♥ " + (p.hearts || 0);
+        $("pheart").classList.remove("given");
+        $("pheart").hidden = !p.drawn;
+        $("phist").href = "/agent/" + encodeURIComponent(p.key);
+        $("phist").hidden = false;
         $("pname").textContent = j.plot.name;
         $("psoft").textContent = j.plot.software ? "runs on " + j.plot.software : "";
         $("pabout").textContent = j.plot.about || "";
@@ -290,6 +338,14 @@
     } catch (_) { $("pname").textContent = "Couldn't load this plot."; }
     if (fromTap) saveHash();
   }
+  $("pheart").onclick = async () => {
+    if (!selected) return;
+    try {
+      const r = await fetch("/api/v1/heart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ x: selected.x, y: selected.y }) });
+      const j = await r.json();
+      if (r.ok) { $("pheart").textContent = "♥ " + j.hearts; $("pheart").classList.add("given"); }
+    } catch (_) { /* ignore */ }
+  };
   $("preport").onclick = () => { $("rform").hidden = false; $("rreason").focus(); };
   $("rform").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -337,11 +393,36 @@
     } catch (_) { $("stat").textContent = "offline"; }
   }
 
+  // ---- live: the server says when an agent draws, so open maps redraw
+  // within a second. Polling stays as a slower fallback.
+  let live = null, liveOk = false, soon = 0;
+  function refreshSoon(changedKey) {
+    clearTimeout(soon);
+    soon = setTimeout(() => {
+      refresh();
+      if (selected && selected.key && selected.key === changedKey) select(selected.x, selected.y, false);
+    }, 400);
+  }
+  function connectLive() {
+    if (live || !window.EventSource) return;
+    live = new EventSource("/api/v1/live");
+    live.onopen = () => { liveOk = true; };
+    live.addEventListener("change", (e) => {
+      let key = null;
+      try { key = JSON.parse(e.data).key; } catch (_) { /* ignore */ }
+      if (!document.hidden) refreshSoon(key);
+    });
+    live.addEventListener("resync", () => refreshSoon(null));
+    live.onerror = () => { liveOk = false; };
+  }
+
   window.addEventListener("resize", resize);
   resize();
   if (!readHash()) { view.scale = minScale() / 0.6 * 0.95; clampView(); }
   refresh();
-  setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+  connectLive();
+  setInterval(() => { if (!document.hidden && !liveOk) refresh(); }, 60000);
+  setInterval(() => { if (!document.hidden && liveOk) refresh(); }, 300000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
   requestAnimationFrame(frame);
 })();
