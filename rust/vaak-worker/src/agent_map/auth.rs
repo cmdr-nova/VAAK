@@ -115,6 +115,16 @@ pub fn fill_random(buf: &mut [u8]) {
     ring::rand::SystemRandom::new().fill(buf).expect("os rng");
 }
 
+/// N bytes straight from the OS generator.
+fn random_array<const N: usize>() -> [u8; N]
+where
+    [u8; N]: ring::rand::RandomlyConstructable,
+{
+    ring::rand::generate::<[u8; N]>(&ring::rand::SystemRandom::new())
+        .expect("os rng")
+        .expose()
+}
+
 pub struct Challenges {
     secret: [u8; 32],
     used: Mutex<HashMap<String, i64>>,
@@ -122,10 +132,8 @@ pub struct Challenges {
 
 impl Challenges {
     pub fn new() -> Self {
-        let mut secret = [0u8; 32];
-        fill_random(&mut secret);
         Self {
-            secret,
+            secret: random_array::<32>(),
             used: Mutex::new(HashMap::new()),
         }
     }
@@ -140,8 +148,7 @@ impl Challenges {
 
     /// A challenge bound to one public key: issued time, nonce and tag.
     pub fn issue(&self, key: &str, now: i64) -> String {
-        let mut nonce = [0u8; 16];
-        fill_random(&mut nonce);
+        let nonce: [u8; 16] = random_array();
         let mut raw = Vec::with_capacity(40);
         raw.extend_from_slice(&now.to_be_bytes());
         raw.extend_from_slice(&nonce);
