@@ -604,15 +604,45 @@ function ap_masto_timeline_page_cache_key(string $path, int $limit, string $maxI
     ], JSON_UNESCAPED_SLASHES) ?: '');
 }
 
-/** @return list<array<string,mixed>>|null */
+/**
+ * The stored page exactly as it was sent: the JSON body plus the first and
+ * last status ids for the Link header. The body is never decoded and
+ * re-encoded: a PHP array round trip turns empty JSON objects such as media
+ * `"meta":{}` into `[]`, which Ice Cubes cannot decode, so a repeated page
+ * failed with Retry.
+ *
+ * @return array{body:string,first:string,last:string}|null
+ */
 function ap_masto_timeline_page_cache_get(string $key): ?array
 {
     $env = function_exists('ap_redis_json_get') ? ap_redis_json_get($key) : null;
-    if (!is_array($env) || !is_string($env['body'] ?? null)) {
+    if (!is_array($env) || !is_string($env['body'] ?? null) || ($env['v'] ?? 0) !== 2) {
         return null;
     }
-    $statuses = json_decode($env['body'], true);
-    return is_array($statuses) && array_is_list($statuses) ? $statuses : null;
+    $body = $env['body'];
+    if ($body === '' || $body[0] !== '[') {
+        return null;
+    }
+    return ['body' => $body, 'first' => (string) ($env['first'] ?? ''), 'last' => (string) ($env['last'] ?? '')];
+}
+
+/** @param array{body:string,first:string,last:string} $page */
+function ap_masto_timeline_page_send(array $page, string $path, int $limit, array $extraQuery): void
+{
+    http_response_code(200);
+    header('Content-Type: application/json; charset=utf-8');
+    if ($path === '/api/v1/timelines/home') {
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+        header('Pragma: no-cache');
+        header('Expires: 0');
+    }
+    header('X-VAAK-TL-Cache: page');
+    $ids = $page['first'] !== '' ? [['id' => $page['first']], ['id' => $page['last']]] : [];
+    $link = ap_masto_timeline_link($ids, $path, $limit, $extraQuery);
+    if ($link !== '') {
+        header('Link: ' . $link);
+    }
+    echo $page['body'];
 }
 
 /**
@@ -640,9 +670,19 @@ function ap_masto_timeline_page_respond(string $path, int $limit, ?string $maxId
     } elseif ($cached === null) {
         try {
             $statuses = $build();
-            $json = json_encode($statuses, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-            if (is_string($json) && $json !== '') {
-                ap_redis_json_set($key, ['created_at' => time(), 'body' => $json], $secs);
+            // Store what ap_masto_json would send (it adds the viewer's poll
+            // votes); the cache is per owner.
+            $sent = function_exists('ap_masto_attach_remote_polls') ? ap_masto_attach_remote_polls($statuses) : $statuses;
+            $json = json_encode($sent, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            if (is_string($json) && $json !== '' && is_array($sent)) {
+                $sent = array_values($sent);
+                ap_redis_json_set($key, [
+                    'v' => 2,
+                    'created_at' => time(),
+                    'body' => $json,
+                    'first' => (string) ($sent[0]['id'] ?? ''),
+                    'last' => (string) ($sent[count($sent) - 1]['id'] ?? ''),
+                ], $secs);
             }
         } finally {
             if (function_exists('ap_redis_unlock')) {
@@ -653,8 +693,7 @@ function ap_masto_timeline_page_respond(string $path, int $limit, ?string $maxId
         return;
     }
     if (is_array($cached)) {
-        header('X-VAAK-TL-Cache: page');
-        ap_masto_json_timeline($cached, $path, $limit, $extraQuery);
+        ap_masto_timeline_page_send($cached, $path, $limit, $extraQuery);
         return;
     }
     // Waited out without a result: build it here.
