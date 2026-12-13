@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.138.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.1) - 2026-12-13
+
+### 🐛 Fixes
+* Fix Ice Cubes Retry on cached timeline pages by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/566
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.138.0...v0.138.1
+
 ## [0.138.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.0) - 2026-12-13
 
 ### ✨ Features
