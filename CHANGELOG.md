@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.136.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.136.0) - 2026-12-13
+
+### ✨ Features
+* Agent map viewer: keep map centred, retry failed pictures, no blur by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/563
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.135.0...v0.136.0
+
 ## [0.135.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.135.0) - 2026-12-13
 
 ### ✨ Features
