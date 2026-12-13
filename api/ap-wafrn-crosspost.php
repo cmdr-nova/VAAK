@@ -927,6 +927,137 @@ function ap_wafrn_mark_missing_table(Throwable $e): void
  */
 function ap_wafrn_twin_mention_ids(int $ownerUserId, array $ids): array
 {
+    $out = ap_wafrn_twin_mention_ids_wafrn($ownerUserId, $ids);
+    $rest = array_values(array_filter(array_map('intval', $ids), static fn(int $id): bool => !isset($out[$id])));
+    foreach (ap_bridgy_twin_mention_ids($ownerUserId, $rest) as $id => $_) {
+        $out[$id] = true;
+    }
+
+    return $out;
+}
+
+/**
+ * Bridgy Fed copies of fediverse mentions (Rust: wafrn_crosspost::bridgy_twin_mention_ids).
+ * A fediverse account bridged to Bluesky is user.host.ap.brid.gy there, and
+ * when it mentions the owner Bridgy also mentions the owner's Bluesky account,
+ * so one reply arrives twice. The fediverse copy stays: a Bluesky mention row
+ * is a twin when its author is user.host.ap.brid.gy, an actor on host with that
+ * Bridgy handle sent the owner a fediverse mention within an hour, and the
+ * texts match once mentions and links are removed.
+ *
+ * @param list<int> $ids mentions.id values
+ * @return array<int,true>
+ */
+function ap_bridgy_twin_mention_ids(int $ownerUserId, array $ids): array
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn(int $id): bool => $id > 0)));
+    if ($ownerUserId < 1 || $ids === [] || !function_exists('ap_db')) {
+        return [];
+    }
+    $out = [];
+    $window = 3600;
+    try {
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $st = ap_db()->prepare(
+            "SELECT id, actor_id, content, created_at FROM mentions
+             WHERE owner_user_id = ? AND id IN ($ph) AND deleted_at IS NULL
+               AND activity_id LIKE 'at://%'
+               AND lower(COALESCE(actor_id, '')) LIKE '%.ap.brid.gy'
+               AND COALESCE(activity_type, '') IN ('Create', 'Quote')"
+        );
+        $st->execute(array_merge([$ownerUserId], $ids));
+        foreach ($st->fetchAll() ?: [] as $row) {
+            $handle = ap_bridgy_handle_of_bsky_actor((string) ($row['actor_id'] ?? ''));
+            $host = $handle !== '' ? ap_bridgy_handle_host($handle) : '';
+            $ts = strtotime((string) ($row['created_at'] ?? '')) ?: 0;
+            $text = ap_wafrn_twin_text((string) ($row['content'] ?? ''));
+            if ($host === '' || $ts <= 0 || $text === '') {
+                continue;
+            }
+            $pattern = 'https://' . addcslashes($host, '\\%_') . '/%';
+            $fst = ap_db()->prepare(
+                "SELECT m.actor_id, ra.username, m.content, m.created_at
+                 FROM mentions m
+                 LEFT JOIN remote_actors ra ON ra.actor_id = m.actor_id
+                 WHERE m.owner_user_id = ? AND m.deleted_at IS NULL
+                   AND lower(m.actor_id) LIKE ?
+                   AND m.created_at >= ? AND m.created_at <= ?
+                   AND COALESCE(m.activity_id, '') NOT LIKE 'at://%'
+                 ORDER BY m.id DESC LIMIT 32"
+            );
+            $fst->execute([$ownerUserId, $pattern, gmdate('Y-m-d\TH:i:s', $ts - $window), gmdate('Y-m-d\TH:i:s', $ts + $window) . '~']);
+            foreach ($fst->fetchAll() ?: [] as $fedi) {
+                $fediTs = strtotime((string) ($fedi['created_at'] ?? '')) ?: 0;
+                if ($fediTs > 0 && abs($fediTs - $ts) <= $window
+                    && ap_bridgy_handle_for_fedi_actor((string) ($fedi['actor_id'] ?? ''), (string) ($fedi['username'] ?? '')) === $handle
+                    && ap_wafrn_twin_texts_match($text, ap_wafrn_twin_text((string) ($fedi['content'] ?? '')))) {
+                    $out[(int) $row['id']] = true;
+                    break;
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-wafrn] bridgy twin mention check: ' . $e->getMessage());
+    }
+
+    return $out;
+}
+
+/** user.host.ap.brid.gy (lowercased) from a Bluesky actor URL or handle, or ''. */
+function ap_bridgy_handle_of_bsky_actor(string $actor): string
+{
+    $actor = rtrim(trim($actor), '/');
+    if (stripos($actor, 'https://bsky.app/profile/') === 0) {
+        $actor = substr($actor, 25);
+    }
+    $handle = strtolower(ltrim($actor, '@'));
+    if (!str_ends_with($handle, '.ap.brid.gy') || strpbrk($handle, "/?#@ ") !== false) {
+        return '';
+    }
+    $inner = substr($handle, 0, -strlen('.ap.brid.gy'));
+
+    return str_contains($inner, '.') ? $handle : '';
+}
+
+/** The fediverse host inside a Bridgy handle: user.host.ap.brid.gy -> host. */
+function ap_bridgy_handle_host(string $handle): string
+{
+    if (!str_ends_with($handle, '.ap.brid.gy')) {
+        return '';
+    }
+    $inner = substr($handle, 0, -strlen('.ap.brid.gy'));
+    $dot = strpos($inner, '.');
+
+    return $dot === false ? '' : substr($inner, $dot + 1);
+}
+
+/** The Bridgy Fed Bluesky handle of a fediverse actor (username with _ as -, host, .ap.brid.gy), or ''. */
+function ap_bridgy_handle_for_fedi_actor(string $actor, string $cachedUsername = ''): string
+{
+    $actor = rtrim(trim($actor), '/');
+    if (!preg_match('~^https://([^/?#]+)(?:/([^?#]*))?$~i', $actor, $m)) {
+        return '';
+    }
+    $host = strtolower($m[1]);
+    if (str_ends_with($host, 'brid.gy')) {
+        return '';
+    }
+    $path = (string) ($m[2] ?? '');
+    $user = ltrim(trim($cachedUsername), '@');
+    if ($user === '' && preg_match('~^(?:users/|@)([^/]+)$~', $path, $pm)) {
+        $user = rawurldecode($pm[1]);
+    }
+    $user = explode('@', $user)[0];
+    if ($user === '' || !preg_match('/^[A-Za-z0-9_.\-]+$/', $user)) {
+        return '';
+    }
+
+    return strtolower(str_replace('_', '-', $user)) . '.' . $host . '.ap.brid.gy';
+}
+
+/** Wafrn half of ap_wafrn_twin_mention_ids (fediverseId link or learned DID link + same text). */
+function ap_wafrn_twin_mention_ids_wafrn(int $ownerUserId, array $ids): array
+{
     $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn(int $id): bool => $id > 0)));
     if ($ownerUserId < 1 || $ids === [] || !function_exists('ap_db')) {
         return [];

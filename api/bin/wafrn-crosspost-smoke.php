@@ -107,6 +107,17 @@ $check(!str_contains($admin, 'ap_wafrn_filter_timeline_items($notif'), 'notifica
 $bsky = (string) file_get_contents($api . '/ap-bsky.php');
 $check(!str_contains($bsky, 'wafrn_bsky_actors'), 'Bluesky notification ingestion is unchanged');
 
+// Bridgy Fed twins: josh@hactivedirectory.com and josh.hactivedirectory.com.ap.brid.gy.
+$check(ap_bridgy_handle_of_bsky_actor('https://bsky.app/profile/josh.hactivedirectory.com.ap.brid.gy') === 'josh.hactivedirectory.com.ap.brid.gy', 'Bridgy handle from a Bluesky mention actor');
+$check(ap_bridgy_handle_of_bsky_actor('https://bsky.app/profile/alice.bsky.social') === '', 'ordinary Bluesky handle is not a Bridgy twin');
+$check(ap_bridgy_handle_host('josh.hactivedirectory.com.ap.brid.gy') === 'hactivedirectory.com', 'host inside a Bridgy handle');
+$check(ap_bridgy_handle_for_fedi_actor('https://hactivedirectory.com/users/josh') === 'josh.hactivedirectory.com.ap.brid.gy', 'Bridgy handle of a fediverse actor');
+$check(ap_bridgy_handle_for_fedi_actor('https://Social.Example/@Chaotic_Evil') === 'chaotic-evil.social.example.ap.brid.gy', 'Bridgy turns underscores into hyphens');
+$check(ap_bridgy_handle_for_fedi_actor('https://misskey.example/users/9abc12345', 'kit') === 'kit.misskey.example.ap.brid.gy', 'cached username wins over an id path');
+$check(ap_bridgy_handle_for_fedi_actor('https://bsky.brid.gy/ap/did:plc:x') === '', 'Bridgy actors themselves are skipped');
+$check(ap_wafrn_twin_text('<p><a href="https://mkultra.monster/users/cmdr_nova">@<span>cmdr_nova</span></a> <a href="https://x.example/@chaotic_evil">@chaotic_evil</a> Love Anna Faris.</p>')
+    === ap_wafrn_twin_text('@cmdr-nova.mkultra.monster @chaotic-evil.x.example.ap.brid.gy Love Anna Faris.'), 'Bridgy copy text matches the fediverse note');
+
 if ($failures !== []) {
     fwrite(STDERR, "wafrn-crosspost-smoke failed\n- " . implode("\n- ", $failures) . "\n");
     exit(1);
