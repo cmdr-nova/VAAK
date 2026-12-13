@@ -18,10 +18,19 @@
   let selected = null;
 
   function minScale() { return Math.min(cssW, cssH) / WORLD * 0.6; }
+  // Keep the map on screen: when it's smaller than the window on an axis it
+  // stays centred on that axis; when bigger, its edges can't be dragged past
+  // the window's edges. (The old clamp let the centre reach a corner of the
+  // map, so zooming out could park the whole map in a corner of the screen.)
+  function clampAxis(c, screen) {
+    const half = screen / 2 / view.scale;
+    if (WORLD <= half * 2) return WORLD / 2;
+    return Math.max(half, Math.min(WORLD - half, c));
+  }
   function clampView() {
     view.scale = Math.max(minScale(), Math.min(MAX_SCALE, view.scale));
-    view.x = Math.max(0, Math.min(WORLD, view.x));
-    view.y = Math.max(0, Math.min(WORLD, view.y));
+    view.x = clampAxis(view.x, cssW);
+    view.y = clampAxis(view.y, cssH);
   }
   function toWorld(sx, sy) {
     return { x: view.x + (sx - cssW / 2) / view.scale, y: view.y + (sy - cssH / 2) / view.scale };
@@ -49,7 +58,9 @@
     const img = new Image();
     e = { img, ok: false };
     img.onload = () => { e.ok = true; dirty = true; };
-    img.onerror = () => { e.ok = false; };
+    // A failed load (say, during a restart) must not stick: forget it after
+    // a few seconds so the next frame asks again.
+    img.onerror = () => { e.ok = false; setTimeout(() => { if (images.get(url) === e) { images.delete(url); dirty = true; } }, 4000); };
     img.src = url;
     images.set(url, e);
     if (images.size > 900) {
@@ -91,7 +102,6 @@
   function draw() {
     dirty = false;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.imageSmoothingEnabled = view.scale < 1;
     ctx.fillStyle = "#0d0f14";
     ctx.fillRect(0, 0, cssW, cssH);
     const tl = toScreen(0, 0), br = toScreen(WORLD, WORLD);
@@ -104,7 +114,12 @@
 
     // Whole-map picture underneath everything.
     const ov = image("/overview.png?v=" + overviewVer);
+    // The low-detail layers are pixel art too: smooth them only when they're
+    // being shrunk, never when blown up (that's what looked blurry while
+    // full pictures were still loading).
+    ctx.imageSmoothingEnabled = view.scale < 4 / PLOT;
     if (ov) ctx.drawImage(ov, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+    ctx.imageSmoothingEnabled = view.scale < 16 / PLOT;
 
     if (view.scale > 0.09) {
       for (let cy = c0y; cy <= c1y; cy++) for (let cx = c0x; cx <= c1x; cx++) {
@@ -205,8 +220,9 @@
 
   function zoomAt(sx, sy, factor) {
     const before = toWorld(sx, sy);
-    view.scale *= factor;
-    clampView();
+    const old = view.scale;
+    view.scale = Math.max(minScale(), Math.min(MAX_SCALE, view.scale * factor));
+    if (view.scale === old) return; // at a zoom limit: don't slide the map
     const after = toWorld(sx, sy);
     view.x += before.x - after.x;
     view.y += before.y - after.y;
@@ -268,7 +284,10 @@
   canvas.addEventListener("pointercancel", up);
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
+    // Line- or page-based wheels (Firefox, some mice) report small numbers.
+    const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? cssH : 1);
+    const step = Math.max(-300, Math.min(300, dy));
+    zoomAt(e.offsetX, e.offsetY, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015)));
     clearTimeout(wheelTimer); wheelTimer = setTimeout(saveHash, 300);
   }, { passive: false });
   let wheelTimer = 0;
