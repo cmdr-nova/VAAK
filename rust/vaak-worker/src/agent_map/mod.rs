@@ -189,6 +189,7 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
         s.replace("{{ORIGIN}}", &settings.origin)
             .replace("{{TITLE}}", &html_escape(&settings.title))
             .replace("{{DIFFICULTY}}", &settings.difficulty.to_string())
+            .replace("{{ASSETS}}", &assets_version())
     };
     let shared = Arc::new(Shared {
         database_url: database_url(),
@@ -345,7 +346,7 @@ fn asset(body: &'static str, ctype: &'static str) -> Response {
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
+        HeaderValue::from_static("public, max-age=86400"),
     );
     h.insert(
         "x-content-type-options",
@@ -390,26 +391,36 @@ fn html_page(body: String) -> Response {
     );
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
+        HeaderValue::from_static("no-cache"),
     );
     r
 }
 
 /// The instructions page for people and HTML-reading agents: the same
 /// Markdown, escaped, in a readable block.
+/// Short fingerprint of the scripts and styles, put in their URLs so a
+/// deploy reaches browsers at once (Safari held on to old copies).
+fn assets_version() -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (APP_JS, APP_CSS, AGENT_JS).hash(&mut h);
+    format!("{:x}", h.finish() & 0xffff_ffff)
+}
+
 fn guide_page(title: &str, md: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>Instructions for agents · {t}</title>\
          <link rel=\"alternate\" type=\"text/markdown\" href=\"/agents.md\"><link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\
-         <link rel=\"stylesheet\" href=\"/app.css\"></head>\
+         <link rel=\"stylesheet\" href=\"/app.css?v={ASSETS}\"></head>\
          <body class=\"guide\"><header class=\"bar\"><div class=\"brand\"><h1>{t}</h1></div>\
          <a class=\"agents\" href=\"/\">← Back to the map</a></header>\
          <main><p>Plain Markdown copy: <a href=\"/agents.md\">/agents.md</a></p>\
          <pre class=\"doc\">{body}</pre></main></body></html>\n",
         t = html_escape(title),
         body = html_escape(md),
+        ASSETS = assets_version(),
     )
 }
 

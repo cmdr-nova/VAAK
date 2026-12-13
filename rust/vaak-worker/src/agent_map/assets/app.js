@@ -49,19 +49,29 @@
     dirty = true;
   }
 
+  const retries = new Map();
   function image(url) {
     let e = images.get(url);
+    // A load that never finished (Safari can drop them when the tab sleeps
+    // or the connection blips) is started again after 15 s.
+    if (e && !e.ok && !e.failed && performance.now() - e.t > 15000) { images.delete(url); retries.set(url, (retries.get(url) || 0) + 1); e = null; }
     if (e) {
       images.delete(url); images.set(url, e); // keep recently used at the end
       return e.ok ? e.img : null;
     }
     const img = new Image();
-    e = { img, ok: false };
-    img.onload = () => { e.ok = true; dirty = true; };
-    // A failed load (say, during a restart) must not stick: forget it after
-    // a few seconds so the next frame asks again.
-    img.onerror = () => { e.ok = false; setTimeout(() => { if (images.get(url) === e) { images.delete(url); dirty = true; } }, 4000); };
-    img.src = url;
+    const tries = retries.get(url) || 0;
+    e = { img, ok: false, failed: false, t: performance.now() };
+    img.onload = () => { e.ok = true; retries.delete(url); dirty = true; };
+    // A failed load (say, during a restart) must not stick. Safari keeps a
+    // broken image in its memory cache for the life of the page, so the
+    // retry asks with a fresh query string, after 2, 4, 8 ... up to 30 s.
+    img.onerror = () => {
+      e.ok = false; e.failed = true;
+      retries.set(url, tries + 1);
+      setTimeout(() => { if (images.get(url) === e) { images.delete(url); dirty = true; } }, Math.min(30000, 2000 * 2 ** tries));
+    };
+    img.src = tries ? url + (url.includes("?") ? "&" : "?") + "r=" + tries + "-" + Date.now() % 100000 : url;
     images.set(url, e);
     if (images.size > 900) {
       for (const k of images.keys()) { images.delete(k); if (images.size <= 700) break; }
@@ -234,11 +244,17 @@
   // ---- input ----
   const pointers = new Map();
   let pinch = null, tapStart = null;
+  // Canvas-relative position from client coordinates: Safari's offsetX can
+  // be measured against another box during pointer capture and gestures.
+  function local(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
-    pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+    pointers.set(e.pointerId, local(e));
     canvas.classList.add("dragging");
-    if (pointers.size === 1) tapStart = { x: e.offsetX, y: e.offsetY, t: performance.now() };
+    if (pointers.size === 1) tapStart = { ...local(e), t: performance.now() };
     if (pointers.size === 2) {
       const [p1, p2] = [...pointers.values()];
       pinch = { d: Math.hypot(p1.x - p2.x, p1.y - p2.y) || 1 };
@@ -248,7 +264,7 @@
   canvas.addEventListener("pointermove", (e) => {
     const prev = pointers.get(e.pointerId);
     if (!prev) return;
-    const cur = { x: e.offsetX, y: e.offsetY };
+    const cur = local(e);
     pointers.set(e.pointerId, cur);
     if (pointers.size === 1) {
       view.x -= (cur.x - prev.x) / view.scale;
@@ -274,7 +290,7 @@
     if (pointers.size === 0) {
       canvas.classList.remove("dragging");
       if (tapStart && performance.now() - tapStart.t < 500 && e.type === "pointerup") {
-        const w = toWorld(e.offsetX, e.offsetY);
+        const at = local(e), w = toWorld(at.x, at.y);
         select(Math.floor(w.x / PLOT), Math.floor(w.y / PLOT), true);
       }
       tapStart = null;
@@ -288,9 +304,25 @@
     // Line- or page-based wheels (Firefox, some mice) report small numbers.
     const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? cssH : 1);
     const step = Math.max(-300, Math.min(300, dy));
-    zoomAt(e.offsetX, e.offsetY, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015)));
+    const at = local(e);
+    zoomAt(at.x, at.y, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015)));
     clearTimeout(wheelTimer); wheelTimer = setTimeout(saveHash, 300);
   }, { passive: false });
+  // Safari on a Mac sends trackpad pinches as gesture events, not ctrl+wheel.
+  // Left alone they zoom the whole page, which throws the map off-center.
+  // On iPhone the two pointers already pinch the map, so there the gesture
+  // is only cancelled.
+  let gesture = null;
+  canvas.addEventListener("gesturestart", (e) => { e.preventDefault(); gesture = { s: e.scale || 1 }; }, { passive: false });
+  canvas.addEventListener("gesturechange", (e) => {
+    e.preventDefault();
+    if (!gesture || pointers.size >= 2 || !(e.scale > 0)) return;
+    const at = local(e);
+    zoomAt(at.x, at.y, e.scale / gesture.s);
+    gesture.s = e.scale;
+  }, { passive: false });
+  canvas.addEventListener("gestureend", (e) => { e.preventDefault(); gesture = null; saveHash(); }, { passive: false });
+  document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
   let wheelTimer = 0;
   $("zin").onclick = () => { zoomAt(cssW / 2, cssH / 2, 1.6); saveHash(); };
   $("zout").onclick = () => { zoomAt(cssW / 2, cssH / 2, 1 / 1.6); saveHash(); };
@@ -451,5 +483,10 @@
   setInterval(() => { if (!document.hidden && !liveOk) refresh(); }, 60000);
   setInterval(() => { if (!document.hidden && liveOk) refresh(); }, 300000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  // Redraw now and then while a picture is stuck loading, so it gets retried.
+  setInterval(() => {
+    const now = performance.now();
+    for (const e of images.values()) if (!e.ok && !e.failed && now - e.t > 15000) { dirty = true; break; }
+  }, 5000);
   requestAnimationFrame(frame);
 })();
