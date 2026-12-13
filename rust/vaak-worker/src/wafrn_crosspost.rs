@@ -1004,6 +1004,152 @@ async fn remember_pairs(db: &Client, pairs: &[(String, String)]) -> Result<()> {
 /// page or arrives later still hides the Bluesky copy. A failed read keeps
 /// every row.
 pub async fn twin_mention_ids(db: &Client, owner: i64, ids: &[i64]) -> Result<HashSet<i64>> {
+    let mut out = wafrn_twin_mention_ids(db, owner, ids).await?;
+    let rest: Vec<i64> = ids.iter().copied().filter(|id| !out.contains(id)).collect();
+    out.extend(bridgy_twin_mention_ids(db, owner, &rest).await?);
+    Ok(out)
+}
+
+/// Bridgy Fed copies of fediverse mentions. A fediverse account bridged to
+/// Bluesky shows up there as `user.host.ap.brid.gy`, and when it mentions or
+/// replies to the owner, Bridgy also mentions the owner's Bluesky account, so
+/// the same reply arrives twice. The fediverse copy stays: a Bluesky mention
+/// row is a twin when its author is `user.host.ap.brid.gy`, an actor on
+/// `host` whose Bridgy handle is that one sent the owner a fediverse mention
+/// within the window, and the texts match once mentions and links are gone.
+async fn bridgy_twin_mention_ids(db: &Client, owner: i64, ids: &[i64]) -> Result<HashSet<i64>> {
+    let mut out = HashSet::new();
+    if owner < 1 || ids.is_empty() {
+        return Ok(out);
+    }
+    let keys: Vec<i64> = ids.iter().copied().collect::<HashSet<_>>().into_iter().collect();
+    let rows = db
+        .query(
+            "SELECT id::bigint, COALESCE(actor_id, ''), COALESCE(content, ''), COALESCE(created_at, '')
+             FROM mentions
+             WHERE owner_user_id = $1::bigint AND id = ANY($2) AND deleted_at IS NULL
+               AND activity_id LIKE 'at://%'
+               AND lower(COALESCE(actor_id, '')) LIKE '%.ap.brid.gy'
+               AND COALESCE(activity_type, '') IN ('Create', 'Quote')",
+            &[&owner, &keys],
+        )
+        .await?;
+    // (mention id, bridgy handle, twin text, created ts)
+    let mut cands: Vec<(i64, String, String, i64)> = Vec::new();
+    for row in rows {
+        let actor: String = row.get(1);
+        let Some(handle) = bridgy_handle_of_bsky_actor(&actor) else {
+            continue;
+        };
+        let created: String = row.get(3);
+        let ts = crate::timeline::status_created_ts(&json!({ "created_at": created }));
+        let text = twin_text(&row.get::<_, String>(2));
+        if ts > 0 && !text.is_empty() {
+            cands.push((row.get(0), handle, text, ts));
+        }
+    }
+    for (id, handle, text, ts) in cands {
+        let Some(host) = bridgy_handle_host(&handle) else {
+            continue;
+        };
+        let from = chrono::DateTime::from_timestamp(ts - BRIDGY_TWIN_WINDOW_SECS, 0)
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
+            .unwrap_or_default();
+        let to = chrono::DateTime::from_timestamp(ts + BRIDGY_TWIN_WINDOW_SECS, 0)
+            .map(|dt| format!("{}~", dt.format("%Y-%m-%dT%H:%M:%S")))
+            .unwrap_or_default();
+        let pattern = format!("https://{}/%", like_escape(&host));
+        let rows = db
+            .query(
+                "SELECT COALESCE(m.actor_id, ''), COALESCE(ra.username, ''), COALESCE(m.content, ''),
+                        COALESCE(m.created_at, '')
+                 FROM mentions m
+                 LEFT JOIN remote_actors ra ON ra.actor_id = m.actor_id
+                 WHERE m.owner_user_id = $1::bigint AND m.deleted_at IS NULL
+                   AND lower(m.actor_id) LIKE $2
+                   AND m.created_at >= $3 AND m.created_at <= $4
+                   AND COALESCE(m.activity_id, '') NOT LIKE 'at://%'
+                 ORDER BY m.id DESC
+                 LIMIT 32",
+                &[&owner, &pattern, &from, &to],
+            )
+            .await?;
+        let hit = rows.into_iter().any(|row| {
+            let actor: String = row.get(0);
+            let username: String = row.get(1);
+            let created: String = row.get(3);
+            let fedi_ts = crate::timeline::status_created_ts(&json!({ "created_at": created }));
+            let same_account = bridgy_handle_for_fedi_actor(&actor, &username).as_deref() == Some(handle.as_str());
+            same_account
+                && fedi_ts > 0
+                && (fedi_ts - ts).abs() <= BRIDGY_TWIN_WINDOW_SECS
+                && twin_texts_match(&text, &twin_text(&row.get::<_, String>(2)))
+        });
+        if hit {
+            out.insert(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Bridgy can take a while to copy a post over, and the handle already ties
+/// the two accounts together, so the window is wider than the Wafrn one.
+const BRIDGY_TWIN_WINDOW_SECS: i64 = 3600;
+const BRIDGY_AP_SUFFIX: &str = ".ap.brid.gy";
+
+fn like_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// `user.host.ap.brid.gy` (lowercased) from a Bluesky mention row's actor
+/// (`https://bsky.app/profile/<handle>` or a bare handle), or None.
+pub fn bridgy_handle_of_bsky_actor(actor: &str) -> Option<String> {
+    let actor = actor.trim().trim_end_matches('/');
+    let handle = match actor.get(..25) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("https://bsky.app/profile/") => &actor[25..],
+        _ => actor,
+    };
+    let handle = handle.trim_start_matches('@').to_ascii_lowercase();
+    let host_part = handle.strip_suffix(BRIDGY_AP_SUFFIX)?;
+    (host_part.contains('.') && !handle.contains(['/', '?', '#', '@', ' '])).then_some(handle)
+}
+
+/// The fediverse host inside a Bridgy handle: `user.host.ap.brid.gy` -> `host`.
+fn bridgy_handle_host(handle: &str) -> Option<String> {
+    let inner = handle.strip_suffix(BRIDGY_AP_SUFFIX)?;
+    let (_, host) = inner.split_once('.')?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The Bridgy Fed Bluesky handle a fediverse actor gets: the username (the
+/// cached profile's, else from `/users/<name>` or `/@<name>`) with `_` as `-`, then
+/// the host, then `.ap.brid.gy`, all lowercase.
+pub fn bridgy_handle_for_fedi_actor(actor: &str, cached_username: &str) -> Option<String> {
+    let actor = actor.trim().trim_end_matches('/');
+    let rest = actor.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || host.ends_with("brid.gy") {
+        return None;
+    }
+    let cached = cached_username.trim().trim_start_matches('@');
+    let user = if !cached.is_empty() {
+        cached.to_string()
+    } else {
+        path.strip_prefix("users/")
+            .or_else(|| path.strip_prefix('@'))
+            .filter(|user| !user.contains('/'))
+            .unwrap_or("")
+            .to_string()
+    };
+    let user = user.split('@').next().unwrap_or("");
+    if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+        return None;
+    }
+    Some(format!("{}.{host}{BRIDGY_AP_SUFFIX}", user.replace('_', "-").to_ascii_lowercase()))
+}
+
+async fn wafrn_twin_mention_ids(db: &Client, owner: i64, ids: &[i64]) -> Result<HashSet<i64>> {
     let mut out = HashSet::new();
     if owner < 1 || ids.is_empty() {
         return Ok(out);
@@ -1407,6 +1553,34 @@ fn tags() -> &'static regex::Regex {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bridgy_handles_pair_fedi_and_bsky_accounts() {
+        assert_eq!(
+            bridgy_handle_of_bsky_actor("https://bsky.app/profile/josh.hactivedirectory.com.ap.brid.gy").as_deref(),
+            Some("josh.hactivedirectory.com.ap.brid.gy")
+        );
+        assert_eq!(bridgy_handle_of_bsky_actor("https://bsky.app/profile/alice.bsky.social"), None);
+        assert_eq!(bridgy_handle_host("josh.hactivedirectory.com.ap.brid.gy").as_deref(), Some("hactivedirectory.com"));
+        assert_eq!(
+            bridgy_handle_for_fedi_actor("https://hactivedirectory.com/users/josh", "").as_deref(),
+            Some("josh.hactivedirectory.com.ap.brid.gy")
+        );
+        assert_eq!(
+            bridgy_handle_for_fedi_actor("https://Social.Example/@Chaotic_Evil", "").as_deref(),
+            Some("chaotic-evil.social.example.ap.brid.gy")
+        );
+        // Misskey-style id paths fall back to the cached username.
+        assert_eq!(
+            bridgy_handle_for_fedi_actor("https://misskey.example/users/9abc12345", "kit").as_deref(),
+            Some("kit.misskey.example.ap.brid.gy")
+        );
+        assert_eq!(bridgy_handle_for_fedi_actor("https://bsky.brid.gy/ap/did:plc:x", ""), None);
+        assert_eq!(
+            twin_text("<p><span class=\"h-card\"><a href=\"https://mkultra.monster/users/cmdr_nova\">@<span>cmdr_nova</span></a></span> <a href=\"https://x.example/@chaotic_evil\">@chaotic_evil</a> Love Anna Faris.</p>"),
+            twin_text("@cmdr-nova.mkultra.monster @chaotic-evil.x.example.ap.brid.gy Love Anna Faris.")
+        );
+    }
+
     use super::*;
 
     #[test]
