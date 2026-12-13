@@ -26,7 +26,7 @@ if ! systemctl is-active --quiet caddy; then crit "caddy inactive"; fi
 # Long-running VAAK units: only units that are enabled on this box are checked,
 # so an optional unit that was never installed stays quiet.
 for unit in vaak-worker-shadow-http vaak-worker-timeline-fanout vaak-worker-ranked-warm \
-  vaak-worker-notif vaak-worker-notif-list vaak-redis-queue-worker vaak-nostr-relay vaak-job-runner \
+  vaak-worker-notif vaak-worker-notif-list vaak-redis-queue-worker vaak-nostr-relay vaak-agent-map vaak-job-runner \
   ap-bsky-jetstream@0 ap-bsky-jetstream@1; do
   systemctl is-enabled --quiet "${unit}" 2>/dev/null || continue
   if ! systemctl is-active --quiet "${unit}"; then

@@ -44,3 +44,5 @@ k256 = { version = "0.14", default-features = false, features = ["schnorr", "ecd
 # NIP-44 v2 encryption for NIP-46 remote signing (nostr/bunker.rs).
 chacha20 = "0.10"
 hmac = "0.13"
+# Agent map (src/agent_map): plot images in and out.
+png = "0.18"
