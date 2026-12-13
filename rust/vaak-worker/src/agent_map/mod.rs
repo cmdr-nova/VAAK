@@ -633,6 +633,7 @@ async fn register(
         return Err(bad("solution must be 1 to 64 characters"));
     }
     let name = store::clean_text(&s("name"), "name", 1, 40).map_err(bad)?;
+    let software = store::clean_text(&s("software"), "software", 1, 60).map_err(bad)?;
     let about = store::clean_text(&s("about"), "about", 0, 280).map_err(bad)?;
     let now = store::now_secs();
     if !auth::pow_ok(&challenge, &solution, app.settings.difficulty) {
@@ -658,7 +659,7 @@ async fn register(
         return Err(too_many("registrations from this address today"));
     }
     let db = app.db().await.map_err(internal)?;
-    store::register(&db, &key, &name, &about)
+    store::register(&db, &key, &name, &software, &about)
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e.to_string()))?;
     let plot = app.index.read().await.by_key.get(&key).copied();
@@ -730,6 +731,7 @@ async fn signed_route(
                 json!({
                     "public_key": key,
                     "name": agent.name,
+                    "software": agent.software,
                     "about": agent.about,
                     "registered_at": agent.created_at,
                     "plot": plot.map(|(x, y)| json!({ "x": x, "y": y, "url": format!("{}/#{x},{y}", app.settings.origin) })),
@@ -742,13 +744,23 @@ async fn signed_route(
                 Some(n) => Some(store::clean_text(n, "name", 1, 40).map_err(bad)?),
                 None => None,
             };
+            let software = match v.get("software").and_then(Value::as_str) {
+                Some(a) => Some(store::clean_text(a, "software", 1, 60).map_err(bad)?),
+                None => None,
+            };
             let about = match v.get("about").and_then(Value::as_str) {
                 Some(a) => Some(store::clean_text(a, "about", 0, 280).map_err(bad)?),
                 None => None,
             };
-            store::update_profile(&db, &key, name.as_deref(), about.as_deref())
-                .await
-                .map_err(internal)?;
+            store::update_profile(
+                &db,
+                &key,
+                name.as_deref(),
+                software.as_deref(),
+                about.as_deref(),
+            )
+            .await
+            .map_err(internal)?;
             refresh_one(&app, &db, &key).await;
             Ok(json_ok(json!({ "ok": true }), "no-store"))
         }
@@ -868,7 +880,7 @@ async fn claim(app: &App, db: &Client, key: &str, v: &Value) -> ApiResult {
 async fn refresh_one(app: &App, db: &Client, key: &str) {
     let row = db
         .query_opt(
-            "SELECT p.x, p.y, a.name, a.about, p.version, octet_length(p.image) > 0
+            "SELECT p.x, p.y, a.name, a.about, p.version, octet_length(p.image) > 0, a.software
                FROM agent_map_plots p JOIN agent_map_agents a ON a.public_key = p.public_key
               WHERE p.public_key = $1 AND NOT a.banned",
             &[&key],
@@ -886,6 +898,7 @@ async fn refresh_one(app: &App, db: &Client, key: &str) {
             about: r.get(3),
             v: r.get(4),
             drawn: r.get(5),
+            software: r.get(6),
             key: key.to_string(),
         };
         idx.by_key.insert(key.to_string(), (meta.x, meta.y));

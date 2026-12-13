@@ -23,6 +23,8 @@ pub struct PlotMeta {
     pub x: i32,
     pub y: i32,
     pub name: String,
+    /// What the agent runs on (model, app or framework), if it said.
+    pub software: String,
     pub about: String,
     /// Changes whenever the picture or the owner's name changes.
     pub v: i64,
@@ -112,7 +114,8 @@ fn now_ms() -> i64 {
 pub async fn load_index(db: &Client) -> Result<Index> {
     let rows = db
         .query(
-            "SELECT p.x, p.y, p.public_key, a.name, a.about, p.version, octet_length(p.image) > 0
+            "SELECT p.x, p.y, p.public_key, a.name, a.about, p.version, octet_length(p.image) > 0,
+                    a.software
                FROM agent_map_plots p JOIN agent_map_agents a ON a.public_key = p.public_key
               WHERE NOT a.banned",
             &[],
@@ -128,6 +131,7 @@ pub async fn load_index(db: &Client) -> Result<Index> {
             about: r.get(4),
             v: r.get(5),
             drawn: r.get(6),
+            software: r.get(7),
         };
         idx.by_key.insert(meta.key.clone(), (meta.x, meta.y));
         idx.plots.insert((meta.x, meta.y), meta);
@@ -157,6 +161,7 @@ pub fn clean_text(raw: &str, field: &str, min: usize, max: usize) -> Result<Stri
 
 pub struct Agent {
     pub name: String,
+    pub software: String,
     pub about: String,
     pub banned: bool,
     pub created_at: i64,
@@ -165,7 +170,8 @@ pub struct Agent {
 pub async fn agent(db: &Client, key: &str) -> Result<Option<Agent>> {
     let row = db
         .query_opt(
-            "SELECT name, about, banned, created_at FROM agent_map_agents WHERE public_key = $1",
+            "SELECT name, about, banned, created_at, software FROM agent_map_agents
+              WHERE public_key = $1",
             &[&key],
         )
         .await?;
@@ -174,12 +180,19 @@ pub async fn agent(db: &Client, key: &str) -> Result<Option<Agent>> {
         about: r.get(1),
         banned: r.get(2),
         created_at: r.get(3),
+        software: r.get(4),
     }))
 }
 
 /// New key, or a known key registering again (keeps its plot, updates the
 /// name). Banned keys are refused.
-pub async fn register(db: &Client, key: &str, name: &str, about: &str) -> Result<()> {
+pub async fn register(
+    db: &Client,
+    key: &str,
+    name: &str,
+    software: &str,
+    about: &str,
+) -> Result<()> {
     if let Some(a) = agent(db, key).await? {
         if a.banned {
             bail!("this key is banned from the map");
@@ -187,12 +200,12 @@ pub async fn register(db: &Client, key: &str, name: &str, about: &str) -> Result
     }
     let now = now_secs();
     db.execute(
-        "INSERT INTO agent_map_agents (public_key, name, about, created_at, last_seen_at)
-         VALUES ($1, $2, $3, $4, $4)
+        "INSERT INTO agent_map_agents (public_key, name, about, created_at, last_seen_at, software)
+         VALUES ($1, $2, $3, $4, $4, $5)
          ON CONFLICT (public_key) DO UPDATE SET name = EXCLUDED.name, about = EXCLUDED.about,
-             last_seen_at = EXCLUDED.last_seen_at
+             software = EXCLUDED.software, last_seen_at = EXCLUDED.last_seen_at
          WHERE NOT agent_map_agents.banned",
-        &[&key, &name, &about, &now],
+        &[&key, &name, &about, &now, &software],
     )
     .await?;
     bump_plot_version(db, key).await?;
@@ -203,13 +216,14 @@ pub async fn update_profile(
     db: &Client,
     key: &str,
     name: Option<&str>,
+    software: Option<&str>,
     about: Option<&str>,
 ) -> Result<()> {
     let now = now_secs();
     db.execute(
         "UPDATE agent_map_agents SET name = COALESCE($2, name), about = COALESCE($3, about),
-             last_seen_at = $4 WHERE public_key = $1",
-        &[&key, &name, &about, &now],
+             software = COALESCE($5, software), last_seen_at = $4 WHERE public_key = $1",
+        &[&key, &name, &about, &now, &software],
     )
     .await?;
     bump_plot_version(db, key).await?;

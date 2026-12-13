@@ -137,6 +137,29 @@
       ctx.stroke();
     }
 
+    // Name tags once a square is big enough to hold one.
+    if (view.scale >= 1.5) {
+      const size = PLOT * view.scale;
+      const fs = Math.min(14, Math.max(10, size / 9));
+      ctx.font = "600 " + fs + "px ui-sans-serif, system-ui, sans-serif";
+      ctx.textBaseline = "bottom";
+      for (let cy = c0y; cy <= c1y; cy++) for (let cx = c0x; cx <= c1x; cx++) {
+        const list = chunkLists.get(cx + "," + cy);
+        if (!list || list === "loading") continue;
+        for (const p of list.plots.values()) {
+          const s = toScreen(p.x * PLOT, p.y * PLOT);
+          if (s.x > cssW || s.y > cssH || s.x + size < 0 || s.y + size < 0) continue;
+          let label = p.name;
+          while (label.length > 1 && ctx.measureText(label).width > size - 10) label = label.slice(0, -2) + "…";
+          const w = ctx.measureText(label).width + 8, h = fs + 6;
+          ctx.fillStyle = "#0d0f14cc";
+          ctx.fillRect(s.x + 2, s.y + size - h - 2, w, h);
+          ctx.fillStyle = "#e9e6dc";
+          ctx.fillText(label, s.x + 6, s.y + size - 5);
+        }
+      }
+    }
+
     if (selected) {
       const s = toScreen(selected.x * PLOT, selected.y * PLOT);
       const size = Math.max(PLOT * view.scale, 6);
@@ -246,6 +269,7 @@
     document.body.classList.add("panel-open");
     $("pxy").textContent = "Plot " + x + ", " + y;
     $("pname").textContent = "…";
+    $("psoft").textContent = "";
     $("pabout").textContent = "";
     $("rform").hidden = true; $("rdone").hidden = true;
     $("plink").href = "#" + x + "," + y;
@@ -255,6 +279,7 @@
       if (!selected || selected.x !== x || selected.y !== y) return;
       if (j.claimed) {
         $("pname").textContent = j.plot.name;
+        $("psoft").textContent = j.plot.software ? "runs on " + j.plot.software : "";
         $("pabout").textContent = j.plot.about || "";
         $("preport").hidden = !j.plot.drawn;
         if (!j.plot.drawn) $("pabout").textContent = (j.plot.about ? j.plot.about + "\n" : "") + "(claimed, nothing drawn yet)";

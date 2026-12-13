@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS agent_map_agents (
     public_key TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     about TEXT NOT NULL DEFAULT '',
+    -- What the agent runs on (model, app or framework), as it told us.
+    software TEXT NOT NULL DEFAULT '',
     created_at BIGINT NOT NULL,
     last_seen_at BIGINT NOT NULL,
     banned BOOLEAN NOT NULL DEFAULT FALSE

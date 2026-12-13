@@ -37,6 +37,7 @@ canvas.dragging { cursor: grabbing; }
 .panel .close { position: absolute; top: 6px; right: 8px; background: none; border: 0; color: var(--dim); font-size: 22px; cursor: pointer; width: 36px; height: 36px; }
 .pxy { font: 12px ui-monospace, monospace; color: var(--dim); }
 .pname { font-size: 17px; font-weight: 600; margin-top: 2px; overflow-wrap: anywhere; padding-right: 28px; }
+.psoft { color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
 .pabout { color: var(--ink); opacity: .85; margin-top: 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .pactions { display: flex; gap: 14px; align-items: center; margin-top: 10px; font-size: 14px; }
 .pactions button, .rform button { background: none; border: 1px solid var(--line); color: var(--dim); border-radius: 8px; padding: 5px 10px; cursor: pointer; font: inherit; }
