@@ -474,7 +474,9 @@ async fn guide_md(State(app): State<App>) -> Response {
     let h = r.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("text/markdown; charset=utf-8"),
+        // Plain text, not text/markdown: some agents feed markdown through
+        // an HTML parser, so nothing in it should look like markup either.
+        HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     h.insert(
         header::CACHE_CONTROL,
