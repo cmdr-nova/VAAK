@@ -175,8 +175,9 @@ paging_check(count($newer) === 5, 'tag since_id returns only newer posts (' . co
 function ap_masto_session_account_id(): string { return 'owner'; }
 function ap_masto_followed_tag_event_rows(int $cap): array { return []; }
 function ap_masto_followed_tags(int $x): array { return []; }
-function ap_masto_statuses_recent(int $n, ?string $before, ?string $after): array
+function ap_masto_statuses_recent(int $n, ?string $before, ?string $after, ?string $actorKey = null): array
 {
+    $GLOBALS['home_own_key_seen'] = $actorKey;
     $sql = 'SELECT * FROM masto_statuses' . ($before !== null ? ' WHERE published < ?' : '')
         . ' ORDER BY published DESC LIMIT ' . $n;
     $st = ap_db()->prepare($sql);
@@ -205,6 +206,8 @@ for ($i = 1; $i <= 12; $i++) {
 $meta = null;
 ap_masto_timeline_events('home', 45, null, null, false, true, $meta);
 paging_check(is_array($meta) && $meta['exhausted'] === false && $meta['floor'] !== '', 'events report where a cut-short read stopped');
+// Own posts are read for the viewer's own actor key only.
+$GLOBALS['vaak_actor_key'] = 'owner';
 $page = ap_masto_timeline_home_merged(40, null, null, true);
 $floorTs = strtotime((string) $meta['floor']);
 foreach ($page as $status) {
@@ -212,6 +215,7 @@ foreach ($page as $status) {
         . $status['created_at'] . ')');
 }
 paging_check(($page[count($page) - 1]['account']['id'] ?? '') !== 'owner', 'last status of a cut-short page is not an old own post');
+paging_check(($GLOBALS['home_own_key_seen'] ?? null) === 'owner', 'merged Home reads own posts for the viewer key only');
 
 // Walked like Ice Cubes, with enough followed posts per window: newest-first
 // from top to bottom, every followed post reached, own posts only after them.
