@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.138.4](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.4) - 2026-12-14
+
+### 🐛 Fixes
+* Fix signed-in VAAK error page (worker count in follow list cache) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/569
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.138.3...v0.138.4
+
 ## [0.138.3](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.3) - 2026-12-14
 
 ### 🔒 Security
