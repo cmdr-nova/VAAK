@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.138.3](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.3) - 2026-12-14
+
+### 🔒 Security
+* Ice Cubes Home: serve last page at launch, share builds, warm next page; own-posts leak fix by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/568
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.138.2...v0.138.3
+
 ## [0.138.2](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.2) - 2026-12-14
 
 ### 🐛 Fixes
