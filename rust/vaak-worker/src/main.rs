@@ -36,6 +36,7 @@ mod ap_public_doc;
 mod home_hydrate_ranked;
 mod interaction_flags;
 mod engagement_counts;
+mod local_edits;
 mod link_preview;
 mod mentions_html;
 mod notif;

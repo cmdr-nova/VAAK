@@ -469,6 +469,10 @@
       if (u.origin !== window.location.origin) return '';
       if (typeof window.vaakShortStatusTarget === 'function' && window.vaakShortStatusTarget(u)) return 'status';
       if (!['/vaak/', '/vaak'].includes(u.pathname)) return '';
+      // Edit / Reply / Quote on an open post link to ?view=status&object=…
+      // plus composer params. Those open the composer in place; soft-nav
+      // would repaint the post and drop the composer.
+      if (['compose', 'edit_note', 'reply_to', 'quote_object', 'draft_id'].some((k) => u.searchParams.has(k))) return '';
       return u.searchParams.get('view') === 'status' && u.searchParams.get('object') ? 'status' : '';
     } catch (e) { return ''; }
   }

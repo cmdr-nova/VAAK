@@ -2413,29 +2413,18 @@
     // the page-loading pill for every same-origin anchor. Edit navigates to
     // the server-rendered composer, so clear that indicator immediately.
     if (typeof window.vaakHideLoading === 'function') window.vaakHideLoading();
-    // Canonical Edit path (restored from 03e05dc / Sep 22): full-page
-    // ?edit_note= so PHP prefills edit_status chrome + body. In-place
-    // openEditComposer keeps regressing to an empty Compose/Post shell after
-    // soft-nav composer adoption (seen again in 0.3.36–0.3.38).
-    const href = btn.getAttribute('href') || '';
-    let hrefView = (btn.getAttribute('data-return-view') || '').replace(/[^a-z_]/g, '');
-    try {
-      const parsedView = new URL(href, window.location.href).searchParams.get('view') || '';
-      if (parsedView) hrefView = parsedView.replace(/[^a-z_]/g, '');
-    } catch (e) {}
-    // Profile already has the pop-out. Loading ?edit_note= refreshes the
-    // profile and opens an empty composer over it.
-    if (hrefView === 'remote_profile' && modal) {
-      openEditComposer(btn);
-      return;
-    }
-    if (href) {
-      window.location.assign(href);
-      return;
-    }
+    // Open the shared composer in place, like Reply and Quote. The page
+    // stays put: no reload, no lost scroll. openEditComposer itself falls
+    // back to the server-rendered ?edit_note= page when this page has no
+    // usable composer form or the saved text cannot be loaded.
+    const menu = btn.closest('details[open]');
+    if (menu) menu.open = false;
     if (modal && typeof openEditComposer === 'function') {
       openEditComposer(btn);
+      return;
     }
+    const href = btn.getAttribute('href') || '';
+    if (href) window.location.assign(href);
   });
 
   if (queueBtn) {
@@ -2540,12 +2529,79 @@
       if (mode !== 'edit_status' && state.noteId) return 'hydrate-thread';
       return 'stay';
     }
-    if (mode !== 'edit_status' && state && state.poller) {
+    // An edit anywhere else swaps the saved text into the card(s) already
+    // on the page. No reload, no list rebuild, scroll position kept.
+    if (mode === 'edit_status') return state && state.noteId ? 'patch-edit' : 'reload';
+    if (state && state.poller) {
       if (state.preservingRefresh === false) return 'poll-insert';
       return 'refresh-timeline';
     }
     return 'reload';
   }
+
+  // The card (or self-thread segment) that owns a given Edit control.
+  function vaakEditCardFor(btn) {
+    if (!btn || !btn.closest) return null;
+    return btn.closest('.tweet-thread-seg') || btn.closest('article.tweet');
+  }
+
+  function vaakEditButtonsFor(root, noteId) {
+    const want = String(noteId || '').trim().replace(/\/$/, '');
+    if (!root || !want) return [];
+    return Array.from(root.querySelectorAll('.js-edit-post[data-note-id]')).filter((btn) => (
+      String(btn.getAttribute('data-note-id') || '').trim().replace(/\/$/, '') === want
+    ));
+  }
+
+  // Repaint every on-screen card of an edited own post from one fresh card.
+  // Each card keeps its outer element (timeline keys, thread layout); only
+  // its inside is swapped. Returns true when nothing on the page needed it
+  // or every copy was replaced; false asks the caller to fall back.
+  async function vaakPatchEditedPost(noteId, from) {
+    const want = String(noteId || '').trim().replace(/\/$/, '');
+    if (!want) return false;
+    const targets = [];
+    vaakEditButtonsFor(document, want).forEach((btn) => {
+      // The composer modal holds no cards; skip anything detached.
+      const card = vaakEditCardFor(btn);
+      if (card && card.isConnected && targets.indexOf(card) === -1) targets.push(card);
+    });
+    if (!targets.length) return true;
+    let view = String(from || '').replace(/[^a-z_]/g, '');
+    if (!view) {
+      const tagged = vaakEditButtonsFor(document, want)[0];
+      view = String((tagged && tagged.getAttribute('data-return-view')) || 'home').replace(/[^a-z_]/g, '') || 'home';
+    }
+    let raw = '';
+    try {
+      const res = await fetch('/vaak/?view=home&partial=1&own_post_edit=1&from=' + encodeURIComponent(view)
+        + '&own_post=' + encodeURIComponent(want), {
+        credentials: 'same-origin',
+        headers: { 'Accept': 'text/html' },
+        cache: 'no-store'
+      });
+      if (!res.ok || res.status !== 200) return false;
+      raw = await res.text();
+    } catch (e) {
+      return false;
+    }
+    if (!raw || !raw.trim()) return false;
+    const wrap = document.createElement('div');
+    wrap.innerHTML = raw.trim();
+    const freshBtn = vaakEditButtonsFor(wrap, want)[0];
+    const fresh = freshBtn ? vaakEditCardFor(freshBtn) : null;
+    if (!fresh) return false;
+    const html = fresh.innerHTML;
+    targets.forEach((card) => {
+      if (!card.isConnected) return;
+      card.innerHTML = html;
+      if (typeof window.novaEnhanceTweetFolds === 'function') {
+        try { window.novaEnhanceTweetFolds(card); } catch (e) {}
+      }
+    });
+    return true;
+  }
+  window.vaakPatchEditedPost = vaakPatchEditedPost;
   window.vaakOpenThreadContainsPost = vaakOpenThreadContainsPost;
   window.vaakDecideComposeFollowup = vaakDecideComposeFollowup;
   /* vaak-compose-followup:end */
@@ -2582,6 +2638,7 @@
     if (actionField) actionField.value = actionName;
     if (formNoteId && isOwnNoteEdit) formNoteId.value = editingNoteId;
     if (noteIdField && isOwnNoteEdit) noteIdField.value = editingNoteId;
+    const editReturnView = String((formReturn && formReturn.value) || (returnField && returnField.value) || '').replace(/[^a-z_]/g, '');
     if (formReturn && mode !== 'queue_post') {
       formReturn.value = VAAK_BOOT.s15[4];
     } else if (returnField && mode !== 'queue_post') {
@@ -2738,6 +2795,14 @@
         if (typeof window.vaakHydrateEditedThreadPost === 'function') {
           Promise.resolve(window.vaakHydrateEditedThreadPost(editingNoteId)).catch(() => {});
         }
+        return;
+      }
+      if (followup === 'patch-edit') {
+        // Swap the saved text into the cards on screen. Only a failed
+        // repaint of a card that is visibly stale falls back to a reload.
+        Promise.resolve(vaakPatchEditedPost(editingNoteId, editReturnView))
+          .then((patched) => { if (patched === false) reloadAfterNostr(); })
+          .catch(() => reloadAfterNostr());
         return;
       }
       // Original posts and quotes still join the live Home/Local/Federated
