@@ -12001,7 +12001,13 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     }
     // Own posts/boosts: spice, not the whole plate — fetch a small cursor window then cap.
     $ownCap = max(1, min(3, (int) ceil($limit * 0.2)));
-    $localRows = ap_masto_statuses_recent(max($ownCap * 3, 12), $before, $after);
+    // Only the viewer's own notes. Without the actor key this read every
+    // local account's statuses, so other local users' posts (followers-only
+    // and direct included) reached any viewer's Home uncapped.
+    $ownKey = preg_match('#^https://mkultra\.monster/users/([A-Za-z0-9_]+)$#', ap_masto_session_actor_id(), $ownKeyMatch)
+        ? strtolower($ownKeyMatch[1])
+        : '';
+    $localRows = $ownKey !== '' ? ap_masto_statuses_recent(max($ownCap * 3, 12), $before, $after, $ownKey) : [];
     $local = [];
     foreach ($localRows as $r) {
         $local[] = ap_masto_status_from_row($r);

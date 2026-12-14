@@ -15,6 +15,7 @@ reference_load(dirname(__DIR__) . '/ap-mastodon.php', [
     'ap_masto_timeline_page_cache_get',
     'ap_masto_timeline_page_send',
     'ap_masto_timeline_page_respond',
+    'ap_masto_timeline_page_cache_put',
     'ap_masto_timeline_link',
     'ap_masto_timeline_base_url',
 ]);

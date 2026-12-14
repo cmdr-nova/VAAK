@@ -327,7 +327,7 @@ function ap_masto_timeline_cache_key(string $path, int $limit, ?string $sinceId,
  *
  * @param array<string,scalar|null> $extraQuery
  */
-function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?string $sinceId, array $extraQuery = [], int $ttlSec = 45): bool
+function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?string $sinceId, array $extraQuery = [], int $ttlSec = 45, int $staleSec = 0, ?callable $onStale = null): bool
 {
     // Home settings must be checked even when the Rust path misses.
     if ($path === '/api/v1/timelines/home' && $extraQuery !== []) {
@@ -346,7 +346,13 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
     }
     if (is_array($redisCached) && isset($redisCached['created_at'], $redisCached['body'])) {
         $age = time() - (int) $redisCached['created_at'];
-        if ($age >= 0 && $age < $ttlSec && is_string($redisCached['body']) && $redisCached['body'] !== '') {
+        // Past the fresh window but inside the stale one: answer now and let
+        // the caller rebuild after the response (stale-while-revalidate).
+        $stale = $staleSec > $ttlSec && $age >= $ttlSec && $age < $staleSec;
+        if ($age >= 0 && ($age < $ttlSec || $stale) && is_string($redisCached['body']) && $redisCached['body'] !== '') {
+            if ($stale && $onStale !== null) {
+                $onStale();
+            }
             http_response_code(200);
             header('Content-Type: application/json; charset=utf-8');
             if ($path === '/api/v1/timelines/home') {
@@ -354,7 +360,8 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
                 header('Pragma: no-cache');
                 header('Expires: 0');
             }
-            header('X-VAAK-TL-Cache: redis');
+            header('X-VAAK-TL-Cache: ' . ($stale ? 'stale' : 'redis'));
+            header('X-VAAK-TL-Age: ' . $age);
             if (!empty($redisCached['link'])) header('Link: ' . (string) $redisCached['link']);
             echo $redisCached['body'];
             exit;
@@ -567,15 +574,200 @@ function ap_masto_timeline_cache_store(array $statuses, string $path, int $limit
     if (function_exists('ap_redis_json_set')) {
         // Home hydrate must outlive ranked-warm (~70s) so Axum HTML assist can hit
         // across hard-refresh; Ice Cubes freshness still uses created_at vs 45s in cache_try.
-        $redisTtl = ($path === '/api/v1/timelines/home') ? 300 : 45;
+        $redisTtl = ($path === '/api/v1/timelines/home') ? max(300, ap_masto_home_stale_secs()) : 45;
         ap_redis_json_set(ap_masto_timeline_cache_key($path, $limit, $sinceId, $extraQuery), [
             'created_at' => time(), 'body' => $json, 'link' => $link,
             'algorithm_enabled' => $path === '/api/v1/timelines/home' ? ap_masto_home_algorithm_enabled($owner) : null,
-        ], max(5, min(600, $redisTtl)));
+        ], max(5, min(3600, $redisTtl)));
     }
     @file_put_contents($file, $json, LOCK_EX);
     @file_put_contents($file . '.link', $link, LOCK_EX);
     if ($path === '/api/v1/timelines/home') @file_put_contents($file . '.algorithm', ap_masto_home_algorithm_enabled($owner) ? 'on' : 'off', LOCK_EX);
+}
+
+/**
+ * Mastodon API Home (Ice Cubes) cost 3-14 s per page on prod (route report
+ * 2026-12-13): a launch sends the head page and the next scroll page at
+ * once, often twice, and each one was built from scratch side by side.
+ * Head pages now serve the last head page while it is younger than this
+ * (and rebuild after the response), concurrent head builds share one
+ * build, and every built page warms the page after it in the background.
+ * VAAK_MASTO_HOME_STALE_SECS (default 600, 0 = off).
+ */
+function ap_masto_home_stale_secs(): int
+{
+    $raw = getenv('VAAK_MASTO_HOME_STALE_SECS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 600;
+    }
+    return max(0, min(3600, (int) $raw));
+}
+
+/** Scroll pages warmed ahead stay this long (VAAK_MASTO_HOME_AHEAD_SECS, default 600, 0 = no warming). */
+function ap_masto_home_ahead_secs(): int
+{
+    $raw = getenv('VAAK_MASTO_HOME_AHEAD_SECS');
+    if ($raw === false || trim((string) $raw) === '') {
+        return 600;
+    }
+    return max(0, min(3600, (int) $raw));
+}
+
+/**
+ * Build one Mastodon API Home page (and store a head page in the head cache).
+ *
+ * @param array<string,scalar|null> $chronoExtra
+ * @return list<array<string,mixed>>
+ */
+function ap_masto_home_api_build(int $limit, ?string $maxId, ?string $sinceId, array $chronoExtra): array
+{
+    $homeStatuses = ap_visibility_filter_statuses(
+        ap_masto_timeline_home_merged($limit, $maxId, $sinceId, true),
+        (int) ap_db_masto_owner_user_id()
+    );
+    ap_masto_timeline_cache_store($homeStatuses, '/api/v1/timelines/home', $limit, $maxId, $sinceId, $chronoExtra);
+    return $homeStatuses;
+}
+
+function ap_masto_home_head_lock_key(int $limit): string
+{
+    return 'tl-home-head:' . (int) ap_db_masto_owner_user_id() . ':' . $limit;
+}
+
+/**
+ * Head page body from the head cache when it was written at or after $since.
+ *
+ * @param array<string,scalar|null> $chronoExtra
+ * @return list<array<string,mixed>>|null
+ */
+function ap_masto_home_head_cached_since(int $limit, array $chronoExtra, int $since): ?array
+{
+    $owner = (int) ap_db_masto_owner_user_id();
+    $chronoExtra['algorithm_enabled'] = ap_masto_home_algorithm_enabled($owner);
+    $env = function_exists('ap_redis_json_get')
+        ? ap_redis_json_get(ap_masto_timeline_cache_key('/api/v1/timelines/home', $limit, null, $chronoExtra))
+        : null;
+    if (!is_array($env) || (int) ($env['created_at'] ?? 0) < $since || !is_string($env['body'] ?? null)) {
+        return null;
+    }
+    $statuses = json_decode($env['body'], true);
+    return is_array($statuses) && array_is_list($statuses) ? $statuses : null;
+}
+
+/**
+ * Build the head page, or wait for the build another request already runs.
+ *
+ * @param array<string,scalar|null> $chronoExtra
+ * @param callable():list<array<string,mixed>> $build
+ * @return list<array<string,mixed>>
+ */
+function ap_masto_home_head_build_once(int $limit, array $chronoExtra, callable $build): array
+{
+    $canLock = function_exists('ap_redis_lock') && function_exists('ap_redis_client') && ap_redis_client('queue') !== null;
+    if (!$canLock) {
+        return $build();
+    }
+    $lock = ap_masto_home_head_lock_key($limit);
+    $since = time();
+    if (!ap_redis_lock($lock, 30)) {
+        $waited = function_exists('ap_redis_stampede_wait')
+            ? ap_redis_stampede_wait(static fn () => ap_masto_home_head_cached_since($limit, $chronoExtra, $since - 1), 8000)
+            : null;
+        if (is_array($waited)) {
+            if (!headers_sent()) {
+                header('X-VAAK-TL-Cache: head-shared');
+            }
+            return $waited;
+        }
+        return $build();
+    }
+    try {
+        return $build();
+    } finally {
+        if (function_exists('ap_redis_unlock')) {
+            ap_redis_unlock($lock);
+        }
+    }
+}
+
+/** Finish the response, then give background work its own time and deadline. */
+function ap_masto_home_background_begin(): void
+{
+    if (function_exists('fastcgi_finish_request')) {
+        @fastcgi_finish_request();
+    }
+    @set_time_limit(60);
+    if (function_exists('ap_req_deadline_start')) {
+        ap_req_deadline_start(15000);
+    }
+}
+
+/**
+ * Shutdown hook after a stale head page went out: rebuild the head page
+ * once (lock shared with head builds) and warm the page after it.
+ *
+ * @param array<string,scalar|null> $chronoExtra
+ */
+function ap_masto_home_refresh_after_response(int $limit, array $chronoExtra): void
+{
+    if (!function_exists('ap_redis_lock') || !ap_redis_lock(ap_masto_home_head_lock_key($limit), 30)) {
+        return;
+    }
+    try {
+        ap_masto_home_background_begin();
+        $page = ap_masto_home_api_build($limit, null, null, $chronoExtra);
+    } catch (Throwable $e) {
+        error_log('[masto-home] head refresh failed: ' . $e->getMessage());
+        return;
+    } finally {
+        if (function_exists('ap_redis_unlock')) {
+            ap_redis_unlock(ap_masto_home_head_lock_key($limit));
+        }
+    }
+    ap_masto_home_warm_next($limit, $page);
+}
+
+/** @param list<array<string,mixed>> $page */
+function ap_masto_home_warm_next_after_response(int $limit, array $page): void
+{
+    if (ap_masto_home_ahead_secs() < 1 || count($page) < $limit) {
+        return;
+    }
+    register_shutdown_function('ap_masto_home_warm_next', $limit, $page);
+}
+
+/**
+ * Build the scroll page that follows $page into the page cache, unless it
+ * is cached or being built. Runs after the response.
+ *
+ * @param list<array<string,mixed>> $page
+ */
+function ap_masto_home_warm_next(int $limit, array $page): void
+{
+    $secs = ap_masto_home_ahead_secs();
+    $last = $page !== [] ? (string) ($page[count($page) - 1]['id'] ?? '') : '';
+    if ($secs < 1 || count($page) < $limit || $last === '' || !ctype_digit($last) || !function_exists('ap_redis_json_set')) {
+        return;
+    }
+    $path = '/api/v1/timelines/home';
+    $key = ap_masto_timeline_page_cache_key($path, $limit, $last, []);
+    if (ap_masto_timeline_page_cache_get($key) !== null) {
+        return;
+    }
+    if (!function_exists('ap_redis_lock') || !ap_redis_lock('tl-page-build:' . $key, 30)) {
+        return;
+    }
+    try {
+        ap_masto_home_background_begin();
+        $next = ap_masto_home_api_build($limit, $last, null, []);
+        ap_masto_timeline_page_cache_put($key, $next, max($secs, ap_masto_timeline_page_cache_secs()));
+    } catch (Throwable $e) {
+        error_log('[masto-home] warm next failed: ' . $e->getMessage());
+    } finally {
+        if (function_exists('ap_redis_unlock')) {
+            ap_redis_unlock('tl-page-build:' . $key);
+        }
+    }
 }
 
 /**
@@ -652,11 +844,17 @@ function ap_masto_timeline_page_send(array $page, string $path, int $limit, arra
  * @param array<string,scalar|null> $extraQuery Link header query (and cache key)
  * @param callable():list<array<string,mixed>> $build
  */
-function ap_masto_timeline_page_respond(string $path, int $limit, ?string $maxId, array $extraQuery, callable $build): void
+function ap_masto_timeline_page_respond(string $path, int $limit, ?string $maxId, array $extraQuery, callable $build, ?callable $after = null): void
 {
+    $respond = static function (array $statuses) use ($path, $limit, $extraQuery, $after): void {
+        if ($after !== null) {
+            $after($statuses);
+        }
+        ap_masto_json_timeline($statuses, $path, $limit, $extraQuery);
+    };
     $secs = ap_masto_timeline_page_cache_secs();
     if ($maxId === null || $maxId === '' || $secs < 1 || !function_exists('ap_redis_json_set')) {
-        ap_masto_json_timeline($build(), $path, $limit, $extraQuery);
+        $respond($build());
         return;
     }
     $key = ap_masto_timeline_page_cache_key($path, $limit, $maxId, $extraQuery);
@@ -670,34 +868,51 @@ function ap_masto_timeline_page_respond(string $path, int $limit, ?string $maxId
     } elseif ($cached === null) {
         try {
             $statuses = $build();
-            // Store what ap_masto_json would send (it adds the viewer's poll
-            // votes); the cache is per owner.
-            $sent = function_exists('ap_masto_attach_remote_polls') ? ap_masto_attach_remote_polls($statuses) : $statuses;
-            $json = json_encode($sent, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-            if (is_string($json) && $json !== '' && is_array($sent)) {
-                $sent = array_values($sent);
-                ap_redis_json_set($key, [
-                    'v' => 2,
-                    'created_at' => time(),
-                    'body' => $json,
-                    'first' => (string) ($sent[0]['id'] ?? ''),
-                    'last' => (string) ($sent[count($sent) - 1]['id'] ?? ''),
-                ], $secs);
-            }
+            ap_masto_timeline_page_cache_put($key, $statuses, $secs);
         } finally {
             if (function_exists('ap_redis_unlock')) {
                 ap_redis_unlock('tl-page-build:' . $key);
             }
         }
-        ap_masto_json_timeline($statuses, $path, $limit, $extraQuery);
+        $respond($statuses);
         return;
     }
     if (is_array($cached)) {
+        if ($after !== null) {
+            $decoded = json_decode($cached['body'], true);
+            $after(is_array($decoded) && array_is_list($decoded) ? $decoded : []);
+        }
         ap_masto_timeline_page_send($cached, $path, $limit, $extraQuery);
         return;
     }
     // Waited out without a result: build it here.
-    ap_masto_json_timeline($build(), $path, $limit, $extraQuery);
+    $respond($build());
+}
+
+/**
+ * Store a scroll page in the page cache. Stores what ap_masto_json would
+ * send (it adds the viewer's poll votes); the cache is per owner.
+ *
+ * @param list<array<string,mixed>> $statuses
+ */
+function ap_masto_timeline_page_cache_put(string $key, array $statuses, int $secs): void
+{
+    if (!function_exists('ap_redis_json_set') || $secs < 1) {
+        return;
+    }
+    $sent = function_exists('ap_masto_attach_remote_polls') ? ap_masto_attach_remote_polls($statuses) : $statuses;
+    $json = json_encode($sent, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if (!is_string($json) || $json === '' || !is_array($sent)) {
+        return;
+    }
+    $sent = array_values($sent);
+    ap_redis_json_set($key, [
+        'v' => 2,
+        'created_at' => time(),
+        'body' => $json,
+        'first' => (string) ($sent[0]['id'] ?? ''),
+        'last' => (string) ($sent[count($sent) - 1]['id'] ?? ''),
+    ], $secs);
 }
 
 function ap_masto_input(): array
@@ -2265,18 +2480,30 @@ function ap_masto_api(string $method, string $path): void
         // Bump after mobile-feed composition changes so cached RSS wrappers
         // from the previous compatibility page cannot be served again.
         $chronoExtra = ['mode' => 'chrono-v3'];
-        if (ap_masto_timeline_cache_try('/api/v1/timelines/home', $limit, $maxId, $sinceId, $chronoExtra)) {
+        // A plain head page (app launch: no max_id, no since_id) may be
+        // answered from the last head page for VAAK_MASTO_HOME_STALE_SECS and
+        // rebuilt after the response. Pull-to-refresh sends since_id and is
+        // always built fresh.
+        $plainHead = ($maxId === null || $maxId === '') && ($sinceId === null || $sinceId === '');
+        if (ap_masto_timeline_cache_try(
+            '/api/v1/timelines/home', $limit, $maxId, $sinceId, $chronoExtra, 45,
+            $plainHead ? ap_masto_home_stale_secs() : 0,
+            static function () use ($limit, $chronoExtra): void {
+                register_shutdown_function('ap_masto_home_refresh_after_response', $limit, $chronoExtra);
+            }
+        )) {
             return;
         }
         // Home = people you follow + your own posts (never DMs)
-        ap_masto_timeline_page_respond('/api/v1/timelines/home', $limit, $maxId, [], static function () use ($limit, $maxId, $sinceId, $chronoExtra): array {
-            $homeStatuses = ap_visibility_filter_statuses(
-                ap_masto_timeline_home_merged($limit, $maxId, $sinceId, true),
-                (int) ap_db_masto_owner_user_id()
-            );
-            ap_masto_timeline_cache_store($homeStatuses, '/api/v1/timelines/home', $limit, $maxId, $sinceId, $chronoExtra);
-            return $homeStatuses;
-        });
+        $build = static fn (): array => ap_masto_home_api_build($limit, $maxId, $sinceId, $chronoExtra);
+        if ($plainHead) {
+            $homeStatuses = ap_masto_home_head_build_once($limit, $chronoExtra, $build);
+            ap_masto_home_warm_next_after_response($limit, $homeStatuses);
+            ap_masto_json_timeline($homeStatuses, '/api/v1/timelines/home', $limit, []);
+            return;
+        }
+        ap_masto_timeline_page_respond('/api/v1/timelines/home', $limit, $maxId, [], $build,
+            static fn (array $page) => ap_masto_home_warm_next_after_response($limit, $page));
         return;
     }
 
