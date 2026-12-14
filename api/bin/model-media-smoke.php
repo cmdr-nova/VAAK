@@ -186,6 +186,11 @@ $check(str_contains($admin = (string) file_get_contents($api . '/ap-admin.php'),
 $waffy = '<p>first 3d waffy <a class="hashtag" href="https://gabboman.xyz/tags/came">#came</a></p><p><a href="https://gabboman.xyz/fediverse/post/1">View this post on gabboman.xyz to see the 3D model</a></p>';
 $check(!str_contains(ap_html_to_plain_text($waffy), 'View this post'), 'html-to-plain drops the Wafrn model notice');
 $check(str_contains(ap_html_to_plain_text($waffy), 'first 3d waffy'), 'html-to-plain keeps the post text');
+// A host with a digit after a dot stays whole; a glued next word still splits.
+$check(ap_plain_unglue_mentions('@ai6yr@m.ai6yr.org Yes') === '@ai6yr@m.ai6yr.org Yes', 'unglue keeps hosts like m.ai6yr.org whole');
+$check(ap_plain_unglue_mentions('@a@example.comHello') === '@a@example.com Hello', 'unglue still splits a glued capitalized word');
+$check(ap_plain_unglue_mentions('@a@example.com2nd') === '@a@example.com 2nd', 'unglue still splits a glued digit');
+$check(ap_plain_unglue_mentions('@a@hachyderm.exchange') === '@a@hachyderm.exchange', 'unglue keeps long TLDs');
 $check(str_contains((string) file_get_contents($api . '/assets/app/vaak-03.js'), '[contenteditable="true"], .media-model-card, model-viewer'), 'quote cards ignore clicks in the 3D viewer');
 
 // Shell wiring.
