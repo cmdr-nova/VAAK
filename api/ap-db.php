@@ -5926,8 +5926,11 @@ function ap_plain_unglue_mentions(string $text, array $knownUsernames = []): str
     // @user@host glued to the NEXT word ("@alice@example.comHello").
     // Only split when the following char is uppercase or a digit — never when it is
     // more lowercase letters (that just truncates real TLDs: exchange → exchang e).
+    // The host is atomic: without it the regex backtracks into a host with a
+    // digit after a dot ("@ai6yr@m.ai6yr.org" → "@ai6yr@m.ai 6yr.org").
+    // Matches the Rust unglue_mentions (no backtracking into the lookahead).
     $text = preg_replace(
-        '/(^|[^\w@])(@[\w]+@(?:[a-z0-9-]+\.)+[a-z]{2,})(?=[\p{Lu}\p{N}])/u',
+        '/(^|[^\w@])(@[\w]+@(?>(?:[a-z0-9-]+\.)+[a-z]{2,}))(?=[\p{Lu}\p{N}])/u',
         '$1$2 ',
         $text
     ) ?? $text;
