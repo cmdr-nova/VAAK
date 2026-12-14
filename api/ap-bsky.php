@@ -7374,6 +7374,8 @@ function ap_bsky_twin_local_actor_id(string $actorRef): string
 
 function ap_bsky_merge_follow_rows(array $base, array $extra): array
 {
+    // Rows only: a stray scalar would make usort's typed closure throw.
+    $base = array_values(array_filter($base, 'is_array'));
     $seen = [];
     foreach ($base as $row) {
         $aid = rtrim((string) ($row['actor_id'] ?? ''), '/');
@@ -7382,6 +7384,9 @@ function ap_bsky_merge_follow_rows(array $base, array $extra): array
         }
     }
     foreach ($extra as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
         $aid = rtrim((string) ($row['actor_id'] ?? ''), '/');
         if ($aid === '' || isset($seen[$aid])) {
             continue;
