@@ -9528,6 +9528,24 @@ function ap_local_banned_user_by_username(string $username, ?PDO $db = null): ?a
     }
 }
 
+/**
+ * A cached follow list is usable only as a list of row arrays. Anything else
+ * (a count object such as {"c":N} written by an older worker, a scalar) is a
+ * cache miss, so one bad Redis value can't take the signed-in app down.
+ */
+function ap_follow_graph_rows_valid(mixed $cached): bool
+{
+    if (!is_array($cached) || !array_is_list($cached)) {
+        return false;
+    }
+    foreach ($cached as $row) {
+        if (!is_array($row)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function ap_followers_list(?string $ownerActorId = null): array
 {
     $owner = rtrim((string) ($ownerActorId ?? ''), '/');
@@ -9550,7 +9568,7 @@ function ap_followers_list(?string $ownerActorId = null): array
     $redisKey = 'vaak:follow-graph:v1:followers:' . hash('sha256', $owner);
     if (function_exists('ap_redis_json_get')) {
         $cached = ap_redis_json_get($redisKey);
-        if (is_array($cached)) {
+        if (ap_follow_graph_rows_valid($cached)) {
             if (function_exists('ap_redis_relset_metric')) {
                 ap_redis_relset_metric('hit');
             }
@@ -9649,7 +9667,7 @@ function ap_following_list(?string $ownerActorId = null): array
     $redisKey = 'vaak:follow-graph:v1:following:' . hash('sha256', $owner);
     if (function_exists('ap_redis_json_get')) {
         $cached = ap_redis_json_get($redisKey);
-        if (is_array($cached)) {
+        if (ap_follow_graph_rows_valid($cached)) {
             if (function_exists('ap_redis_relset_metric')) {
                 ap_redis_relset_metric('hit');
             }

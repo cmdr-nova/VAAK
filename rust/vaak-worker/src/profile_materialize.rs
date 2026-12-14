@@ -53,6 +53,10 @@ impl FollowGraphPresentation {
         use sha2::{Digest,Sha256};
         format!("vaak:follow-graph:v1:{kind}:{}",hex::encode(Sha256::digest(actor.trim_end_matches('/').as_bytes())))
     }
+    fn count_key(kind:&str,actor:&str)->String{
+        use sha2::{Digest,Sha256};
+        format!("vaak:follow-graph:v1:{kind}-count:{}",hex::encode(Sha256::digest(actor.trim_end_matches('/').as_bytes())))
+    }
     fn cached(&self,kind:&str,actor:&str)->Option<Value>{self.memo.get(&Self::cache_key(kind,actor)).cloned()}
     async fn load(&self,db:&Client,kind:&str,actor:&str,guard:&dyn crate::profile_enrichment::CurrentEnrichmentGrant)->Result<(String,Value,bool,Option<Dependency>)>{
         let key=Self::cache_key(kind,actor);
@@ -60,7 +64,16 @@ impl FollowGraphPresentation {
         // Both lookups below only read. Callers check authority before the
         // cache write in retain and once after their graph loop.
         let _=guard;
-        if let Some(cfg)=&self.cfg{let cached=crate::profile_header::cache::read_json(cfg,&key).await;if let Some(value)=cached.filter(|v|v.is_array()||v.is_object()){return Ok((key,value,false,None))}}
+        // The list key holds PHP's full follow rows (ap_followers_list /
+        // ap_following_list) and is only ever read here: writing a count
+        // object into it crashed PHP, which sorts those rows. Counts are
+        // shared through PHP's {kind}-count key, {"count":N}.
+        if let Some(cfg)=&self.cfg{
+            let cached=crate::profile_header::cache::read_json(cfg,&key).await;
+            if let Some(value)=cached.filter(Value::is_array){return Ok((key,value,false,None))}
+            let counted=crate::profile_header::cache::read_json(cfg,&Self::count_key(kind,actor)).await;
+            if let Some(count)=counted.as_ref().and_then(|v|v.get("count")).and_then(Value::as_i64){return Ok((key,json!({"c":count.max(0)}),false,None))}
+        }
         // The card shows a count. COUNT(*) is the same number as the full list
         // and stays a current snapshot, without re-reading every follow row.
         let sql=match kind{
@@ -77,7 +90,11 @@ impl FollowGraphPresentation {
     async fn retain(&mut self,key:String,value:Value,write:bool){
         if write{if let Some(cfg)=&self.cfg{
             let ttl=std::env::var("VAAK_REDIS_RELSET_TTL").ok().and_then(|v|{let v=crate::library::card::php_trim(&v);if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()){Some(v.parse::<u64>().unwrap_or(u64::MAX))}else{None}}).unwrap_or(300).clamp(60,900);
-            crate::profile_header::cache::write_json(cfg,&key,&value,ttl).await;
+            // Only a fresh COUNT(*) is written, and only to the count key.
+            if let Some(count)=value.get("c").and_then(Value::as_i64){
+                let count_key=if let Some(hash)=key.strip_prefix("vaak:follow-graph:v1:followers:"){Some(format!("vaak:follow-graph:v1:followers-count:{hash}"))}else{key.strip_prefix("vaak:follow-graph:v1:following:").map(|hash|format!("vaak:follow-graph:v1:following-count:{hash}"))};
+                if let Some(count_key)=count_key{crate::profile_header::cache::write_json(cfg,&count_key,&json!({"count":count.max(0)}),ttl).await;}
+            }
         }}self.memo.insert(key,value);
     }
 }
