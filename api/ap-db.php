@@ -9164,9 +9164,77 @@ function ap_outbox_drop_profile_note_caches(array $note): void
 }
 
 /**
+ * Replies inside Bluesky threads are never sent to ActivityPub inboxes
+ * (ap_reply_parent_is_bluesky_side, skip_fedi). They stay out of the shared
+ * outbox and feeds too, so outbox crawlers do not pick them up with an
+ * at:// inReplyTo their server cannot open. This SQL part catches direct
+ * replies to Bluesky posts; ap_outbox_drop_bluesky_thread_rows() catches the
+ * rest of a chain (own replies under those replies).
+ */
+function ap_outbox_not_bsky_thread_sql(): string
+{
+    return "NOT (COALESCE(in_reply_to, '') LIKE 'at://%' OR COALESCE(in_reply_to, '') LIKE 'https://bsky.app/%')";
+}
+
+/** True when an in_reply_to value points into a Bluesky-side thread. */
+function ap_outbox_parent_in_bluesky_thread(string $parent, int $depth = 0): bool
+{
+    static $memo = [];
+    $parent = rtrim(trim($parent), '/');
+    if ($parent === '' || $depth > 8 || str_contains($parent, 'bsky.brid.gy')) {
+        return false;
+    }
+    if (str_starts_with($parent, 'at://') || str_starts_with($parent, 'https://bsky.app/')) {
+        return true;
+    }
+    if (!preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+/notes/#', $parent)) {
+        return false;
+    }
+    if (array_key_exists($parent, $memo)) {
+        return $memo[$parent];
+    }
+    try {
+        $st = ap_db()->prepare('SELECT in_reply_to, raw_create_json FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1');
+        $st->execute([$parent, $parent . '/']);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        return false;
+    }
+    if (!is_array($row)) {
+        return $memo[$parent] = false;
+    }
+    $raw = json_decode((string) ($row['raw_create_json'] ?? ''), true);
+    if (is_array($raw) && is_array($raw['object'] ?? null) && (($raw['object']['vaakOrigin'] ?? '') === 'bluesky')) {
+        return $memo[$parent] = true;
+    }
+    return $memo[$parent] = ap_outbox_parent_in_bluesky_thread((string) ($row['in_reply_to'] ?? ''), $depth + 1);
+}
+
+/**
+ * Drop rows that continue a Bluesky-side thread through one of the account's
+ * own notes (the SQL predicate already removed direct at:// / bsky.app replies).
+ *
+ * @param list<array<string,mixed>> $rows
+ * @return list<array<string,mixed>>
+ */
+function ap_outbox_drop_bluesky_thread_rows(array $rows): array
+{
+    $out = [];
+    foreach ($rows as $row) {
+        $parent = trim((string) ($row['in_reply_to'] ?? ''));
+        if ($parent !== '' && ap_outbox_parent_in_bluesky_thread($parent)) {
+            continue;
+        }
+        $out[] = $row;
+    }
+    return $out;
+}
+
+/**
  * ActivityPub outbox and RSS/Atom. Public and unlisted notes only.
  * NULL visibility counts as public. Private, local, and direct notes stay out,
  * and LIMIT applies after that predicate so they cannot hide a public note.
+ * Bluesky-thread replies stay out as well (see ap_outbox_not_bsky_thread_sql).
  *
  * @return list<array<string,mixed>>
  */
@@ -9183,10 +9251,11 @@ function ap_outbox_shared_list_page(string $actorKey, int $limit = 50, int $offs
         $st = ap_db()->prepare(
             "SELECT * FROM outbox_notes
              WHERE id LIKE ? AND COALESCE(visibility, 'public') IN ('public', 'unlisted')
+               AND " . ap_outbox_not_bsky_thread_sql() . "
              ORDER BY published DESC LIMIT ? OFFSET ?"
         );
         $st->execute([$prefix . '%', $limit, $offset]);
-        return $st->fetchAll() ?: [];
+        return ap_outbox_drop_bluesky_thread_rows($st->fetchAll() ?: []);
     } catch (Throwable $e) {
         return [];
     }
@@ -9197,7 +9266,8 @@ function ap_outbox_shared_count(string $actorKey): int
     return ap_outbox_cached_count(
         $actorKey,
         'vaak:profile:outbox-shared-count:v1:',
-        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') IN ('public', 'unlisted')"
+        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') IN ('public', 'unlisted') AND "
+            . ap_outbox_not_bsky_thread_sql()
     );
 }
 
