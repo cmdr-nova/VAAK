@@ -106,6 +106,44 @@ function ap_masto_note_unknown_route(): void
 }
 
 /**
+ * Time one stage of a Mastodon API request: the time since the previous
+ * mark (or the request start) is added to $name. A slow line lists the
+ * stages as stages=name:ms,... so the route report shows where a slow
+ * request spent its time. Same-name marks add up (one per account in
+ * relationships, say). Cheap: no output unless the request is slow.
+ */
+function ap_masto_stage(string $name): void
+{
+    if (!isset($GLOBALS['ap_masto_req']) || !is_array($GLOBALS['ap_masto_req'])) {
+        return;
+    }
+    $now = hrtime(true);
+    $prev = (int) ($GLOBALS['ap_masto_req']['stage_at'] ?? $GLOBALS['ap_masto_req']['t0'] ?? $now);
+    $GLOBALS['ap_masto_req']['stage_at'] = $now;
+    $stages = &$GLOBALS['ap_masto_req']['stages'];
+    if (!is_array($stages)) {
+        $stages = [];
+    }
+    if (!isset($stages[$name]) && count($stages) >= 16) {
+        $name = 'other';
+    }
+    $stages[$name] = ($stages[$name] ?? 0) + max(0, $now - $prev);
+}
+
+/** @param array<string,int> $stages name => ns */
+function ap_masto_stage_summary(array $stages): string
+{
+    $parts = [];
+    foreach ($stages as $name => $ns) {
+        $name = preg_replace('/[^a-z0-9_]/', '', strtolower((string) $name)) ?? '';
+        if ($name !== '') {
+            $parts[] = $name . ':' . intdiv((int) $ns, 1000000);
+        }
+    }
+    return $parts !== [] ? ' stages=' . implode(',', $parts) : '';
+}
+
+/**
  * Extra context for a [masto-slow] line: which query keys were sent (names
  * only, never values, and never access_token) and VAAK's own stage/source
  * response headers (X-VAAK-*, X-TL-*), so a slow route can be split into
@@ -163,6 +201,7 @@ function ap_masto_request_finish(): void
             $status,
             $cut ? 1 : 0,
             ap_masto_slow_log_detail($_GET, function_exists('headers_list') ? headers_list() : [])
+                . ap_masto_stage_summary(is_array($req['stages'] ?? null) ? $req['stages'] : [])
         );
         error_log('[masto-slow] ' . $slowLine);
     }

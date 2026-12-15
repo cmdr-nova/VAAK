@@ -2586,8 +2586,15 @@ function ap_masto_relationship_for_account_id(string $accountId): array
             = ap_masto_relationship_maps();
         $cacheAt = time();
     }
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('rel_maps');
+    }
 
     $actor = ap_masto_actor_id_from_account_id($accountId);
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('rel_actor');
+    }
+
     $following = isset($followById[$accountId]);
     $followedBy = false;
     $blocking = false;
@@ -2626,6 +2633,9 @@ function ap_masto_relationship_for_account_id(string $accountId): array
             : false;
         $muting = function_exists('ap_is_muted_actor') && ap_is_muted_actor($actor, ap_db_masto_owner_user_id());
     }
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('rel_block_mute');
+    }
 
     $requested = false;
     if (!$following && is_string($actor) && $actor !== ''
@@ -2635,6 +2645,9 @@ function ap_masto_relationship_for_account_id(string $accountId): array
         if ($sessionActor !== '') {
             $requested = ap_follow_request_pending($actor, $sessionActor);
         }
+    }
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('rel_requested');
     }
 
     return [
@@ -11856,7 +11869,13 @@ function ap_masto_timeline_public_merged(int $limit = 40, ?string $maxId = null,
     }
     $boosts = [];
     if (!$onlyMedia) {
-        $boosts = ap_masto_own_reblogs_as_statuses(max($ownCap * 3, 12), $maxId);
+        if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('home_own');
+    }
+    $boosts = ap_masto_own_reblogs_as_statuses(max($ownCap * 3, 12), $maxId);
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('home_boosts');
+    }
     }
 
     $all = array_merge($remote, $local, $boosts);
@@ -11969,6 +11988,9 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
         : max($limit + 10, 40);
     $remoteMeta = null;
     $remote = ap_masto_timeline_events('home', $remoteCap, $maxId, $sinceId, false, $standardApi, $remoteMeta);
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('home_follows');
+    }
     // Followed posts are read in bounded windows. When a window budget or the
     // hydrate cap stopped that read, followed posts older than where it
     // stopped were never looked at. Own posts, own boosts and tag posts come
@@ -12089,6 +12111,9 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     }
     }
 
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('home_tags');
+    }
     $ownerForDeprio = function_exists('ap_db_masto_owner_user_id')
         ? (int) ap_db_masto_owner_user_id()
         : (function_exists('ap_db_default_owner_user_id') ? (int) ap_db_default_owner_user_id() : 0);
@@ -12280,6 +12305,9 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
         if (count($out) >= $limit) {
             break;
         }
+    }
+    if (function_exists('ap_masto_stage')) {
+        ap_masto_stage('home_merge');
     }
     ap_timeline_perf_log('home-merge', $startedAt, [
         'limit' => $limit,

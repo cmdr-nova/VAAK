@@ -96,6 +96,7 @@ $routes = [
     "if (\$method === 'GET') {\n            ap_masto_require_token('read', 'read:blocks'" => 'read:blocks',
     "if (\$method === 'POST' || \$method === 'DELETE') {" => 'write:blocks',
     "'/api/v1/accounts/familiar_followers'" => 'read:follows',
+    "/featured_tags$#'" => 'read:accounts',
     '/api/v1/media/(\\d+)$#' => 'write:media',
     "if (\$method === 'GET') {\n            ap_masto_require_token('read', 'read:statuses');\n            if (\$id > 0)" => 'read:statuses',
     "if (\$id > 0 && in_array(\$method, ['DELETE', 'PUT'], true)) {" => 'write:statuses',

@@ -241,6 +241,15 @@ function ap_masto_gap_routes(string $method, string $path): bool
         return true;
     }
 
+    // VAAK has no featured hashtags yet. Answer with the empty list rather
+    // than the catch-all, so the route report stops counting it as missing.
+    if ((preg_match('#^/api/v1/accounts/\d+/featured_tags$#', $path) || $path === '/api/v1/featured_tags'
+        || $path === '/api/v1/featured_tags/suggestions') && $method === 'GET') {
+        ap_masto_require_token('read', 'read:accounts');
+        ap_masto_json([]);
+        return true;
+    }
+
     if (preg_match('#^/api/v1/media/(\d+)$#', $path, $m) && $method === 'DELETE') {
         ap_masto_require_token('write', 'write:media');
         require_once __DIR__ . '/ap-r2.php';
