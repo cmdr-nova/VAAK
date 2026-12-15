@@ -652,7 +652,7 @@ function ap_bsky_chat_unread_count(int $ownerUserId): int
         return 0;
     }
     try {
-        $st = ap_db()->prepare('SELECT peer_did, peer_handle, unread_count FROM bsky_chat_convos WHERE owner_user_id = ? AND muted = 0 AND unread_count > 0');
+        $st = ap_db()->prepare('SELECT peer_did, peer_handle, unread_count FROM bsky_chat_convos WHERE owner_user_id = ? AND muted = 0 AND unread_count > 0 AND status <> \'request\'');
         $st->execute([$ownerUserId]);
         return (int) array_sum(array_map(static fn (array $row): int => (int) $row['unread_count'],
             ap_bsky_chat_without_blocked($ownerUserId, $st->fetchAll())));
@@ -668,7 +668,7 @@ function ap_bsky_chat_unread_tip(int $ownerUserId): string
         return '';
     }
     try {
-        $st = ap_db()->prepare('SELECT peer_did, peer_handle, rev FROM bsky_chat_convos WHERE owner_user_id = ? AND unread_count > 0 AND muted = 0');
+        $st = ap_db()->prepare('SELECT peer_did, peer_handle, rev FROM bsky_chat_convos WHERE owner_user_id = ? AND unread_count > 0 AND muted = 0 AND status <> \'request\'');
         $st->execute([$ownerUserId]);
         $revs = array_map(static fn (array $row): string => (string) ($row['rev'] ?? ''),
             ap_bsky_chat_without_blocked($ownerUserId, $st->fetchAll()));

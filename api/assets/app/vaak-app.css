@@ -653,6 +653,22 @@
     .dm-peer-chip.dm-net-chip--bsky { background: rgba(32, 139, 254, .16); color: #5aa9ff; }
     .dm-net-chip { display: inline-block; font-size: .66rem; font-weight: 700; padding: 0 .4rem; border-radius: 999px; vertical-align: 1px; }
     .dm-net-chip--bsky { background: rgba(32, 139, 254, .16); color: #5aa9ff; }
+    .dm-net-chip--request { background: var(--primary-dim); color: var(--primary); }
+    .dm-net-chip--warn { background: rgba(255, 170, 40, .16); color: #ffb648; }
+    .dm-requests { margin-top: .4rem; border-top: 1px solid var(--border); }
+    .dm-requests-summary {
+      cursor: pointer; padding: .6rem .75rem; font-size: .84rem; font-weight: 700; color: var(--muted);
+      list-style: none; display: flex; align-items: center; gap: .4rem;
+    }
+    .dm-requests-summary::-webkit-details-marker { display: none; }
+    .dm-requests-summary::before { content: '▸'; font-size: .75rem; }
+    .dm-requests[open] > .dm-requests-summary::before { content: '▾'; }
+    .dm-requests-count { font-weight: 600; font-size: .75rem; padding: 0 .4rem; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); }
+    .dm-requests-hint { padding: 0 .75rem .45rem; font-size: .76rem; }
+    .dm-requests-only { padding: .75rem; }
+    .dm-fedi-request { border-color: var(--border); }
+    .dm-fedi-request > div:first-child { flex: 1 1 16rem; }
+    .dm-request-warn { flex: 1 1 100%; padding: .5rem .65rem; border-radius: 10px; background: rgba(255, 170, 40, .12); color: #ffcf85; font-size: .82rem; }
     .dm-bsky-scope, .dm-bsky-note { margin: .5rem .25rem; padding: .5rem .65rem; border: 1px solid rgba(32, 139, 254, .35); border-radius: 10px; font-size: .78rem; }
     .dm-bsky-shared { font-size: .85rem; }
     /* Bluesky reactions, request banner and conversation menu. */

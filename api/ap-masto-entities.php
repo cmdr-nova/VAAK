@@ -10403,6 +10403,9 @@ function ap_masto_notification_for_dm_id(array $parsed): ?array
         : ap_row_is_blocked($peer))) {
         return null;
     }
+    if (function_exists('ap_dm_peer_gate') && ap_dm_peer_gate($peer, $ownerUserId) !== 'open') {
+        return null;
+    }
     $createdAt = isset($row['created_at']) ? (string) $row['created_at'] : null;
     $id = ap_masto_notification_id_for_dm($dmId, $createdAt);
     return [
@@ -12558,6 +12561,10 @@ function ap_masto_conversations_list(int $limit = 40): array
 {
     $out = [];
     foreach (ap_dm_conversations($limit) as $c) {
+        // Message requests stay on the VAAK DM screen until accepted.
+        if (($c['gate'] ?? 'open') !== 'open') {
+            continue;
+        }
         $peer = $c['peer_actor_id'];
         $last = $c['last'];
         $out[] = [
@@ -12576,7 +12583,7 @@ function ap_masto_conversations_list(int $limit = 40): array
 function ap_masto_direct_timeline(int $limit = 40, ?string $maxId = null): array
 {
     $limit = max(1, min(80, $limit));
-    $rows = ap_dm_list_recent($limit * 2);
+    $rows = ap_dm_list_recent($limit * 2, null, true);
     $out = [];
     foreach ($rows as $row) {
         $sid = (int) ap_masto_dm_status_id((int) $row['id'], isset($row['created_at']) ? (string) $row['created_at'] : null);

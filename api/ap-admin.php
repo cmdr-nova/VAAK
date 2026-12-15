@@ -5283,6 +5283,38 @@ $vaakAdminOnlyActions = [
                 $error = $result['error'] ?? 'Could not publish draft.';
             }
         }
+    } elseif ($action === 'dm_request_action') {
+        // Fediverse message requests: Accept moves the conversation into the
+        // normal list (badge, push, Ice Cubes); Decline hides it and keeps
+        // later messages from that account silent.
+        $view = 'dms';
+        $reqPeer = rtrim(trim((string) ($_POST['peer'] ?? '')), '/');
+        $reqOp = (string) ($_POST['op'] ?? '');
+        $reqOk = str_starts_with($reqPeer, 'https://')
+            && in_array($reqOp, ['accept', 'decline'], true)
+            && ap_dm_peer_set_state($reqPeer, $reqOp === 'accept' ? 'accepted' : 'declined');
+        if (($_SERVER['HTTP_X_VAAK_DM'] ?? '') === '1') {
+            header('Content-Type: application/json; charset=utf-8');
+            header('Cache-Control: no-store');
+            if (!$reqOk) {
+                http_response_code(422);
+            }
+            echo json_encode([
+                'ok' => $reqOk,
+                'error' => $reqOk ? null : 'That request could not be updated.',
+                'href' => $reqOk && $reqOp === 'decline' ? '?view=dms' : '?view=dms&peer=' . rawurlencode($reqPeer),
+            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        if ($reqOk) {
+            $notice = $reqOp === 'accept' ? 'Request accepted.' : 'Request declined. Later messages from this account stay silent.';
+            if ($reqOp === 'accept') {
+                $_GET['peer'] = $reqPeer;
+            }
+        } else {
+            $error = 'That request could not be updated.';
+            $_GET['peer'] = $reqPeer;
+        }
     } elseif ($action === 'bsky_dm_action') {
         // Bluesky conversation actions: accept/decline a request, mute, leave, react.
         $view = 'dms';
@@ -7452,17 +7484,14 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'notif_unread') {
     }
     $unreadSrc = preg_replace('/[^a-z0-9_-]+/i', '', (string) ($GLOBALS['ap_notif_unread_source'] ?? 'php')) ?: 'php';
     header('X-VAAK-Notif-Unread-Source: ' . $unreadSrc);
-    $dmCount = function_exists('ap_dm_unread_count') ? ap_dm_unread_count() : 0;
+    $dmCount = 0;
     $latestDmId = '';
     $ownerForBadge = function_exists('admin_owner_user_id') ? admin_owner_user_id() : (int) ($vaakUser['id'] ?? 0);
     try {
-        $dmLatest = ap_db()->prepare(
-            "SELECT id FROM direct_messages
-             WHERE owner_user_id = ? AND direction = 'in' AND read_at IS NULL AND deleted_at IS NULL
-             ORDER BY id DESC LIMIT 1"
-        );
-        $dmLatest->execute([$ownerForBadge]);
-        $latestDmId = (string) ($dmLatest->fetchColumn() ?: '');
+        // Message requests (ap_dm_peer_gate) neither count nor chime.
+        $dmSummary = ap_dm_unread_summary($ownerForBadge > 0 ? $ownerForBadge : null);
+        $dmCount = $dmSummary['count'];
+        $latestDmId = $dmSummary['latest_id'] > 0 ? (string) $dmSummary['latest_id'] : '';
     } catch (Throwable $e) {
         // Keep the badge endpoint usable if DM metadata is temporarily busy.
     }
@@ -18981,6 +19010,9 @@ function admin_dm_conversation_list_html(array $conversations, string $activePee
     }
     // Each row keeps its time so fediverse and Bluesky conversations interleave.
     $items = [];
+    // Fediverse message requests (ap_dm_peer_gate) get their own folded group.
+    $requestItems = [];
+    $requestOpen = false;
     foreach ($bskyConversations as $bskyConversation) {
         if (is_array($bskyConversation)) {
             $items[] = admin_bsky_dm_conversation_row($bskyConversation, $activeBsky, $ownBskyDid);
@@ -19024,17 +19056,42 @@ function admin_dm_conversation_list_html(array $conversations, string $activePee
         if ($lastAt !== '') {
             $html .= '<time class="dm-conversation-time" datetime="' . h($lastAt) . '">' . h(relative_time($lastAt)) . '</time>';
         }
-        $html .= '</span><span class="dm-conversation-preview">' . h($preview) . '</span></span>';
+        $isRequest = ($conversation['gate'] ?? 'open') === 'request';
+        $chips = '';
+        if ($isRequest) {
+            $chips .= '<span class="dm-net-chip dm-net-chip--request">Request</span> ';
+            if (function_exists('ap_dm_peer_asks_for_money') && ap_dm_peer_asks_for_money($peer)) {
+                $chips .= '<span class="dm-net-chip dm-net-chip--warn">Asks for money</span> ';
+            }
+        }
+        $html .= '</span><span class="dm-conversation-preview">' . $chips . h($preview) . '</span></span>';
         if ($unread > 0) {
             $html .= '<span class="nav-badge dm-conversation-badge">' . ($unread > 99 ? '99+' : (string) $unread) . '</span>';
         }
         $html .= '</a>';
         $ts = $lastAt !== '' ? strtotime($lastAt) : false;
+        if ($isRequest) {
+            $requestItems[] = ['ts' => $ts !== false ? $ts : 0, 'html' => $html];
+            $requestOpen = $requestOpen || $peer === $activePeer;
+            continue;
+        }
         $items[] = ['ts' => $ts !== false ? $ts : 0, 'html' => $html];
     }
     // Newest activity first; a stable sort keeps each network's own order on ties.
     usort($items, static fn (array $a, array $b): int => $b['ts'] <=> $a['ts']);
     $html = implode('', array_column($items, 'html'));
+    if ($requestItems !== []) {
+        usort($requestItems, static fn (array $a, array $b): int => $b['ts'] <=> $a['ts']);
+        $n = count($requestItems);
+        if ($html === '') {
+            $html = '<div class="meta dm-requests-only">No conversations yet.</div>';
+        }
+        $html .= '<details class="dm-requests"' . ($requestOpen ? ' open' : '') . '>'
+            . '<summary class="dm-requests-summary">Message requests <span class="dm-requests-count">' . $n . '</span></summary>'
+            . '<div class="meta dm-requests-hint">From people you don’t follow and haven’t written to. They don’t notify you until you accept or reply.</div>'
+            . implode('', array_column($requestItems, 'html'))
+            . '</details>';
+    }
     return $html !== '' ? $html : admin_mascot_empty('No direct messages yet.');
 }
 
@@ -28865,13 +28922,8 @@ try {
         ? (function_exists('admin_owner_user_id') ? admin_owner_user_id() : (int) ($vaakUser['id'] ?? 0))
         : 0;
     if ($ownerForDmSeed > 0 && $view !== 'account_switcher') {
-        $dmSeedSt = ap_db()->prepare(
-            "SELECT id FROM direct_messages
-             WHERE owner_user_id = ? AND direction = 'in' AND read_at IS NULL AND deleted_at IS NULL
-             ORDER BY id DESC LIMIT 1"
-        );
-        $dmSeedSt->execute([$ownerForDmSeed]);
-        $dmLatestIdNav = (string) ($dmSeedSt->fetchColumn() ?: '');
+        $dmSeedLatest = ap_dm_unread_summary($ownerForDmSeed)['latest_id'];
+        $dmLatestIdNav = $dmSeedLatest > 0 ? (string) $dmSeedLatest : '';
         if (ap_bsky_chat_ready_for($ownerForDmSeed)) {
             $dmLatestIdNav = admin_dm_unread_tip_join($dmLatestIdNav, ap_bsky_chat_unread_tip($ownerForDmSeed));
         }
@@ -32645,6 +32697,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           }
           $dmPeerBlocked = $dmPeer !== '' && function_exists('ap_is_blocked_actor')
               && ap_is_blocked_actor($dmPeer);
+          $dmPeerGate = $dmPeer !== '' && !$dmPeerBlocked ? ap_dm_peer_gate($dmPeer) : 'open';
           // Bluesky DMs (VAAK_BSKY_DMS=1 and a connected Bluesky account).
           $dmBskyOn = ap_bsky_chat_ready_for((int) $vaakOwnerId);
           $dmBskyConvoId = $dmBskyOn && $dmPeer === '' ? trim((string) ($_GET['bsky'] ?? '')) : '';
@@ -32832,6 +32885,37 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             </div>
             <?php if ($dmPeerBlocked): ?>
               <div class="empty" style="margin-top:1rem">This conversation is unavailable because this account is blocked. Unblock the account before exchanging messages.</div>
+            <?php endif; ?>
+            <?php if ($dmPeerGate !== 'open'):
+              $dmReqMoney = ap_dm_peer_asks_for_money($dmPeer);
+            ?>
+              <div class="dm-bsky-request dm-fedi-request" role="note">
+                <?php if ($dmPeerGate === 'declined'): ?>
+                  <div>You declined messages from <b><?= h(actor_display_name($dmPeer)) ?></b>. New ones arrive silently. Accept to bring the conversation back, or reply to them.</div>
+                <?php else: ?>
+                  <div><b><?= h(actor_display_name($dmPeer)) ?></b> isn’t someone you follow. This is a message request, so it won’t notify you until you accept or reply.</div>
+                <?php endif; ?>
+                <?php if ($dmReqMoney): ?>
+                  <div class="dm-request-warn">This account is asking you for money in a message you didn’t ask for. That is the most common DM scam on the fediverse, often a like on one of your posts followed by repeated messages, and a verified link in a bio doesn’t change it. If you didn’t start this conversation, decline or report.</div>
+                <?php endif; ?>
+                <div class="dm-bsky-request-actions">
+                  <form method="post" action="?view=dms&amp;peer=<?= urlencode($dmPeer) ?>" data-dm-action data-ajax-submit="1">
+                    <input type="hidden" name="action" value="dm_request_action">
+                    <input type="hidden" name="peer" value="<?= h($dmPeer) ?>">
+                    <input type="hidden" name="op" value="accept">
+                    <button class="btn btn-primary" type="submit">Accept</button>
+                  </form>
+                  <?php if ($dmPeerGate !== 'declined'): ?>
+                  <form method="post" action="?view=dms" data-dm-action data-ajax-submit="1" data-dm-confirm="Tap again to decline">
+                    <input type="hidden" name="action" value="dm_request_action">
+                    <input type="hidden" name="peer" value="<?= h($dmPeer) ?>">
+                    <input type="hidden" name="op" value="decline">
+                    <button class="btn btn-ghost" type="submit">Decline</button>
+                  </form>
+                  <?php endif; ?>
+                  <a class="btn btn-ghost" href="?view=report&amp;report_target=<?= urlencode($dmPeer) ?>&amp;from=dms">Report</a>
+                </div>
+              </div>
             <?php endif; ?>
             <div id="dm-thread" class="dm-thread" role="log" aria-label="Messages" data-dm-last-id="<?= (int) $dmLastId ?>">
               <?php if (!$thread && !$dmPeerBlocked): ?>
