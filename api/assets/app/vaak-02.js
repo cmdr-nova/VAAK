@@ -305,7 +305,12 @@
                 .then(function (res) { return res.ok ? res.json() : null; })
                 .then(function (data) {
                   if (!alive || !data || !data.ok || typeof data.html !== 'string') return;
+                  // Keep "Message requests" open or shut across live refreshes.
+                  const reqWas = list.querySelector('details.dm-requests');
+                  const reqOpen = reqWas ? reqWas.open : null;
                   list.innerHTML = data.html;
+                  const reqNow = list.querySelector('details.dm-requests');
+                  if (reqNow && reqOpen !== null) reqNow.open = reqOpen || reqNow.open;
                   applyFilter();
                   if (data.bsky_scope === false && !document.getElementById('dm-bsky-scope')) {
                     const note = document.createElement('div');
@@ -470,6 +475,8 @@
               row.hidden = !hit;
               if (hit) shown += 1;
             });
+            const req = list.querySelector('details.dm-requests');
+            if (req && q && req.querySelector('.dm-conversation-row:not([hidden])')) req.open = true;
             if (empty) empty.hidden = shown > 0 || !q;
           }
           if (filterInput) filterInput.addEventListener('input', applyFilter);

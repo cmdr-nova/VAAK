@@ -18422,6 +18422,10 @@ function ap_dm_store(array $row): array
     }
     $created = (string) ($row['created_at'] ?? ap_db_now());
     $readAt = $direction === 'out' ? $created : ($row['read_at'] ?? null);
+    if ($direction === 'in' && $readAt === null && ap_dm_peer_gate($peer, $ownerUserId) === 'declined') {
+        // Declined peers: keep the message, never light a badge for it.
+        $readAt = $created;
+    }
     try {
         ap_db()->prepare(
             'INSERT INTO direct_messages (owner_user_id, owner_actor_id, created_at, activity_id, object_id, peer_actor_id, direction, content, in_reply_to, media_urls, read_at, deleted_at, attachments_json)
@@ -18453,8 +18457,12 @@ function ap_dm_store(array $row): array
         $storedRow = $st->fetch();
         $id = (int) ($storedRow['id'] ?? 0);
         $storedCreated = (string) ($storedRow['created_at'] ?? $created);
+        if ($direction === 'out') {
+            ap_dm_gate_reset($ownerUserId);
+        }
         // Inbound DMs: push to the owner's browsers/apps (best-effort).
-        if ($id > 0 && $direction === 'in') {
+        // Message requests and declined peers arrive silently.
+        if ($id > 0 && $direction === 'in' && ap_dm_peer_gate($peer, $ownerUserId) === 'open') {
             try {
                 if (!function_exists('ap_webpush_notify_event')) {
                     $wp = __DIR__ . '/ap-webpush.php';
@@ -18521,7 +18529,7 @@ function ap_dm_by_object_id(string $objectId, ?int $ownerUserId = null): ?array
 }
 
 /** @return list<array<string,mixed>> */
-function ap_dm_list_recent(int $limit = 80, ?int $ownerUserId = null): array
+function ap_dm_list_recent(int $limit = 80, ?int $ownerUserId = null, bool $openOnly = false): array
 {
     $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
     $limit = max(1, min(200, $limit));
@@ -18532,6 +18540,9 @@ function ap_dm_list_recent(int $limit = 80, ?int $ownerUserId = null): array
     $out = [];
     foreach ($st->fetchAll() as $row) {
         if (ap_is_blocked_actor((string) ($row['peer_actor_id'] ?? ''))) {
+            continue;
+        }
+        if ($openOnly && ap_dm_peer_gate((string) ($row['peer_actor_id'] ?? ''), $ownerUserId) !== 'open') {
             continue;
         }
         $out[] = $row;
@@ -18608,6 +18619,10 @@ function ap_dm_conversations(int $limit = 40, ?int $ownerUserId = null): array
         if (ap_is_blocked_actor($peer)) {
             continue;
         }
+        $gate = ap_dm_peer_gate($peer, $ownerUserId);
+        if ($gate === 'declined') {
+            continue;
+        }
         $last = ap_dm_by_id((int) $row['last_id'], $ownerUserId);
         if (!$last) {
             continue;
@@ -18617,6 +18632,7 @@ function ap_dm_conversations(int $limit = 40, ?int $ownerUserId = null): array
             'last' => $last,
             'unread' => (int) ($row['unread'] ?? 0),
             'last_id' => (int) $row['last_id'],
+            'gate' => $gate,
         ];
         if (count($out) >= $limit) {
             break;
@@ -18624,8 +18640,9 @@ function ap_dm_conversations(int $limit = 40, ?int $ownerUserId = null): array
     }
     // Unread threads first, then newest activity — makes unopened DMs obvious.
     usort($out, static function (array $a, array $b): int {
-        $ua = ((int) ($a['unread'] ?? 0)) > 0 ? 1 : 0;
-        $ub = ((int) ($b['unread'] ?? 0)) > 0 ? 1 : 0;
+        // Requests never jump the queue, even when unread.
+        $ua = ((int) ($a['unread'] ?? 0)) > 0 && ($a['gate'] ?? 'open') === 'open' ? 1 : 0;
+        $ub = ((int) ($b['unread'] ?? 0)) > 0 && ($b['gate'] ?? 'open') === 'open' ? 1 : 0;
         if ($ua !== $ub) {
             return $ub <=> $ua;
         }
@@ -18667,14 +18684,227 @@ function ap_dm_mark_peer_read(string $peerActorId, ?int $ownerUserId = null): vo
 
 function ap_dm_unread_count(?int $ownerUserId = null): int
 {
+    return ap_dm_unread_summary($ownerUserId)['count'];
+}
+
+/* ----------------- DM message requests ----------------- */
+
+/**
+ * Message requests for fediverse DMs. A conversation stays a request while
+ * nobody on the owner's side has spoken to the peer: the owner does not
+ * follow them, never sent them a DM, and never pressed Accept. Requests are
+ * kept and readable on the DM screen, but they do not count toward the
+ * unread badge, do not chime or push, and stay out of Mastodon API
+ * conversations (Ice Cubes). Decline hides the conversation for good, and
+ * later messages from that peer arrive silently. Replying, following or
+ * starting a new message to them opens it again.
+ *
+ * VAAK_DM_REQUESTS=0 turns the whole gate off (every conversation is open).
+ */
+function ap_dm_requests_enabled(): bool
+{
+    $v = getenv('VAAK_DM_REQUESTS');
+    return !is_string($v) || trim($v) !== '0';
+}
+
+/** @return array<string,string> peer => accepted|declined */
+function ap_dm_peer_states(int $ownerUserId, bool $fresh = false): array
+{
+    static $memo = [];
+    if ($fresh) {
+        unset($memo[$ownerUserId]);
+    }
+    if (isset($memo[$ownerUserId])) {
+        return $memo[$ownerUserId];
+    }
+    $out = [];
+    try {
+        $st = ap_db()->prepare('SELECT peer_actor_id, state FROM dm_peer_requests WHERE owner_user_id = ?');
+        $st->execute([$ownerUserId]);
+        foreach ($st->fetchAll() as $row) {
+            $out[ap_dm_peer_key((string) $row['peer_actor_id'])] = (string) $row['state'];
+        }
+    } catch (Throwable $e) {
+        // Table not migrated yet: every peer falls back to the follow/outbound rule.
+    }
+    return $memo[$ownerUserId] = $out;
+}
+
+/** @return array<string,true> peers the owner has sent at least one DM to */
+function ap_dm_outbound_peers(int $ownerUserId, bool $fresh = false): array
+{
+    static $memo = [];
+    if ($fresh) {
+        unset($memo[$ownerUserId]);
+    }
+    if (isset($memo[$ownerUserId])) {
+        return $memo[$ownerUserId];
+    }
+    $out = [];
+    try {
+        $st = ap_db()->prepare(
+            "SELECT DISTINCT peer_actor_id FROM direct_messages
+             WHERE owner_user_id = ? AND direction = 'out' AND deleted_at IS NULL"
+        );
+        $st->execute([$ownerUserId]);
+        foreach ($st->fetchAll() as $row) {
+            $out[ap_dm_peer_key((string) $row['peer_actor_id'])] = true;
+        }
+    } catch (Throwable $e) {
+        $out = [];
+    }
+    return $memo[$ownerUserId] = $out;
+}
+
+/** Drop the per-request memos after a send or an Accept/Decline. */
+function ap_dm_gate_reset(int $ownerUserId): void
+{
+    ap_dm_peer_states($ownerUserId, true);
+    ap_dm_outbound_peers($ownerUserId, true);
+}
+
+/**
+ * 'open' (normal conversation), 'request' (waiting for the owner) or
+ * 'declined' (hidden; later messages stay silent).
+ */
+function ap_dm_peer_gate(string $peerActorId, ?int $ownerUserId = null): string
+{
+    if (!ap_dm_requests_enabled()) {
+        return 'open';
+    }
+    $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
+    $peer = ap_dm_peer_key($peerActorId);
+    if ($peer === '' || $ownerUserId < 1) {
+        return 'open';
+    }
+    $state = ap_dm_peer_states($ownerUserId)[$peer] ?? '';
+    if ($state === 'accepted') {
+        return 'open';
+    }
+    if (isset(ap_dm_outbound_peers($ownerUserId)[$peer])) {
+        return 'open';
+    }
+    $ownerActor = function_exists('ap_db_owner_actor_id_for_user_id')
+        ? rtrim(ap_db_owner_actor_id_for_user_id($ownerUserId), '/')
+        : '';
+    // Accounts on this server were invited by the operator: never a request.
+    $ownHost = $ownerActor !== '' ? strtolower((string) parse_url($ownerActor, PHP_URL_HOST)) : '';
+    $peerHost = strtolower((string) parse_url($peer, PHP_URL_HOST));
+    if ($ownHost !== '' && $peerHost === $ownHost) {
+        return 'open';
+    }
+    if ($state === 'declined') {
+        return 'declined';
+    }
+    try {
+        if (function_exists('ap_actor_is_followed') && ap_actor_is_followed($peer, $ownerActor !== '' ? $ownerActor : null)) {
+            return 'open';
+        }
+    } catch (Throwable $e) {
+        return 'open';
+    }
+    return 'request';
+}
+
+function ap_dm_peer_set_state(string $peerActorId, string $state, ?int $ownerUserId = null): bool
+{
+    $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
+    $peer = ap_dm_peer_key($peerActorId);
+    if ($ownerUserId < 1 || $peer === '' || !str_starts_with($peer, 'https://')
+        || !in_array($state, ['accepted', 'declined'], true)) {
+        return false;
+    }
+    try {
+        ap_db()->prepare(
+            'INSERT INTO dm_peer_requests (owner_user_id, peer_actor_id, state, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(owner_user_id, peer_actor_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at'
+        )->execute([$ownerUserId, $peer, $state, ap_db_now()]);
+    } catch (Throwable $e) {
+        error_log('[ap-dm] request state: ' . $e->getMessage());
+        return false;
+    }
+    if ($state === 'declined') {
+        // Nothing from a declined peer should keep the badge lit.
+        try {
+            ap_db()->prepare(
+                "UPDATE direct_messages SET read_at = ?
+                 WHERE owner_user_id = ? AND peer_actor_id = ? AND direction = 'in' AND read_at IS NULL"
+            )->execute([ap_db_now(), $ownerUserId, $peer]);
+        } catch (Throwable $e) {
+            error_log('[ap-dm] decline mark read: ' . $e->getMessage());
+        }
+    }
+    ap_dm_gate_reset($ownerUserId);
+    return true;
+}
+
+/**
+ * Plain-text hint for the requests list: the message asks for money or a
+ * donation. Only shown next to requests, never used to hide anything.
+ */
+function ap_dm_text_asks_for_money(string $text): bool
+{
+    $t = strtolower(html_entity_decode(strip_tags($text), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    if ($t === '') {
+        return false;
+    }
+    if (preg_match('~gofundme\.|chuffed\.org|paypal\.(?:me|com)|ko-fi\.com|buymeacoffee\.|cash\.app|venmo\.com|wise\.com/pay|\b(?:usdt|btc|bitcoin|crypto) ?wallet\b~', $t)) {
+        return true;
+    }
+    $money = preg_match('~\b(?:donat(?:e|ion|ions|ing)|fundrais\w*|campaign|small amount|any amount|financial(?:ly)? help|send money|support us|support my family)\b~', $t) === 1;
+    $plea = preg_match('~\b(?:gaza|palestin\w*|tent|family|children|kids|baby|starv\w*|famine|rent|surgery|share (?:my|this|the) post|quote my post|i beg you|please help)\b~', $t) === 1;
+    return $money && $plea;
+}
+
+/** True when one of the peer's latest inbound DMs asks for money (requests list hint). */
+function ap_dm_peer_asks_for_money(string $peerActorId, ?int $ownerUserId = null): bool
+{
+    $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
+    try {
+        $st = ap_db()->prepare(
+            "SELECT content FROM direct_messages
+             WHERE owner_user_id = ? AND peer_actor_id = ? AND direction = 'in' AND deleted_at IS NULL
+             ORDER BY id DESC LIMIT 10"
+        );
+        $st->execute([$ownerUserId, ap_dm_peer_key($peerActorId)]);
+        foreach ($st->fetchAll() as $row) {
+            if (ap_dm_text_asks_for_money((string) ($row['content'] ?? ''))) {
+                return true;
+            }
+        }
+    } catch (Throwable $e) {
+        return false;
+    }
+    return false;
+}
+
+/**
+ * Unread DMs per open conversation: count plus the newest unread id, so the
+ * badge, the chime tip and the DM screen agree on what counts.
+ *
+ * @return array{count:int,latest_id:int}
+ */
+function ap_dm_unread_summary(?int $ownerUserId = null): array
+{
     $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
     $st = ap_db()->prepare(
-        "SELECT COUNT(*) AS c FROM direct_messages
-         WHERE owner_user_id = ? AND deleted_at IS NULL AND direction = 'in' AND read_at IS NULL"
+        "SELECT peer_actor_id, COUNT(*) AS c, MAX(id) AS last_id FROM direct_messages
+         WHERE owner_user_id = ? AND deleted_at IS NULL AND direction = 'in' AND read_at IS NULL
+         GROUP BY peer_actor_id"
     );
     $st->execute([$ownerUserId]);
-    $row = $st->fetch();
-    return (int) ($row['c'] ?? 0);
+    $count = 0;
+    $latest = 0;
+    foreach ($st->fetchAll() as $row) {
+        $peer = (string) ($row['peer_actor_id'] ?? '');
+        if ($peer === '' || ap_is_blocked_actor($peer) || ap_dm_peer_gate($peer, $ownerUserId) !== 'open') {
+            continue;
+        }
+        $count += (int) ($row['c'] ?? 0);
+        $latest = max($latest, (int) ($row['last_id'] ?? 0));
+    }
+    return ['count' => $count, 'latest_id' => $latest];
 }
 
 function ap_dm_conversation_id(string $peerActorId): string

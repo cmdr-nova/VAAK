@@ -63,6 +63,7 @@ $check(
         '20261104_inbox_route_shadow_postgres.sql',
         '20261109_phyrian_sl_links_postgres.sql',
         '20261109_phyrian_grid_lineage_worlds_postgres.sql',
+        '20261215_dm_peer_requests_postgres.sql',
     ],
     'deploy runner picks up the clans migration and the quote-target table'
 );
