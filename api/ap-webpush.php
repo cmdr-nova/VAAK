@@ -492,6 +492,16 @@ function ap_webpush_notify_event(
                 require_once $ent;
             }
         }
+        // A first-time sender (Rust-routed follows/likes/boosts never store
+        // the actor document) would title the push with its server name, and
+        // Ice Cubes caches the notification it fetches for this push.
+        if ($actorId !== '' && function_exists('ap_remote_actor_resolve_now')) {
+            try {
+                ap_remote_actor_resolve_now($actorId);
+            } catch (Throwable $e) {
+                error_log('[ap-webpush] sender resolve: ' . $e->getMessage());
+            }
+        }
         $icon = 'https://mkultra.monster/img/avatar/default.jpg';
         $acct = $actorId;
         if ($actorId !== '' && function_exists('ap_masto_remote_account')) {

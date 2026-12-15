@@ -69,6 +69,7 @@ php_tests=(
   api/bin/remote-avatar-refresh-smoke.php
   api/bin/outbox-backfill-smoke.php
   api/bin/follow-notify-actor-name-smoke.php
+  api/bin/notif-sender-resolve-smoke.php
   api/bin/quote-author-best-known-smoke.php
   api/bin/quote-media-placeholder-smoke.php
   api/bin/bite-queue-smoke.php

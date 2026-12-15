@@ -19652,8 +19652,16 @@ function ap_remote_actor_ensure(string $actorId, bool $allowFetch = true): ?arra
     }
     static $memo = [];
     static $negativeUntil = [];
+    // A placeholder memo (no real handle yet) does not answer a fetching call:
+    // long-lived workers (inbox drain) would otherwise keep a new follower's
+    // server name for the rest of the run. The negative cache still applies.
     if (isset($memo[$actorId])) {
-        return $memo[$actorId];
+        $memoPlaceholder = ap_remote_actor_username_is_placeholder(
+            isset($memo[$actorId]['username']) ? (string) $memo[$actorId]['username'] : null
+        );
+        if (!$allowFetch || !$memoPlaceholder || (($negativeUntil[$actorId] ?? 0) > time())) {
+            return $memo[$actorId];
+        }
     }
     $row = ap_remote_actor_get($actorId);
     // Refresh profile metadata periodically even when a usable row exists.
@@ -19709,6 +19717,40 @@ function ap_remote_actor_ensure(string $actorId, bool $allowFetch = true): ?arra
     }
     $memo[$actorId] = $row;
     return $row;
+}
+
+/**
+ * Fetch one notification sender now when remote_actors has no real handle
+ * for it yet (new follower, first like from a Mastodon /ap/users/{snowflake}
+ * actor). Push titles and GET /api/v1/notifications/{id} call this, so Ice
+ * Cubes paints the account instead of its server name and does not keep
+ * that placeholder in its list. Known actors cost one cached read; timelines
+ * keep allowFetch=false.
+ */
+function ap_remote_actor_resolve_now(string $actorId): ?array
+{
+    $actorId = rtrim(trim($actorId), '/');
+    if ($actorId === '' || !str_starts_with(strtolower($actorId), 'https://')
+        || !filter_var($actorId, FILTER_VALIDATE_URL)) {
+        return null;
+    }
+    $host = strtolower((string) (parse_url($actorId, PHP_URL_HOST) ?? ''));
+    // Bluesky profile IRIs and Nostr notifiers have no AS2 document to fetch.
+    if ($host === '' || $host === 'bsky.app' || $host === 'njump.me') {
+        return ap_remote_actor_get($actorId);
+    }
+    if (function_exists('ap_masto_is_local_actor_url') && ap_masto_is_local_actor_url($actorId)) {
+        return null;
+    }
+    // Long-lived workers memo rows per process: re-read, a warm may have landed.
+    unset($GLOBALS['ap_remote_actor_memo'][$actorId], $GLOBALS['vaak_ap_actor_memo'][$actorId]);
+    $row = ap_remote_actor_get($actorId);
+    if (is_array($row) && !ap_remote_actor_username_is_placeholder(
+        isset($row['username']) ? (string) $row['username'] : null
+    )) {
+        return $row;
+    }
+    return ap_remote_actor_ensure($actorId, true);
 }
 
 /**

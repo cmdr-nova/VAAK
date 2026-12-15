@@ -4984,7 +4984,8 @@ function ap_masto_remote_account(string $actorId, bool $allowFetch = false): arr
     $actorId = rtrim(trim($actorId), '/');
     static $memo = [];
     $memoKey = $actorId . ':' . ($allowFetch ? '1' : '0');
-    if (isset($memo[$memoKey])) {
+    // 'user' is the unresolved placeholder: rebuild it, the row may be real now.
+    if (isset($memo[$memoKey]) && ($memo[$memoKey]['username'] ?? '') !== 'user') {
         if (!empty($GLOBALS['vaak_search_collect_account_sources'])) $GLOBALS['vaak_search_account_sources'][hash('sha256',json_encode($memo[$memoKey],JSON_THROW_ON_ERROR))]??=$actorId;
         return $memo[$memoKey];
     }
@@ -10401,6 +10402,23 @@ function ap_masto_notification_for_dm_id(array $parsed): ?array
     ];
 }
 
+/**
+ * Ice Cubes reads GET /api/v1/notifications/{id} for every push and keeps
+ * that answer. Resolve an unknown sender first so it never shows the
+ * server's name in place of the account.
+ */
+function ap_masto_notification_resolve_sender(string $actorId): void
+{
+    if ($actorId === '' || !function_exists('ap_remote_actor_resolve_now')) {
+        return;
+    }
+    try {
+        ap_remote_actor_resolve_now($actorId);
+    } catch (Throwable $e) {
+        error_log('[ap-masto] notification sender resolve: ' . $e->getMessage());
+    }
+}
+
 function ap_masto_notification_by_id(string $id): ?array
 {
     $parsed = ap_masto_parse_notification_id((int) $id);
@@ -10435,6 +10453,7 @@ function ap_masto_notification_by_id(string $id): ?array
         if (!is_array($row) || !ap_masto_notification_id_matches_row($parsed, $row)) {
             return null;
         }
+        ap_masto_notification_resolve_sender((string) ($row['actor_id'] ?? ''));
         return ap_masto_notification_entity(['kind' => 'follow', 'row' => $row]);
     }
     $ownerUserId = ap_db_default_owner_user_id();
@@ -10446,6 +10465,7 @@ function ap_masto_notification_by_id(string $id): ?array
     if (!is_array($row) || !ap_masto_notification_id_matches_row($parsed, $row)) {
         return null;
     }
+    ap_masto_notification_resolve_sender((string) ($row['actor_id'] ?? ''));
     $ent = ap_masto_notification_entity(['kind' => 'mention', 'row' => $row]);
     if (!is_array($ent) || !function_exists('ap_notifications_apply_viewer_filters')) {
         return is_array($ent) ? $ent : null;
