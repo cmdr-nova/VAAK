@@ -2064,6 +2064,7 @@ function ap_masto_api(string $method, string $path): void
             // row — include self so local account search hits are visible.
             $out[] = ap_masto_relationship_for_account_id($id);
         }
+        ap_masto_stage('rel_other');
         ap_masto_json($out);
         return;
     }
@@ -2295,7 +2296,10 @@ function ap_masto_api(string $method, string $path): void
         $GLOBALS['ap_notif_list_link'] = '';
         $GLOBALS['ap_notif_list_has_more'] = false;
         $GLOBALS['ap_notif_list_next_cursor'] = '';
-        $list = ap_masto_notifications_api_list(ap_masto_notifications_fetch_visible($limit, $maxId, $sinceId, $types, $exclude));
+        $visible = ap_masto_notifications_fetch_visible($limit, $maxId, $sinceId, $types, $exclude);
+        ap_masto_stage('fetch');
+        $list = ap_masto_notifications_api_list($visible);
+        ap_masto_stage('list');
         $rustLink = trim((string) ($GLOBALS['ap_notif_list_link'] ?? ''));
         if ($rustLink !== '' && function_exists('ap_masto_notifications_rewrite_link_host')) {
             $link = ap_masto_notifications_rewrite_link_host($rustLink);
@@ -2393,7 +2397,11 @@ function ap_masto_api(string $method, string $path): void
         }
         [$types, $exclude] = ap_masto_parse_notification_type_filters();
         $expand = isset($_GET['expand_accounts']) ? (string) $_GET['expand_accounts'] : 'full';
-        ap_masto_json(ap_masto_notifications_grouped_fetch($limit, $maxId, $sinceId, $types, $exclude, $expand));
+        $visible = ap_masto_notifications_fetch_visible($limit, $maxId, $sinceId, $types, $exclude);
+        ap_masto_stage('fetch');
+        $grouped = ap_masto_notifications_grouped_from_items(is_array($visible) ? $visible : [], $expand);
+        ap_masto_stage('group');
+        ap_masto_json($grouped);
         return;
     }
 

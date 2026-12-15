@@ -151,6 +151,25 @@ check(ap_masto_rate_mode() === 'off', 'off');
 putenv('VAAK_MASTO_RATE_LIMIT');
 check(str_contains($masto, 'ap_masto_rate_limit($method, $path, ap_masto_bearer_raw(), ap_client_ip());'), 'dispatch applies rate limits');
 
+// Stage timer: deltas add up per name; the summary is safe text.
+$GLOBALS['ap_masto_req'] = ['t0' => hrtime(true) - 5000000];
+ap_masto_stage('fetch');
+usleep(2000);
+ap_masto_stage('group');
+ap_masto_stage('group');
+$st = $GLOBALS['ap_masto_req']['stages'];
+check(array_keys($st) === ['fetch', 'group'], 'stages keep first-seen order and merge names');
+check($st['fetch'] >= 5000000 && $st['group'] >= 2000000, 'stage times are deltas since the last mark');
+$sum = ap_masto_stage_summary(['fetch' => 12_400_000, 'Bad Name!' => 3_000_000, '' => 1]);
+check($sum === ' stages=fetch:12,badname:3', 'stage summary: ' . $sum);
+for ($i = 0; $i < 20; $i++) {
+    ap_masto_stage('s' . $i);
+}
+check(count($GLOBALS['ap_masto_req']['stages']) <= 17 && isset($GLOBALS['ap_masto_req']['stages']['other']), 'stage names capped, rest go to other');
+unset($GLOBALS['ap_masto_req']);
+ap_masto_stage('nothing');
+check(!isset($GLOBALS['ap_masto_req']), 'no request, no stages');
+
 // Counter script against a live Redis, when there is one.
 $redisChecked = false;
 if (class_exists('Redis') && is_file($api . '/ap-redis.php')) {
