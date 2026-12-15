@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.138.5](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.5) - 2026-12-15
+
+### 🐛 Fixes
+* Edit posts in place: no reloads, fresh text on timelines by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/570
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.138.4...v0.138.5
+
 ## [0.138.4](https://github.com/cmdr-nova/VAAK/releases/tag/v0.138.4) - 2026-12-14
 
 ### 🐛 Fixes
