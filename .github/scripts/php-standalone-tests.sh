@@ -109,6 +109,7 @@ php_tests=(
   api/bin/status-share-meta-smoke.php
   api/bin/profile-local-title-smoke.php
   api/bin/bsky-thread-no-federation-smoke.php
+  api/bin/outbox-bsky-thread-smoke.php
   api/bin/bsky-thread-local-notify-smoke.php
   api/bin/cpu-index-smoke.php
   api/bin/deploy-canary-smoke.php
