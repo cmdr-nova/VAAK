@@ -494,6 +494,24 @@ $check((int) ($shadow['agree:create_log'] ?? 0) === 1
     && (int) ($shadow['fields_diff:create_summary'] ?? 0) === 1
     && !isset($shadow['fields_diff:create_visibility']),
     'F8: a wrong row field is a field disagreement (' . json_encode($shadow) . ')');
+// A post edited by an Update before this delivery: the row is not the Create's
+// own any more, so the fields are skipped, not counted as a disagreement.
+$editedDoc = ['id' => $alice . '/statuses/f8-7/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+    'object' => ['id' => $alice . '/statuses/f8-7', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>edited later</p>', 'to' => [$pub]]];
+$editedBody = json_encode($editedDoc, JSON_UNESCAPED_SLASHES);
+$db->prepare("INSERT INTO events (created_at, type, actor_id, object_id, target_actor, host, bytes, action_taken, spoiler_text, sensitive, visibility)
+              VALUES (now(), 'Update', ?, ?, NULL, 'remote.test', 0, 'log', '', 0, 'public')")
+    ->execute([$alice, $alice . '/statuses/f8-7']);
+[$status] = smoke_post($rust, '/inbox', $editedBody, $aliceKey, $priv);
+$db->exec("UPDATE ap_inbox_route_shadow SET rust_result = 'log {\"s\":\"0000000000000000\",\"r\":null,\"cw\":null,\"sen\":false,\"v\":\"public\",\"m\":null}'
+           WHERE spool_id = (SELECT id FROM ap_inbox_spool WHERE body = " . $db->quote($editedBody) . ")");
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['agree:create_log'] ?? 0) === 1
+    && (int) ($shadow['fields_skipped:create_log'] ?? 0) === 1
+    && !isset($shadow['fields_disagree:create_log']),
+    'F8: an edited post skips the field comparison (' . json_encode($shadow) . ')');
 // A prediction PHP does not match is caught.
 $wrongDoc = ['id' => $alice . '/statuses/f8-5/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
     'object' => ['id' => $alice . '/statuses/f8-5', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>again</p>', 'to' => [$pub]]];
