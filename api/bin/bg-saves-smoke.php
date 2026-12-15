@@ -62,6 +62,15 @@ bg_check($jsList === $phpList, 'vaak-24.js EXCLUDED matches vaak_bg_excluded_act
 $admin = (string) file_get_contents(dirname(__DIR__) . '/ap-admin.php');
 bg_check(str_contains($admin, "admin_static_asset_url('app/vaak-24.js')"), 'shell loads vaak-24.js');
 bg_check(str_contains($admin, 'vaak_bg_job_claim('), 'POST handler claims background jobs');
+bg_check(str_contains($admin, 'vaak_bg_save_answer('), 'background saves answer JSON instead of painting the page');
+bg_check(str_contains($js, "new CustomEvent('vaak:bg-saved'"), 'vaak-24.js announces finished saves');
+$trendsJs = (string) file_get_contents(dirname(__DIR__) . '/assets/app/vaak-11.js');
+bg_check(str_contains($trendsJs, "addEventListener('vaak:bg-saved'"), 'Trending refreshes after a background save, not on submit');
+// Excluded actions keep the full page: the helper returns without answering.
+ob_start();
+vaak_bg_save_answer('change_password', 'x', null);
+vaak_bg_save_answer('', 'x', null);
+bg_check(ob_get_clean() === '', 'excluded or empty actions get no JSON answer');
 $pill = (string) file_get_contents(dirname(__DIR__) . '/assets/app/vaak-22.js');
 bg_check(str_contains($pill, 'window.vaakBgEligible(form'), 'Saving… pill skips background saves');
 

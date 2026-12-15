@@ -103,6 +103,29 @@ function vaak_bg_job_claim(int $ownerUserId, string $id): void
     });
 }
 
+/**
+ * Answer a background save once its action has run: JSON with the notice or
+ * the error, instead of painting the whole page the browser throws away.
+ * vaak-24.js reads {ok:false,error} as a failure it shows at once and
+ * {ok:true,notice} as saved. Excluded actions never come here as background
+ * jobs; if one does (an old tab), it keeps the full page.
+ */
+function vaak_bg_save_answer(string $action, ?string $notice, ?string $error): void
+{
+    if ($action === '' || in_array($action, vaak_bg_excluded_actions(), true)) {
+        return;
+    }
+    $error = trim((string) $error);
+    $notice = trim((string) $notice);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-VAAK-Bg-Answer: 1');
+    echo json_encode($error !== ''
+        ? ['ok' => false, 'error' => $error]
+        : ['ok' => true, 'notice' => $notice], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 function vaak_bg_job_answer(string $state): never
 {
     header('Content-Type: application/json; charset=utf-8');

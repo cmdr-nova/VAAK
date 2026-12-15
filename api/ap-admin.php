@@ -5959,6 +5959,14 @@ $vaakAdminOnlyActions = [
             $_GET['owner'] = (string) $phyReturnOwner;
         }
     }
+    // Background saves (vaak-24.js) only read the notice or error from the
+    // answer and leave the page where it is. Painting the whole page for
+    // them (Settings: every section, the follow graph, sidebar) made each
+    // save wait seconds for HTML that was thrown away. Answer with JSON.
+    if (isset($_POST['bg_job']) && is_string($_POST['bg_job']) && !isset($_GET['ajax'])) {
+        require_once __DIR__ . '/ap-bg-saves.php';
+        vaak_bg_save_answer((string) ($_POST['action'] ?? ''), $notice ?? null, $error ?? null);
+    }
 }
 
 // + Add to list picker: the viewer's lists and whether this author is on each.
@@ -8566,10 +8574,19 @@ if ($view === 'stats' && $statsNativeBody === null) {
 // Follow graphs: full pages need rich URL aliases; partials only need actor_id keys.
 // Soft-nav shells for Following/Followers still need the row lists for the active view.
 $accountSwitcherView = $view === 'account_switcher';
+// Settings and Admin pages never paint follower/following rows; loading the
+// whole graph (plus Bluesky merges and the remote_actors alias lookup) made
+// every Settings open pay for it. Membership checks still use the Redis sets.
+$followGraphUnusedViews = [
+    'profile', 'atmosphere', 'tags', 'lists',
+    'invites', 'approvals', 'users', 'relays', 'policies', 'blocks', 'moderation',
+    'stats', 'queue_health', 'downranking', 'downranked', 'friend_servers',
+];
+$skipFollowGraphRows = in_array($view, $followGraphUnusedViews, true);
 $shellFollowGraph = $isPartial
     && isset($_GET['shell']) && (string) $_GET['shell'] === '1'
     && in_array($view, ['following', 'followers'], true);
-$needFollowersRows = !$accountSwitcherView && (
+$needFollowersRows = !$accountSwitcherView && !$skipFollowGraphRows && (
     (!$isPartial && $view === 'followers')
     || $shellFollowGraph && $view === 'followers'
     || (!$isPartial && !in_array($view, ['following', 'mentions', 'account_switcher', 'remote_profile'], true))
@@ -8577,7 +8594,7 @@ $needFollowersRows = !$accountSwitcherView && (
 // Following *rows* are only required to paint the Following page. Membership for
 // cards/Follow-back uses ap_following_id_set (Redis) instead of merging every
 // Bluesky profile handle on each soft-nav.
-$needFollowingRows = !$accountSwitcherView && (
+$needFollowingRows = !$accountSwitcherView && !$skipFollowGraphRows && (
     $view === 'following'
     || (!$isPartial && !in_array($view, ['followers', 'mentions', 'account_switcher', 'remote_profile'], true))
 );
@@ -8612,7 +8629,7 @@ if (!$accountSwitcherView && $vaakOwnerId > 0 && function_exists('ap_bsky_merge_
 // Scope remote_actors username lookups to the follow graph (not the whole table).
 // Soft-nav follow pages only need aliases for the first painted page (limit).
 $adminUnameByActor = [];
-if ((!$isPartial || !empty($shellFollowGraph)) && !$accountSwitcherView && $view !== 'mentions') {
+if ((!$isPartial || !empty($shellFollowGraph)) && !$accountSwitcherView && !$skipFollowGraphRows && $view !== 'mentions') {
     $aliasActorIds = [];
     $aliasSource = ($view === 'followers') ? $followers : (($view === 'following') ? $following : array_merge($followers, $following));
     if ($shellFollowGraph) {
