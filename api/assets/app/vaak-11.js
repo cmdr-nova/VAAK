@@ -476,18 +476,48 @@
     if (!document.hidden) scheduleResume();
   });
   window.addEventListener('focus', scheduleResume);
+  const TREND_MUTATION_RX = /^(?:user_block_|block_|unblock$|mute_|unmute_|muted_word_|deprioritize_|undeprioritize_|downrank_|moderation_list_|list_mod_action$|user_ban$|user_unban$|switch_account|save_profile$)/;
+  // Saving Settings > Profile only changes Trending when one of these boxes
+  // changed; any other profile edit leaves the sidebar alone.
+  function profileTrendsChanged(form) {
+    return ['trending_enabled', 'downranking_enabled'].some((name) => {
+      const box = form.querySelector('input[type="checkbox"][name="' + name + '"]');
+      return !!box && box.checked !== box.defaultChecked;
+    });
+  }
+  // Background saves (vaak-24.js) waiting to finish before Trending refetches.
+  const refreshAfterSave = new Set();
   document.addEventListener('submit', (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== 'post') return;
     const action = (form.querySelector('[name="action"]') || {}).value || '';
-    if (/^(?:user_block_|block_|unblock$|mute_|unmute_|muted_word_|deprioritize_|undeprioritize_|downrank_|moderation_list_|list_mod_action$|user_ban$|user_unban$|switch_account|save_profile$)/.test(action)) {
-      mutationPending = true;
-      invalidate();
-      queueMicrotask(() => {
-        if (event.defaultPrevented) { mutationPending = false; loadDeferredTrends(true); }
-      });
+    if (!TREND_MUTATION_RX.test(action)) return;
+    const submitter = event.submitter || null;
+    if (typeof window.vaakBgEligible === 'function' && window.vaakBgEligible(form, submitter)) {
+      // The page stays put: keep the cards painted and refetch quietly once
+      // the save has landed. Wiping the box here left it blank (the save
+      // handler cancels the submit after this listener has already run).
+      if (action === 'save_profile' && !profileTrendsChanged(form)) return;
+      clearStore();
+      refreshAfterSave.add(action);
+      return;
     }
+    // A full page submit: the next page paints Trending fresh.
+    mutationPending = true;
+    invalidate();
   }, true);
+  window.addEventListener('vaak:bg-saved', (event) => {
+    const action = event.detail && event.detail.action;
+    if (!action || !refreshAfterSave.delete(action)) return;
+    const box = document.getElementById('trends-sidebar');
+    if (box && action === 'save_profile' && box.dataset.enabled !== '1') {
+      // Trending was just switched on: ask once; the answer's policy header
+      // hides the box again if it is still off.
+      box.dataset.enabled = '1';
+      box.hidden = false;
+    }
+    loadDeferredTrends(true);
+  });
   document.addEventListener('click', (event) => {
     if (!(event.target instanceof Element)) return;
     if (event.target.closest('[data-trends-retry]')) loadDeferredTrends(true);

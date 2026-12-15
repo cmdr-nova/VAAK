@@ -420,6 +420,9 @@
     dropJob(job.id);
     settleOptimistic(job.id);
     toast(notice || (job.label + ': saved.'), false);
+    try {
+      window.dispatchEvent(new CustomEvent('vaak:bg-saved', { detail: { action: fieldValue(job.fields || [], 'action') } }));
+    } catch (e) {}
     if (job.refresh && window.location.href === job.pageHref && lastEditAt <= job.createdAt
         && !read().jobs.some((j) => j.pageHref === job.pageHref)) {
       // Quiet GET of the same page (no Saving… pill): shows what was added.
