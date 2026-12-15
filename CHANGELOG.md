@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.140.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.140.0) - 2026-12-15
+
+### ✨ Features
+* Mastodon API: stage timings in slow lines; answer featured_tags by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/573
+* Inbox Create field shadow: skip posts an Update has rewritten by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/574
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.139.0...v0.140.0
+
 ## [0.139.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.139.0) - 2026-12-15
 
 ### ✨ Features
