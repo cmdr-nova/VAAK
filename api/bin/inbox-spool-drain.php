@@ -284,7 +284,8 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
 /**
  * Compare the predicted events row fields (s summary hash, r in_reply_to,
  * cw spoiler hash, sen sensitive, v visibility, m media) with the stored
- * Create row. A row some other path wrote (a local "compose" row) is skipped.
+ * Create row. A row some other path wrote (a local "compose" row) or one an
+ * Update of the post has rewritten is skipped.
  *
  * @return array{0: string, 1: list<string>} [fields_agree|fields_disagree|fields_skipped, differing names]
  */
@@ -295,6 +296,14 @@ function inbox_drain_create_fields_compare(PDO $db, string $objectId, array $wan
     $st->execute([$objectId]);
     $row = $st->fetch(PDO::FETCH_ASSOC);
     if (!is_array($row) || !in_array((string) $row['action_taken'], ['log', 'local_observe'], true)) {
+        return ['fields_skipped', []];
+    }
+    // An Update of the post rewrites the row (ap_events_refresh_create_from_update,
+    // e.g. a link preview Link attachment appended to the summary); a repeat
+    // delivery of the Create then sees the edited row. Nothing to compare.
+    $ed = $db->prepare("SELECT 1 FROM events WHERE type = 'Update' AND object_id = ? LIMIT 1");
+    $ed->execute([$objectId]);
+    if ($ed->fetchColumn() !== false) {
         return ['fields_skipped', []];
     }
     $hash = static fn (?string $v): ?string => ($v === null || $v === '') ? null : substr(hash('sha256', $v), 0, 16);
