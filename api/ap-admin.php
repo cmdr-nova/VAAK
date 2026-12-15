@@ -27966,15 +27966,24 @@ if ($isPartial && in_array($view, ['home', 'feed', 'local'], true)) {
         // A reply qualifies only when it threads under this account's own
         // post; the shared card then paints parent + reply as one thread card.
         $ownPostParent = is_array($ownPostRow) ? rtrim(trim((string) ($ownPostRow['in_reply_to'] ?? '')), '/') : '';
+        // own_post_edit=1: the composer just saved an edit and swaps the
+        // fresh text into the card(s) already on screen, wherever they are
+        // (any reply, any audience, any page). Nothing is inserted.
+        $ownPostEdit = (string) ($_GET['own_post_edit'] ?? '') === '1';
+        $ownPostFrom = $ownPostEdit
+            ? (preg_replace('/[^a-z_]/', '', (string) ($_GET['from'] ?? 'home')) ?: 'home')
+            : 'home';
         if ($ownPostItem === null
-            || ($ownPostParent !== '' && !str_starts_with($ownPostParent, $ownPostActor . '/notes/'))
-            || ap_normalize_visibility($ownPostRow['visibility'] ?? 'public') === 'direct'
-            || admin_timeline_item_muted_by_words($ownPostItem)) {
+            || (!$ownPostEdit && (
+                ($ownPostParent !== '' && !str_starts_with($ownPostParent, $ownPostActor . '/notes/'))
+                || ap_normalize_visibility($ownPostRow['visibility'] ?? 'public') === 'direct'
+                || admin_timeline_item_muted_by_words($ownPostItem)
+            ))) {
             http_response_code(204);
             exit;
         }
         ob_start();
-        admin_render_timeline_item($ownPostItem, $followingIds, 'home');
+        admin_render_timeline_item($ownPostItem, $followingIds, $ownPostFrom);
         $ownPostHtml = (string) ob_get_clean();
         if (trim($ownPostHtml) === '') {
             http_response_code(204);

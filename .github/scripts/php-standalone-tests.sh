@@ -268,6 +268,7 @@ node_tests=(
   api/bin/notif-badge-poll-regression.js
   api/bin/notif-stream-nudge-regression.js
   api/bin/reply-no-reload-regression.js
+  api/bin/edit-in-place-regression.js
   api/bin/reply-preview-regression.js
   api/bin/home-notifications-view-switch-regression.js
   api/bin/interaction-sync-regression.js

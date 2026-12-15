@@ -543,6 +543,9 @@ pub async fn apply_to_statuses(db: &Client, owner_user_id: i64, statuses: &mut [
         load_twins(db, &object_ids).await
     };
     crate::engagement_counts::apply(db, statuses, &twins).await;
+    // Warm envelopes keep a post's text from before an edit; paint the
+    // stored edit instead (one read, local notes only).
+    crate::local_edits::apply(db, statuses).await;
     Ok(())
 }
 

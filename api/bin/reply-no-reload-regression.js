@@ -275,7 +275,7 @@ check(decide({
   statusPage: false,
   poller: true,
   preservingRefresh: true,
-}) === 'reload', 'editing off the thread still reloads');
+}) === 'patch-edit', 'editing off the thread patches the cards in place');
 
 check(decide({
   mode: 'queue_post',
