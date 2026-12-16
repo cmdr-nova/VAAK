@@ -172,6 +172,12 @@ function ap_net_format_resolve(string $host, int $port, array $ips): string
  */
 function ap_net_curl_pin(CurlHandle $ch, string $url): bool
 {
+    // A cache-only request (Home, notifications) starts no remote fetch.
+    if (!empty($GLOBALS['ap_req_remote_off'])) {
+        ap_req_net_note('skipped', $url);
+        $GLOBALS['ap_net_last_refusal'] = 'request answers from cache only';
+        return false;
+    }
     // A request that is out of time starts no new remote fetch.
     if (!ap_req_deadline_clamp($ch)) {
         $GLOBALS['ap_net_last_refusal'] = 'request deadline reached';
@@ -189,7 +195,72 @@ function ap_net_curl_pin(CurlHandle $ch, string $url): bool
         $GLOBALS['ap_net_last_refusal'] = 'request deadline reached';
         return false;
     }
+    ap_req_net_note('fetched', $url);
     return true;
+}
+
+/*
+ * Cache-only requests. Mastodon answers Home and notifications from its own
+ * database and never waits on another server while it builds them. VAAK's
+ * hydrate could still fetch a missing quote, actor or preview on the way,
+ * which is how a Home head build reached 8-9 s with deadline_cut=1
+ * (2026-12-15). While this is on, ap_net_curl_pin refuses every remote
+ * fetch: the card is built from what VAAK already has, and the background
+ * warm jobs fill the rest. A refused fetch says nothing about the remote
+ * host, so failure caches treat it like a deadline cut
+ * (ap_req_deadline_was_cut()).
+ */
+
+/** Turn cache-only on or off for the rest of this request. */
+function ap_req_remote_off(bool $off): void
+{
+    $GLOBALS['ap_req_remote_off'] = $off;
+}
+
+/**
+ * Count one remote fetch that started (fetched) or was refused as
+ * cache-only (skipped), with the PHP function that asked for it, so a slow
+ * line can name it. Only the host is kept, never the path.
+ */
+function ap_req_net_note(string $kind, string $url): void
+{
+    $net = &$GLOBALS['ap_req_net'];
+    if (!is_array($net)) {
+        $net = ['fetched' => 0, 'skipped' => 0, 'by' => []];
+    }
+    $net[$kind] = (int) ($net[$kind] ?? 0) + 1;
+    if (count($net['by']) >= 6) {
+        return;
+    }
+    $caller = '';
+    foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 8) as $frame) {
+        $fn = (string) ($frame['function'] ?? '');
+        if ($fn === '' || str_starts_with($fn, 'ap_net_') || str_starts_with($fn, 'ap_req_')
+            || str_starts_with($fn, 'curl_') || $fn === '{closure}') {
+            continue;
+        }
+        $caller = $fn;
+        break;
+    }
+    $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+    $key = ($kind === 'skipped' ? 'skip:' : '') . ($caller !== '' ? $caller : '?') . '@' . $host;
+    $net['by'][$key] = (int) ($net['by'][$key] ?? 0) + 1;
+}
+
+/** " net=fetched:N,skipped:N net_by=fn@host*2,..." or '' when none. */
+function ap_req_net_summary(): string
+{
+    $net = $GLOBALS['ap_req_net'] ?? null;
+    if (!is_array($net) || ((int) ($net['fetched'] ?? 0) + (int) ($net['skipped'] ?? 0)) === 0) {
+        return '';
+    }
+    $by = [];
+    foreach ((array) ($net['by'] ?? []) as $key => $n) {
+        $key = preg_replace('/[^A-Za-z0-9_:@.\-]/', '_', (string) $key) ?? '';
+        $by[] = $key . ((int) $n > 1 ? '*' . (int) $n : '');
+    }
+    return ' net=fetched:' . (int) ($net['fetched'] ?? 0) . ',skipped:' . (int) ($net['skipped'] ?? 0)
+        . ($by !== [] ? ' net_by=' . implode(',', $by) : '');
 }
 
 /*
@@ -210,6 +281,9 @@ function ap_net_curl_pin(CurlHandle $ch, string $url): bool
 function ap_req_deadline_start(int $budgetMs): void
 {
     $GLOBALS['ap_req_deadline_cut'] = false;
+    // A new budget (request start, or background work after the response)
+    // may fetch again.
+    $GLOBALS['ap_req_remote_off'] = false;
     $GLOBALS['ap_req_deadline_at'] = $budgetMs > 0 ? hrtime(true) + $budgetMs * 1000000 : null;
 }
 
@@ -226,7 +300,8 @@ function ap_req_deadline_left_ms(): ?int
 /** True once the deadline refused or shortened a fetch in this request. */
 function ap_req_deadline_was_cut(): bool
 {
-    return !empty($GLOBALS['ap_req_deadline_cut']);
+    return !empty($GLOBALS['ap_req_deadline_cut'])
+        || (int) (($GLOBALS['ap_req_net']['skipped'] ?? 0)) > 0;
 }
 
 /** Window at the end of the budget in which fetches are cut short. */

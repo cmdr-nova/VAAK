@@ -20,6 +20,9 @@
  *   VAAK_MASTO_DEADLINE_CLAMP_MS end window where fetches are cut, default 4000
  *   VAAK_MASTO_SLOW_MS           slow-log threshold, default 2000
  *   VAAK_MASTO_ROUTE_STATS       0 turns the counters off (the slow log stays)
+ *   VAAK_MASTO_CACHE_ONLY        GET routes built with no remote fetch, comma
+ *                                list of route templates; default Home and
+ *                                v1/v2 notifications; "off" turns it off
  */
 declare(strict_types=1);
 
@@ -94,7 +97,43 @@ function ap_masto_request_begin(string $method, string $path): void
         'unknown' => false,
     ];
     ap_req_deadline_start(ap_masto_deadline_budget_ms($method, $path));
+    if ($method === 'GET' && in_array(ap_masto_route_template($path), ap_masto_cache_only_routes(), true)) {
+        ap_req_remote_off(true);
+    }
     register_shutdown_function('ap_masto_request_finish');
+}
+
+/**
+ * Route templates answered with no remote fetch (see ap_req_remote_off()).
+ * Home and notifications are what Ice Cubes opens on launch; Mastodon
+ * builds both from its own database.
+ *
+ * @return list<string>
+ */
+function ap_masto_cache_only_routes(): array
+{
+    $raw = getenv('VAAK_MASTO_CACHE_ONLY');
+    $raw = $raw === false ? '' : strtolower(trim((string) $raw));
+    if ($raw === '') {
+        return ['/api/v1/timelines/home', '/api/v1/notifications', '/api/v2/notifications'];
+    }
+    if (in_array($raw, ['0', 'off', 'false', 'no', 'none'], true)) {
+        return [];
+    }
+    $out = [];
+    foreach (explode(',', $raw) as $route) {
+        $route = trim($route);
+        if ($route !== '') {
+            $out[] = $route;
+        }
+    }
+    return $out;
+}
+
+/** Remote fetches this request refused as cache-only. */
+function ap_masto_remote_skipped(): int
+{
+    return (int) (($GLOBALS['ap_req_net']['skipped'] ?? 0));
 }
 
 /** The `[]` catch-all and the final 404 mark the request as unanswered. */
@@ -188,7 +227,9 @@ function ap_masto_request_finish(): void
     $status = (int) http_response_code();
     $slowMs = ap_masto_env_int('VAAK_MASTO_SLOW_MS', 2000);
     $slow = $slowMs > 0 && $ms >= $slowMs;
-    $cut = ap_req_deadline_was_cut();
+    // Only a real deadline cut counts here; cache-only refusals are listed
+    // under net= in the slow line.
+    $cut = !empty($GLOBALS['ap_req_deadline_cut']);
     $unknown = !empty($req['unknown']);
     $field = $req['method'] . ' ' . ap_masto_route_template((string) $req['path']);
 
@@ -202,6 +243,7 @@ function ap_masto_request_finish(): void
             $cut ? 1 : 0,
             ap_masto_slow_log_detail($_GET, function_exists('headers_list') ? headers_list() : [])
                 . ap_masto_stage_summary(is_array($req['stages'] ?? null) ? $req['stages'] : [])
+                . ap_req_net_summary()
         );
         error_log('[masto-slow] ' . $slowLine);
     }

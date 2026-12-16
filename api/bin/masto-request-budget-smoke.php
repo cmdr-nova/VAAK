@@ -228,4 +228,48 @@ check(str_contains($detail, 'X-VAAK-TL-Cache=page') && str_contains($detail, 'X-
 check(!str_contains($detail, 'Content-Type'), 'slow detail skips other headers');
 check(ap_masto_slow_log_detail([], []) === '', 'slow detail empty');
 
+// Cache-only routes: Home and notifications GETs start no remote fetch; the
+// refusal is counted with its caller and host, makes failure caches skip,
+// and is not reported as a deadline cut.
+putenv('VAAK_MASTO_CACHE_ONLY');
+check(ap_masto_cache_only_routes() === ['/api/v1/timelines/home', '/api/v1/notifications', '/api/v2/notifications'], 'cache-only default routes');
+putenv('VAAK_MASTO_CACHE_ONLY=off');
+check(ap_masto_cache_only_routes() === [], 'cache-only off');
+putenv('VAAK_MASTO_CACHE_ONLY=/api/v1/timelines/home, /api/v1/timelines/public');
+check(ap_masto_cache_only_routes() === ['/api/v1/timelines/home', '/api/v1/timelines/public'], 'cache-only list from env');
+putenv('VAAK_MASTO_CACHE_ONLY');
+$GLOBALS['ap_req_net'] = null;
+unset($GLOBALS['ap_masto_req']);
+ap_masto_request_begin('GET', '/api/v1/timelines/home');
+check(!empty($GLOBALS['ap_req_remote_off']), 'Home GET is cache-only');
+function smoke_hydrate_quote(CurlHandle $ch): bool
+{
+    return ap_net_curl_pin($ch, 'https://quote.example/notes/1?secret=1');
+}
+check(smoke_hydrate_quote($ch) === false, 'cache-only refuses the fetch');
+check(ap_net_last_refusal() === 'request answers from cache only', 'cache-only refusal reason: ' . ap_net_last_refusal());
+check(ap_masto_remote_skipped() === 1, 'skipped fetch counted');
+check(ap_req_deadline_was_cut(), 'skipped fetch makes failure caches skip');
+check(empty($GLOBALS['ap_req_deadline_cut']), 'skipped fetch is not a deadline cut');
+$net = ap_req_net_summary();
+check($net === ' net=fetched:0,skipped:1 net_by=skip:smoke_hydrate_quote@quote.example', 'net summary: ' . $net);
+check(!str_contains($net, 'secret') && !str_contains($net, '/notes'), 'net summary keeps host only');
+// Background work after the response gets a new budget and may fetch.
+ap_req_deadline_start(15000);
+check(empty($GLOBALS['ap_req_remote_off']), 'new budget turns cache-only off');
+$GLOBALS['ap_masto_req']['done'] = true;
+$GLOBALS['ap_req_net'] = null;
+unset($GLOBALS['ap_masto_req']);
+ap_masto_request_begin('GET', '/api/v1/accounts/5/statuses');
+check(empty($GLOBALS['ap_req_remote_off']), 'other routes may fetch');
+ap_masto_request_begin('POST', '/api/v1/notifications');
+check(empty($GLOBALS['ap_req_remote_off']), 'POST is never cache-only');
+$GLOBALS['ap_masto_req']['done'] = true;
+unset($GLOBALS['ap_masto_req']);
+$GLOBALS['ap_req_net'] = null;
+check(ap_req_net_summary() === '', 'no fetches, no net summary');
+ap_req_deadline_start(0);
+$mastoSrc = (string) file_get_contents($api . '/ap-mastodon.php');
+check(str_contains($mastoSrc, "ap_masto_remote_skipped() > 0") && str_contains($mastoSrc, "register_shutdown_function('ap_masto_home_refresh_after_response', \$limit, \$chronoExtra);\n            } else {"), 'Home head rebuilds with fetches after a cache-only miss');
+
 echo "masto_request_budget_smoke_ok checks={$checks}" . ($redisChecked ? ' redis=1' : ' redis=0') . "\n";
