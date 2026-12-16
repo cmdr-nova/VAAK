@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.143.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.143.0) - 2026-12-16
+
+### ✨ Features
+* Inbox Create field shadow: skip relay-signed deliveries by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/578
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.142.1...v0.143.0
+
 ## [0.142.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.142.1) - 2026-12-16
 
 ### ⚡ Performance
