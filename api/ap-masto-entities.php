@@ -8179,6 +8179,10 @@ function ap_masto_notifications_axum_fetch(
     if (function_exists('ap_timing_record')) {
         ap_timing_record('notifications.axum_fetch', (float) $ms);
     }
+    // The slow line copies X-VAAK-* headers: say what Rust answered and how fast.
+    if (!headers_sent()) {
+        header('X-VAAK-Notif-Axum: code=' . $code . ' ms=' . $ms . ' bytes=' . (is_string($body) ? strlen($body) : 0));
+    }
     if ($code !== 200 || !is_string($body) || $body === '') {
         return null;
     }
@@ -9670,11 +9674,13 @@ function ap_masto_notifications_fetch(int $limit = 40, ?string $maxId = null, ?s
                 return $presentNotifications($items);
             }
         }
+        if (function_exists('ap_masto_stage')) { ap_masto_stage('notif_cache'); }
         // Exact page missed. Reuse Rust before locking a database rebuild.
         // A short scroll page is rejected so Ice Cubes does not stop early.
         // exclude_types is trusted only when this Rust build says it applied them.
         if (function_exists('ap_masto_notifications_axum_fetch')) {
             $axumItems = ap_masto_notifications_axum_fetch($limit, $maxId, $sinceId, $types, 0, $exclude);
+            if (function_exists('ap_masto_stage')) { ap_masto_stage('notif_axum'); }
             $excludeApplied = $exclude === [] || !empty($GLOBALS['ap_notif_axum_exclude_applied']);
             if ($excludeApplied && is_array($axumItems) && $axumItems !== []
                 && ($maxId === null || $maxId === '' || count($axumItems) >= $limit)) {
@@ -9735,13 +9741,16 @@ function ap_masto_notifications_fetch(int $limit = 40, ?string $maxId = null, ?s
         }
     }
 
+    if (function_exists('ap_masto_stage')) { ap_masto_stage('notif_wait'); }
     $queryStartedAt = microtime(true);
     $page = ap_masto_notifications_db_page($ownerUserId, $ownerActorId, $limit, $maxId, $sinceId, $want);
     $out = $page['items'];
     $GLOBALS['ap_notif_list_has_more'] = (bool) ($page['has_more'] ?? false);
     $GLOBALS['ap_notif_list_next_cursor'] = (string) ($page['next_cursor'] ?? '');
     $recordNotifTiming('query', $queryStartedAt);
+    if (function_exists('ap_masto_stage')) { ap_masto_stage('notif_db'); }
     $out = $presentNotifications($out);
+    if (function_exists('ap_masto_stage')) { ap_masto_stage('notif_filter'); }
     // Warm the durable projection only on a cache rebuild.  Cache hits remain
     // read-only and the projection is never authoritative for privacy rules.
     // Skip both writes when an invalidation landed during the hydrate: this
@@ -11456,6 +11465,9 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
             ? ap_masto_session_actor_id()
             : '';
         $following = ap_following_list($ownerActor !== '' ? $ownerActor : null);
+        if (function_exists('ap_masto_stage')) {
+            ap_masto_stage('home_graph');
+        }
         if (!$following) {
             return [];
         }
@@ -11614,6 +11626,10 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
         }
         $queryMs += (microtime(true) - $queryStartedAt) * 1000.0;
         $fetchedCount += count($rows);
+        if ($mode === 'home') {
+            // Time before the first query (cursor lookups) lands here too.
+            if (function_exists('ap_masto_stage')) { ap_masto_stage('home_sql'); }
+        }
         $windowFull = count($rows) >= $sqlLimit;
         if ($rows !== []) {
             $lastRow = $rows[count($rows) - 1];
@@ -11692,8 +11708,14 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
             }
             $out[] = $status;
             if (count($out) >= $hydrateCap) {
+                if ($mode === 'home') {
+                    if (function_exists('ap_masto_stage')) { ap_masto_stage('home_hydrate'); }
+                }
                 break 2;
             }
+        }
+        if ($mode === 'home') {
+            if (function_exists('ap_masto_stage')) { ap_masto_stage('home_hydrate'); }
         }
         if (!$windowFull) {
             $exhausted = true;
@@ -12057,8 +12079,10 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     foreach ($localRows as $r) {
         $local[] = ap_masto_status_from_row($r);
     }
+    if (function_exists('ap_masto_stage')) { ap_masto_stage('home_own'); }
     // Own boosts appear as Mastodon reblog wrappers in Home
     $boosts = ap_masto_own_reblogs_as_statuses(max($ownCap * 3, 12), $maxId);
+    if (function_exists('ap_masto_stage')) { ap_masto_stage('home_boosts'); }
     if ($standardApi) {
         // RSS boosts are VAAK-local synthetic statuses and cannot be rendered
         // by Mastodon clients such as Ice Cubes. Keep them on VAAK's web Home
@@ -12093,6 +12117,7 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
                 break;
             }
         }
+        if (function_exists('ap_masto_stage')) { ap_masto_stage('home_tag_events'); }
         $followedNames = [];
         foreach (ap_masto_followed_tags(0) as $tag) {
             $tname = ap_masto_normalize_tag_name((string) ($tag['name'] ?? ''));

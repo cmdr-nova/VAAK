@@ -2506,7 +2506,15 @@ function ap_masto_api(string $method, string $path): void
         $build = static fn (): array => ap_masto_home_api_build($limit, $maxId, $sinceId, $chronoExtra);
         if ($plainHead) {
             $homeStatuses = ap_masto_home_head_build_once($limit, $chronoExtra, $build);
-            ap_masto_home_warm_next_after_response($limit, $homeStatuses);
+            if (function_exists('ap_masto_remote_skipped') && ap_masto_remote_skipped() > 0) {
+                // Built cache-only with something missing (a quote, an actor):
+                // build it again after the response with fetches allowed. That
+                // fills the caches and replaces the head page; it also warms
+                // the next page.
+                register_shutdown_function('ap_masto_home_refresh_after_response', $limit, $chronoExtra);
+            } else {
+                ap_masto_home_warm_next_after_response($limit, $homeStatuses);
+            }
             ap_masto_json_timeline($homeStatuses, '/api/v1/timelines/home', $limit, []);
             return;
         }
