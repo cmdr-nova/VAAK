@@ -218,9 +218,10 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
  * rust/vaak-worker/src/inbox_route_create.rs row_fields). Agree needs the same
  * result and an events row; the fields are counted on their own
  * (fields_agree / fields_disagree / fields_skipped). PHP outcomes from before
- * the router (blocked, forward_dropped) count as skipped.
+ * the router (blocked, forward_dropped) count as skipped. Field compares
+ * are skipped for relay-signed deliveries, which PHP refetches from origin.
  */
-function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, string $state, string $php, string $body): void
+function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, string $state, string $php, string $body, string $keyId = ''): void
 {
     $parts = explode(' ', $rustStored, 2);
     $rust = $parts[0];
@@ -247,6 +248,14 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
                 if (!is_string($objectId) || $objectId === '' || $st->fetchColumn() === false) {
                     $field = 'disagree';
                     $why = 'event_missing';
+                } elseif (is_array($fields) && $keyId !== ''
+                    && !ap_inbox_actor_matches_key($keyId, ap_as_id($doc['actor'] ?? null))) {
+                    // A relay (or other third party) signed it: PHP routed a
+                    // fresh copy refetched from the origin, which can differ
+                    // from the delivered body Rust read (Mastodon adds a Link
+                    // attachment for the preview card), so the row fields
+                    // describe a different document.
+                    $fieldsField = 'fields_skipped';
                 } elseif (is_array($fields)) {
                     [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields);
                 }
@@ -588,7 +597,7 @@ while (time() < $deadline) {
         } elseif ($shadowType === 'create') {
             $rust = inbox_drain_route_shadow_result($db, $id);
             if ($rust !== null) {
-                inbox_drain_create_shadow_note($db, $id, $rust, (string) $out['state'], (string) $out['result'], (string) $row['body']);
+                inbox_drain_create_shadow_note($db, $id, $rust, (string) $out['state'], (string) $out['result'], (string) $row['body'], (string) ($row['key_id'] ?? ''));
             }
         } elseif ($shadowType === 'accept' || $shadowType === 'reject') {
             $rust = inbox_drain_route_shadow_result($db, $id);
