@@ -324,7 +324,8 @@ function inbox_drain_create_fields_compare(PDO $db, string $objectId, array $wan
         'cw' => $hash($row['spoiler_text'] !== null ? (string) $row['spoiler_text'] : null),
         'sen' => $sen === true || $sen === 1 || $sen === '1' || $sen === 't' || $sen === 'true',
         'v' => ap_normalize_visibility($row['visibility'] ?? 'public'),
-        'm' => ($media === '' || $media === '[]' || $media === 'null') ? null : $media,
+        // Slice 3: Rust sends the URL list; compare decoded, not as JSON text.
+        'm' => ($media === '' || $media === '[]' || $media === 'null') ? null : json_decode($media, true),
     ];
     $names = ['s' => 'summary', 'r' => 'in_reply_to', 'cw' => 'spoiler', 'sen' => 'sensitive', 'v' => 'visibility', 'm' => 'media'];
     $diff = [];

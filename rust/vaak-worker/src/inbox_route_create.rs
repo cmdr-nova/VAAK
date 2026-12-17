@@ -21,7 +21,14 @@
 //! quote, nested object or 3D model notice, so `ap_enrich_activity_for_feed`
 //! fetches nothing and adds nothing), the prediction also carries the fields
 //! `ap_metrics_record` stores: `log {json}` / `local_observe {json}`, see
-//! [`row_fields`]. Media and the fan-out are later slices.
+//! [`row_fields`].
+//!
+//! Third slice: a Note with plain media attachments (a `url` or `href`
+//! string each, as Mastodon, Misskey and most servers send) also predicts the
+//! `media_urls` list `ap_extract_media_urls` stores. Anything that list could
+//! differ on is left alone: a `Link` attachment (it adds to the summary), a
+//! `url` array (PHP scores renditions), a 3D model, an unusual URL, or no
+//! usable URL at all (PHP then fetches the post). The fan-out is a later slice.
 
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -205,10 +212,109 @@ fn tags(obj: &serde_json::Map<String, Value>) -> Vec<&Value> {
     }
 }
 
+/// `(string) $v` for a type or mediaType; None when PHP would cast an array.
+fn php_str(v: Option<&Value>) -> Option<String> {
+    match v {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Bool(b)) => Some(if *b { "1".into() } else { String::new() }),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// A URL `ap_profile_sanitize_https_url` passes unchanged. Only the plain
+/// shape is accepted (https, a DNS host, no userinfo, no spaces or control
+/// bytes, at most 800 bytes); anything else returns None and the caller
+/// leaves the post alone rather than guess PHP's `parse_url`.
+fn plain_https_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    if url.len() > 800 || url.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let name = host.split(':').next().unwrap_or("");
+    let ok_chars = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let ip_like = name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let port_ok = host.split_once(':').map_or(true, |(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    (ok_chars && !ip_like && name.contains('.') && port_ok).then_some(url)
+}
+
+fn media_ext(url: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\.(jpe?g|png|gif|webp|avif|mp4|webm|mov|m4v)(\?|#|$)").unwrap()).is_match(url)
+}
+
+fn model_ext(url: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\.(glb|gltf)(\?|#|$)").unwrap()).is_match(url)
+}
+
+/// `ap_extract_media_urls` over `attachment`, for the shapes this slice
+/// covers: `Some(null)` without attachments, `Some([urls])` for plain media,
+/// None for anything PHP could treat differently (see the module notes).
+fn media_urls(att: Option<&Value>) -> Option<Value> {
+    let items: Vec<&Value> = match att {
+        None | Some(Value::Null) => return Some(Value::Null),
+        Some(Value::Array(list)) if list.is_empty() => return Some(Value::Null),
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(o @ Value::Object(m)) if m.contains_key("type") || m.contains_key("url") || m.contains_key("href") => vec![o],
+        _ => return None,
+    };
+    let mut urls: Vec<String> = Vec::new();
+    for item in items {
+        let Value::Object(m) = item else { continue };
+        let kind = php_str(m.get("type"))?;
+        if kind.eq_ignore_ascii_case("link") {
+            return None;
+        }
+        let mt = php_str(m.get("mediaType"))?.to_lowercase();
+        if mt.starts_with("model/") {
+            return None;
+        }
+        let url: Option<String> = match (m.get("href"), m.get("url")) {
+            (Some(Value::String(h)), _) => Some(h.clone()),
+            (_, None) => None,
+            (_, Some(Value::String(u))) => Some(u.clone()),
+            (_, Some(Value::Object(l))) => match l.get("href") {
+                Some(Value::String(h)) => Some(h.clone()),
+                _ => return None,
+            },
+            (_, Some(Value::Array(_))) => return None,
+            (_, Some(_)) => None,
+        };
+        if url.as_deref().is_some_and(model_ext) {
+            return None;
+        }
+        let looks_media = if matches!(kind.as_str(), "Image" | "Document" | "Video") {
+            !(kind == "Document"
+                && !mt.is_empty()
+                && !mt.starts_with("image/")
+                && !mt.starts_with("video/")
+                && !url.as_deref().is_some_and(media_ext))
+        } else {
+            mt.starts_with("image/") || mt.starts_with("video/") || url.as_deref().is_some_and(media_ext)
+        };
+        let Some(url) = url.filter(|u| looks_media && !u.is_empty()) else { continue };
+        if urls.len() >= 4 {
+            continue;
+        }
+        let clean = plain_https_url(&url)?.to_string();
+        if !urls.contains(&clean) {
+            urls.push(clean);
+        }
+    }
+    // No usable URL with attachments present: PHP fetches the post instead.
+    if urls.is_empty() {
+        return None;
+    }
+    Some(json!(urls))
+}
+
 /// The `events` columns `ap_metrics_record` writes for a public text-only
 /// Note, as compact JSON: `s` summary hash (plain text, 4000 chars) or null,
 /// `r` in_reply_to or null, `cw` spoiler hash or null, `sen` sensitive,
-/// `v` visibility, `m` media (always null here). None outside that shape.
+/// `v` visibility, `m` media URLs (null without attachments). None outside that shape.
 pub(crate) fn row_fields(doc: &Value) -> Option<String> {
     let Some(Value::Object(obj)) = doc.get("object") else { return None };
     if obj.get("type").and_then(Value::as_str) != Some("Note") {
@@ -221,7 +327,7 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
     // Anything that could add media, a fetch, a poll or a quote line. Empty
     // values do nothing in PHP (`isset`/`!empty`): Mastodon sends
     // `"attachment": []` and `"quote": null` on every text post.
-    let blocked = ["attachment", "image", "object", "oneOf", "anyOf", "quote", "quoteUri", "quoteUrl", "_misskey_quote"];
+    let blocked = ["image", "object", "oneOf", "anyOf", "quote", "quoteUri", "quoteUrl", "_misskey_quote"];
     if blocked.iter().any(|k| nonempty(obj.get(*k))) {
         return None;
     }
@@ -233,6 +339,7 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
     }) {
         return None;
     }
+    let media = media_urls(obj.get("attachment"))?;
     let plain: String = crate::library::body::html_to_plain(content).chars().take(4000).collect();
     let summary = (!plain.is_empty()).then(|| short_hash(&plain));
 
@@ -253,7 +360,7 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
     let sensitive = php_truthy(obj.get("sensitive")) || !spoiler.is_empty();
     let cw = (!spoiler.is_empty()).then(|| short_hash(&spoiler));
     Some(
-        json!({"s": summary, "r": reply, "cw": cw, "sen": sensitive, "v": visibility(doc), "m": Value::Null})
+        json!({"s": summary, "r": reply, "cw": cw, "sen": sensitive, "v": visibility(doc), "m": media})
             .to_string(),
     )
 }
@@ -357,7 +464,11 @@ mod tests {
     #[test]
     fn row_fields_skip_media_quotes_and_polls() {
         for extra in [
-            json!({"attachment": [{"type": "Document", "url": "https://r.test/a.png"}]}),
+            json!({"attachment": [{"type": "Link", "href": "https://r.test/card"}]}),
+            json!({"attachment": [{"type": "Document", "url": [{"href": "https://r.test/a.png"}]}]}),
+            json!({"attachment": [{"type": "Document", "url": "https://r.test/m.glb"}]}),
+            json!({"attachment": [{"type": "Document", "mediaType": "application/pdf", "url": "https://r.test/a.pdf"}]}),
+            json!({"attachment": [{"type": "Image", "url": "https://127.0.0.1/a.png"}]}),
             json!({"image": "https://r.test/a.png"}),
             json!({"quoteUrl": "https://r.test/n/2"}),
             json!({"oneOf": [{"type": "Note", "name": "a"}]}),
@@ -376,6 +487,33 @@ mod tests {
         // Other results carry no fields.
         let text = json!({"type": "Note", "content": "<p>quiet</p>"});
         assert_eq!(predict_stored(&create(text, json!(["https://r.test/f"]), json!([]))).as_deref(), Some("private_firehose_skipped"));
+    }
+
+    #[test]
+    fn row_fields_media_urls() {
+        let m = |att: Value| -> Value {
+            let note = json!({"type": "Note", "content": "<p>pic</p>", "attachment": att});
+            let f: Value = serde_json::from_str(&row_fields(&create(note, json!([PUB]), json!([]))).unwrap()).unwrap();
+            f["m"].clone()
+        };
+        // Mastodon image + gifv (Document video/mp4), in order, deduped.
+        assert_eq!(
+            m(json!([
+                {"type": "Document", "mediaType": "image/jpeg", "url": "https://files.r.test/a.jpg", "name": "alt"},
+                {"type": "Document", "mediaType": "video/mp4", "url": "https://files.r.test/b.mp4"},
+                {"type": "Document", "mediaType": "image/jpeg", "url": "https://files.r.test/a.jpg"}
+            ])),
+            json!(["https://files.r.test/a.jpg", "https://files.r.test/b.mp4"])
+        );
+        // A single object, a Link-shaped url, an href, and the four-file cap.
+        assert_eq!(m(json!({"type": "Image", "url": "https://r.test/1.png"})), json!(["https://r.test/1.png"]));
+        assert_eq!(m(json!([{"type": "Image", "url": {"type": "Link", "href": "https://r.test/2.png"}}])), json!(["https://r.test/2.png"]));
+        assert_eq!(m(json!([{"type": "Audio", "href": "https://r.test/3.webm"}])), json!(["https://r.test/3.webm"]));
+        let five: Vec<Value> = (1..=5).map(|i| json!({"type": "Image", "url": format!("https://r.test/{i}.png")})).collect();
+        assert_eq!(m(json!(five)).as_array().unwrap().len(), 4);
+        // An audio file with no media hint is not media, but it is the only one: PHP fetches.
+        let note = json!({"type": "Note", "content": "x", "attachment": [{"type": "Audio", "url": "https://r.test/a.mp3"}]});
+        assert_eq!(row_fields(&create(note, json!([PUB]), json!([]))), None);
     }
 
     #[test]
