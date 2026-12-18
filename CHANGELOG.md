@@ -12,6 +12,16 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.144.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.144.0) - 2026-12-18
+
+### ✨ Features
+* Inbox Create shadow slice 3: predict media URLs by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/581
+### 🧹 Maintenance
+* Bump the cargo-minor-patch group in /rust with 6 updates by @dependabot[bot] in https://github.com/cmdr-nova/VAAK/pull/579
+* Integrity check: ignore impossible hung-worker times by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/580
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.143.0...v0.144.0
+
 ## [0.143.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.143.0) - 2026-12-16
 
 ### ✨ Features
