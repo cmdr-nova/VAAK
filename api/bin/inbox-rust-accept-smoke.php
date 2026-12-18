@@ -437,6 +437,13 @@ $f8Cases = [
         'object' => ['id' => $alice . '/statuses/f8-4', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>pic</p>', 'to' => [$alice . '/followers'],
                      'attachment' => [['type' => 'Image', 'mediaType' => 'image/png', 'url' => 'https://remote.test/a.png']]]],
         null],
+    ['public post with media', ['id' => $alice . '/statuses/f8-8/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+        'object' => ['id' => $alice . '/statuses/f8-8', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>two files</p>', 'to' => [$pub],
+                     'sensitive' => true, 'attachment' => [
+                         ['type' => 'Document', 'mediaType' => 'image/jpeg', 'url' => 'https://files.remote.test/media/a.jpg', 'name' => 'alt'],
+                         ['type' => 'Document', 'mediaType' => 'video/mp4', 'url' => 'https://files.remote.test/media/b.mp4', 'name' => null],
+                     ]]],
+        'log'],
 ];
 // A local post reaching another local inbox: ap_metrics_record keeps its
 // own compose row instead of writing a local_observe one.
@@ -470,11 +477,12 @@ foreach ($f8Cases as [$label, $doc, $want]) {
     $check($result === $want, "F8: PHP routes the {$label} the same (got " . var_export($result, true) . ')');
 }
 $shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
-$check((int) ($shadow['agree'] ?? 0) === 4 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
+$check((int) ($shadow['agree'] ?? 0) === 5 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
     'F8: the drain agrees on every Create and its events row (' . json_encode($shadow) . ')');
-// Slice 2: the stored summary, reply, CW, sensitive and visibility match;
+// Slice 2: the stored summary, reply, CW, sensitive and visibility match
+// (slice 3: and the media URLs of the post with files);
 // the composed local post's row is not one Rust would write.
-$check((int) ($shadow['fields_agree:create_log'] ?? 0) === 1
+$check((int) ($shadow['fields_agree:create_log'] ?? 0) === 2
     && (int) ($shadow['fields_agree:create_local_observe'] ?? 0) === 1
     && (int) ($shadow['fields_skipped:create_local_observe'] ?? 0) === 1
     && !isset($shadow['fields_disagree:create_log']) && !isset($shadow['fields_disagree:create_local_observe']),
