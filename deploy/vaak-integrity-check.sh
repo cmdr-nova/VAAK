@@ -137,13 +137,19 @@ fi
 worker_max_min="${VAAK_WORKER_MAX_MINUTES:-20}"
 if [[ ! "${worker_max_min}" =~ ^[0-9]+$ ]] || (( worker_max_min < 5 || worker_max_min > 1440 )); then worker_max_min=20; fi
 worker_long_ok="${VAAK_WORKER_LONG_OK:-ap-redis-queue-worker.php ap-maintain.php ap-follow-import-continue.php job-runner.php}"
-hung="$(ps -eo pid=,etimes=,args= 2>/dev/null | awk -v max="$(( worker_max_min * 60 ))" -v ok="${worker_long_ok}" '
+# An elapsed time longer than the box has been up is impossible: ps can print
+# one for a run that starts while it reads /proc (2026-12-17: the 5-second
+# Jetstream timer showed as running 68719476 min). Skip those.
+uptime_s="$(cut -d. -f1 /proc/uptime 2>/dev/null || true)"
+[[ "${uptime_s}" =~ ^[0-9]+$ ]] || uptime_s=0
+hung="$(ps -eo pid=,etimes=,args= 2>/dev/null | awk -v max="$(( worker_max_min * 60 ))" -v up="${uptime_s}" -v ok="${worker_long_ok}" '
   BEGIN { n = split(ok, skip, " ") }
   $3 !~ /(^|\/)php[0-9.]*$/ { next }
   {
     script = ""
     for (i = 4; i <= NF; i++) if ($i ~ /\/api\/.*\.php$/) { script = $i; break }
     if (script == "" || $2 + 0 <= max) next
+    if (up + 0 > 0 && $2 + 0 > up + 60) next
     base = script; sub(/.*\//, "", base)
     for (j = 1; j <= n; j++) if (base == skip[j]) next
     printf "%s%s pid=%s %dm", (out ? ", " : ""), base, $1, int($2 / 60); out = 1
