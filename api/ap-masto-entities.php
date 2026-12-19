@@ -9682,6 +9682,20 @@ function ap_masto_notifications_fetch(int $limit = 40, ?string $maxId = null, ?s
             $axumItems = ap_masto_notifications_axum_fetch($limit, $maxId, $sinceId, $types, 0, $exclude);
             if (function_exists('ap_masto_stage')) { ap_masto_stage('notif_axum'); }
             $excludeApplied = $exclude === [] || !empty($GLOBALS['ap_notif_axum_exclude_applied']);
+            // A since_id/min_id poll asks "anything newer?" and the usual
+            // answer is no. Rust read the same tables and answered []; the
+            // PHP rebuild after it took 1.3-2.6 s to say the same thing
+            // (slow lines 2026-12-19). Trust Rust's empty answer there.
+            // Head and scroll pages still fall through on [].
+            if ($excludeApplied && $axumItems === [] && $sinceId !== null && $sinceId !== ''
+                && ($maxId === null || $maxId === '') && ap_masto_notifications_trust_axum_empty_since()) {
+                $GLOBALS['ap_notif_list_cache_hit'] = true;
+                $GLOBALS['ap_notif_list_source'] = 'axum-notif-api-empty';
+                $GLOBALS['ap_notif_list_has_more'] = false;
+                $recordNotifTiming('axum_empty_since', $notifStartedAt);
+                $recordNotifTiming('total', $notifStartedAt);
+                return [];
+            }
             if ($excludeApplied && is_array($axumItems) && $axumItems !== []
                 && ($maxId === null || $maxId === '' || count($axumItems) >= $limit)) {
                 $GLOBALS['ap_notif_list_cache_hit'] = true;
@@ -9780,6 +9794,14 @@ function ap_masto_notifications_fetch(int $limit = 40, ?string $maxId = null, ?s
     }
     $recordNotifTiming('total', $notifStartedAt);
     return $out;
+}
+
+/** VAAK_NOTIF_SINCE_TRUST_AXUM_EMPTY=0 sends empty since_id polls to the PHP rebuild again. */
+function ap_masto_notifications_trust_axum_empty_since(): bool
+{
+    $raw = getenv('VAAK_NOTIF_SINCE_TRUST_AXUM_EMPTY');
+    return $raw === false || trim((string) $raw) === ''
+        || !in_array(strtolower(trim((string) $raw)), ['0', 'false', 'off', 'no'], true);
 }
 
 /**
@@ -12068,20 +12090,24 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     }
     // Own posts/boosts: spice, not the whole plate — fetch a small cursor window then cap.
     $ownCap = max(1, min(3, (int) ceil($limit * 0.2)));
+    // At most $ownCap of each reach the page; each one hydrated costs
+    // ~30-70 ms (home_own/home_boosts 0.3-0.9 s on 2026-12-19 for 12 each),
+    // so read a few spares instead of four times the cap.
+    $ownFetch = max($ownCap + 3, 6);
     // Only the viewer's own notes. Without the actor key this read every
     // local account's statuses, so other local users' posts (followers-only
     // and direct included) reached any viewer's Home uncapped.
     $ownKey = preg_match('#^https://mkultra\.monster/users/([A-Za-z0-9_]+)$#', ap_masto_session_actor_id(), $ownKeyMatch)
         ? strtolower($ownKeyMatch[1])
         : '';
-    $localRows = $ownKey !== '' ? ap_masto_statuses_recent(max($ownCap * 3, 12), $before, $after, $ownKey) : [];
+    $localRows = $ownKey !== '' ? ap_masto_statuses_recent($ownFetch, $before, $after, $ownKey) : [];
     $local = [];
     foreach ($localRows as $r) {
         $local[] = ap_masto_status_from_row($r);
     }
     if (function_exists('ap_masto_stage')) { ap_masto_stage('home_own'); }
     // Own boosts appear as Mastodon reblog wrappers in Home
-    $boosts = ap_masto_own_reblogs_as_statuses(max($ownCap * 3, 12), $maxId);
+    $boosts = ap_masto_own_reblogs_as_statuses($ownFetch, $maxId);
     if (function_exists('ap_masto_stage')) { ap_masto_stage('home_boosts'); }
     if ($standardApi) {
         // RSS boosts are VAAK-local synthetic statuses and cannot be rendered
@@ -12107,7 +12133,7 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
     } else {
     try {
         $tagEventCap = min(10, max(4, (int) ceil($limit / 4)));
-        foreach (ap_masto_followed_tag_event_rows($tagEventCap) as $row) {
+        foreach (ap_masto_followed_tag_event_rows_cached($tagEventCap) as $row) {
             $st = ap_masto_status_from_event($row);
             if (is_array($st)) {
                 $st['_from_followed_tag'] = true;
@@ -17907,6 +17933,34 @@ function ap_masto_status_has_tag(array $status, string $tagName): bool
  *
  * @return list<array<string,mixed>>
  */
+/**
+ * ap_masto_followed_tag_event_rows for the viewer, kept in Redis briefly.
+ * The query is a LIKE scan over events summaries and cost 0.35-1.5 s of
+ * each Ice Cubes Home head build (slow lines 2026-12-19) for at most ten
+ * posts. Tag posts are a side dish in Home: a couple of minutes old is fine.
+ * Blocks and mutes still apply when the page is assembled.
+ * VAAK_MASTO_HOME_TAG_CACHE_SECS (default 180, 0 = off).
+ *
+ * @return list<array<string,mixed>>
+ */
+function ap_masto_followed_tag_event_rows_cached(int $limit): array
+{
+    $raw = getenv('VAAK_MASTO_HOME_TAG_CACHE_SECS');
+    $secs = ($raw === false || trim((string) $raw) === '') ? 180 : max(0, min(1800, (int) $raw));
+    $owner = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
+    if ($secs < 1 || $owner < 1 || !function_exists('ap_redis_json_get') || !function_exists('ap_redis_json_set')) {
+        return ap_masto_followed_tag_event_rows($limit);
+    }
+    $key = 'vaak:masto:home-tag-rows:v1:' . $owner . ':' . $limit;
+    $cached = ap_redis_json_get($key);
+    if (is_array($cached) && is_array($cached['rows'] ?? null) && (int) ($cached['ts'] ?? 0) >= time() - $secs) {
+        return array_values(array_filter($cached['rows'], 'is_array'));
+    }
+    $rows = ap_masto_followed_tag_event_rows($limit);
+    ap_redis_json_set($key, ['ts' => time(), 'rows' => $rows], $secs);
+    return $rows;
+}
+
 function ap_masto_followed_tag_event_rows(int $limit = 80, ?int $ownerUserId = null): array
 {
     $escapeSql = ap_masto_search_like_escape_sql();
