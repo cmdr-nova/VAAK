@@ -219,7 +219,8 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
  * result and an events row; the fields are counted on their own
  * (fields_agree / fields_disagree / fields_skipped). PHP outcomes from before
  * the router (blocked, forward_dropped) count as skipped. Field compares
- * are skipped for relay-signed deliveries, which PHP refetches from origin.
+ * of relay-signed deliveries (PHP refetches them from origin) allow the
+ * origin's link card URL appended to the summary.
  */
 function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, string $state, string $php, string $body, string $keyId = ''): void
 {
@@ -251,11 +252,11 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
                 } elseif (is_array($fields) && $keyId !== ''
                     && !ap_inbox_actor_matches_key($keyId, ap_as_id($doc['actor'] ?? null))) {
                     // A relay (or other third party) signed it: PHP routed a
-                    // fresh copy refetched from the origin, which can differ
-                    // from the delivered body Rust read (Mastodon adds a Link
-                    // attachment for the preview card), so the row fields
-                    // describe a different document.
-                    $fieldsField = 'fields_skipped';
+                    // fresh copy refetched from the origin. Mastodon's origin
+                    // copy carries the preview card as a Link attachment the
+                    // relayed body lacks, and ap_as2_text_summary appends its
+                    // URL to the summary; allow exactly that difference.
+                    [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields, true);
                 } elseif (is_array($fields)) {
                     [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields);
                 }
@@ -298,7 +299,7 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
  *
  * @return array{0: string, 1: list<string>} [fields_agree|fields_disagree|fields_skipped, differing names]
  */
-function inbox_drain_create_fields_compare(PDO $db, string $objectId, array $want): array
+function inbox_drain_create_fields_compare(PDO $db, string $objectId, array $want, bool $relayed = false): array
 {
     $st = $db->prepare("SELECT action_taken, summary, in_reply_to, spoiler_text, sensitive, visibility, media_urls
         FROM events WHERE type = 'Create' AND object_id = ? ORDER BY id LIMIT 1");
@@ -328,6 +329,12 @@ function inbox_drain_create_fields_compare(PDO $db, string $objectId, array $wan
         'm' => ($media === '' || $media === '[]' || $media === 'null') ? null : json_decode($media, true),
     ];
     $names = ['s' => 'summary', 'r' => 'in_reply_to', 'cw' => 'spoiler', 'sen' => 'sensitive', 'v' => 'visibility', 'm' => 'media'];
+    // Relayed Creates: the origin copy's Link card appends "\n\n<url>" to
+    // the stored summary. Strip one trailing bare-URL paragraph and retry.
+    if ($relayed && array_key_exists('s', $want) && $want['s'] !== $have['s'] && is_string($row['summary'] ?? null)
+        && preg_match('/^(.*)\n\nhttps:\/\/\S+$/su', (string) $row['summary'], $cm)) {
+        $have['s'] = $hash($cm[1]);
+    }
     $diff = [];
     foreach ($names as $k => $name) {
         if (array_key_exists($k, $want) && $want[$k] !== $have[$k]) {
