@@ -16613,6 +16613,89 @@ function ap_local_note_engagement_counts(string $noteId, ?string $statusId = nul
     }
 }
 
+/**
+ * The owner's whole favourites or bookmarks list (status ids and object ids),
+ * loaded once per request, so a timeline page answers "favourited?" and
+ * "bookmarked?" from memory instead of two queries per status for each
+ * (Ice Cubes Home: ~20% of a warm head build, 2026-12-20). Null when the
+ * list is longer than VAAK_MASTO_FLAG_SET_MAX (default 20000; 0 = off):
+ * the callers keep their per-status queries then. Writes call
+ * ap_masto_owner_flag_set_forget().
+ *
+ * @return array{ids: array<string,true>, objs: array<string,true>}|null
+ */
+function ap_masto_owner_flag_set(string $table, int $ownerUserId): ?array
+{
+    if (!in_array($table, ['masto_favourites', 'masto_bookmarks'], true) || $ownerUserId < 1) {
+        return null;
+    }
+    $key = $table . ':' . $ownerUserId;
+    $sets = &$GLOBALS['ap_masto_owner_flag_sets'];
+    if (!is_array($sets)) {
+        $sets = [];
+    }
+    if (array_key_exists($key, $sets)) {
+        return $sets[$key];
+    }
+    $raw = getenv('VAAK_MASTO_FLAG_SET_MAX');
+    $max = ($raw === false || trim((string) $raw) === '') ? 20000 : max(0, (int) $raw);
+    if ($max < 1) {
+        return $sets[$key] = null;
+    }
+    try {
+        $st = ap_db()->prepare("SELECT status_id, object_id FROM {$table} WHERE owner_user_id = ? LIMIT " . ($max + 1));
+        $st->execute([$ownerUserId]);
+        $rows = $st->fetchAll(PDO::FETCH_NUM) ?: [];
+    } catch (Throwable $e) {
+        return $sets[$key] = null;
+    }
+    if (count($rows) > $max) {
+        return $sets[$key] = null;
+    }
+    $ids = [];
+    $objs = [];
+    foreach ($rows as $r) {
+        $sid = (string) ($r[0] ?? '');
+        $oid = (string) ($r[1] ?? '');
+        if ($sid !== '') {
+            $ids[$sid] = true;
+        }
+        if ($oid !== '') {
+            $objs[$oid] = true;
+        }
+    }
+    return $sets[$key] = ['ids' => $ids, 'objs' => $objs];
+}
+
+/** Drop the loaded lists after a favourite/bookmark write in this request. */
+function ap_masto_owner_flag_set_forget(): void
+{
+    $GLOBALS['ap_masto_owner_flag_sets'] = [];
+}
+
+/**
+ * Same answer as `status_id = ?` OR `object_id IN (lookup keys)` against the
+ * loaded list; null when no list is loaded.
+ */
+function ap_masto_owner_flag_set_has(string $table, int $ownerUserId, string $statusId, string $objectId): ?bool
+{
+    $set = ap_masto_owner_flag_set($table, $ownerUserId);
+    if ($set === null) {
+        return null;
+    }
+    if ($statusId !== '' && isset($set['ids'][$statusId])) {
+        return true;
+    }
+    if ($objectId !== '') {
+        foreach (ap_masto_object_id_lookup_keys($objectId) as $k) {
+            if (isset($set['objs'][$k])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 function ap_masto_status_is_favourited(string $statusId, ?int $ownerUserId = null, ?string $objectId = null): bool
 {
     $statusId = trim($statusId);
@@ -16636,6 +16719,12 @@ function ap_masto_status_is_favourited(string $statusId, ?int $ownerUserId = nul
     }
     // Memoized negative for status_id alone — still allow object_id fallback below.
     $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
+    $fromSet = function_exists('ap_masto_owner_flag_set_has')
+        ? ap_masto_owner_flag_set_has('masto_favourites', (int) $ownerUserId, $statusId, $objectId)
+        : null;
+    if ($fromSet !== null) {
+        return $fromSet;
+    }
     try {
         $hit = false;
         if ($statusId !== '') {
@@ -16691,6 +16780,12 @@ function ap_masto_status_is_bookmarked(string $statusId, ?int $ownerUserId = nul
         }
     }
     $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
+    $fromSet = function_exists('ap_masto_owner_flag_set_has')
+        ? ap_masto_owner_flag_set_has('masto_bookmarks', (int) $ownerUserId, $statusId, $objectId)
+        : null;
+    if ($fromSet !== null) {
+        return $fromSet;
+    }
     try {
         $hit = false;
         if ($statusId !== '') {
@@ -16772,6 +16867,10 @@ function ap_masto_favourite_add(
     ?string $likeActivityId,
     ?int $ownerUserId = null
 ): void {
+    // Requests that already loaded the owner's lists must see this write.
+    if (function_exists('ap_masto_owner_flag_set_forget')) {
+        ap_masto_owner_flag_set_forget();
+    }
     $keys = ap_masto_canonical_interaction_keys($statusId, $objectId);
     $statusId = $keys['status_id'];
     $objectId = $keys['object_id'];
@@ -16827,6 +16926,10 @@ function ap_masto_favourite_add(
 /** @return array<string,mixed>|null the removed row, if any */
 function ap_masto_favourite_remove(string $statusId, ?int $ownerUserId = null, ?string $objectId = null): ?array
 {
+    // Requests that already loaded the owner's lists must see this write.
+    if (function_exists('ap_masto_owner_flag_set_forget')) {
+        ap_masto_owner_flag_set_forget();
+    }
     $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
     $statusId = trim($statusId);
     $objectId = $objectId !== null ? trim($objectId) : '';
@@ -16950,6 +17053,10 @@ function ap_masto_favourite_rows(int $limit = 40, ?string $maxId = null, ?int $o
 
 function ap_masto_bookmark_add(string $statusId, ?string $objectId, ?int $ownerUserId = null): void
 {
+    // Requests that already loaded the owner's lists must see this write.
+    if (function_exists('ap_masto_owner_flag_set_forget')) {
+        ap_masto_owner_flag_set_forget();
+    }
     $keys = ap_masto_canonical_interaction_keys($statusId, (string) ($objectId ?? ''));
     $statusId = $keys['status_id'];
     $objectId = $keys['object_id'] !== '' ? $keys['object_id'] : $objectId;
@@ -17000,6 +17107,10 @@ function ap_masto_bookmark_add(string $statusId, ?string $objectId, ?int $ownerU
 
 function ap_masto_bookmark_remove(string $statusId, ?int $ownerUserId = null, ?string $objectId = null): void
 {
+    // Requests that already loaded the owner's lists must see this write.
+    if (function_exists('ap_masto_owner_flag_set_forget')) {
+        ap_masto_owner_flag_set_forget();
+    }
     $statusId = trim($statusId);
     $objectId = $objectId !== null ? trim($objectId) : '';
     $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
