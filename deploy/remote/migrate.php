@@ -307,6 +307,15 @@ function vaak_migrate_notification_index_specs(): array
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_owner_object_live ON mentions (owner_user_id, object_id) WHERE deleted_at IS NULL',
             'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_mentions_owner_object_live',
         ],
+        // ap_ask_context_for_object runs once per status card (Ice Cubes
+        // Home: ~20% of a warm head build, 2026-12-20) and looks up by
+        // object_id alone, which no other mentions index leads with. Asks are
+        // rare, so this partial index stays tiny.
+        'idx_mentions_ask_object' => [
+            'table' => 'mentions',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_ask_object ON mentions (object_id) WHERE deleted_at IS NULL AND ask_question <> ''",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_mentions_ask_object',
+        ],
     ];
 }
 

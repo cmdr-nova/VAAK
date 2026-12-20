@@ -57,6 +57,7 @@ php_tests=(
   api/bin/masto-home-swr-smoke.php
   api/bin/masto-home-side-reads-smoke.php
   api/bin/masto-home-tag-index-smoke.php
+  api/bin/masto-hydrate-cost-smoke.php
   api/bin/tl-stale-refresh-smoke.php
   api/bin/webfinger-breaker-smoke.php
   api/bin/search-index-deferred-smoke.php

@@ -15,3 +15,5 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_following_owner_actor_key
     ON following (rtrim(owner_actor_id, '/')) WHERE actor_id NOT LIKE 'https://mkultra.monster/users/%';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_owner_object_live
     ON mentions (owner_user_id, object_id) WHERE deleted_at IS NULL;
+-- 2026-12-20: per-card Ask lookup by object_id (ap_ask_context_for_object).
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_ask_object ON mentions (object_id) WHERE deleted_at IS NULL AND ask_question <> '';

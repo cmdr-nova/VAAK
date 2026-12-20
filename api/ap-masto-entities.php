@@ -2756,6 +2756,29 @@ function ap_masto_account_actor_remember(string $accountId, string $actorId): vo
         return;
     }
     $done[$pairKey] = true;
+    // Inside a Mastodon API request the write waits until the answer is out:
+    // a cold Home head spent 18% of its time here (2026-12-20). The pair only
+    // feeds later id lookups, never the card being built.
+    if (isset($GLOBALS['ap_masto_req']) && is_array($GLOBALS['ap_masto_req']) && empty($GLOBALS['ap_masto_req']['done'])) {
+        static $deferred = [];
+        if ($deferred === []) {
+            register_shutdown_function(static function () use (&$deferred): void {
+                foreach ($deferred as [$a, $b]) {
+                    ap_masto_account_actor_remember_now($a, $b);
+                }
+                $deferred = [];
+            });
+        }
+        $deferred[] = [$accountId, $actorId];
+        return;
+    }
+    ap_masto_account_actor_remember_now($accountId, $actorId);
+}
+
+/** The write behind ap_masto_account_actor_remember (once per pair per day). */
+function ap_masto_account_actor_remember_now(string $accountId, string $actorId): void
+{
+    $pairKey = $accountId . "\n" . $actorId;
     if (function_exists('ap_redis_client') && ap_redis_client('queue') !== null && function_exists('ap_redis_lock')
         && !ap_redis_lock('acct-actor:v1:' . hash('sha256', $pairKey), 86400)) {
         return;
@@ -3118,7 +3141,7 @@ function ap_masto_mention_from_actor(string $actorId): array
             'acct' => 'cmdr_nova',
         ];
     }
-    $acct = ap_masto_remote_account($actorId);
+    $acct = ap_masto_remote_account($actorId, false, true);
     // Prefer ActivityPub actor IRI for mention.url (VAAK remote_profile / follow).
     // account.url may be a Bluesky web profile for Bridgy — that must not replace the AP id.
     $mentionUrl = (string) ($acct['uri'] ?? $actorId);
@@ -4992,11 +5015,18 @@ function ap_actor_doc_is_bot(mixed $profileJson): bool
     return false;
 }
 
-function ap_masto_remote_account(string $actorId, bool $allowFetch = false): array
+function ap_masto_remote_account(string $actorId, bool $allowFetch = false, bool $light = false): array
 {
     $actorId = rtrim(trim($actorId), '/');
     static $memo = [];
     $memoKey = $actorId . ':' . ($allowFetch ? '1' : '0');
+    // A full entity built earlier in the request serves a light caller too.
+    if ($light && isset($memo[$memoKey]) && ($memo[$memoKey]['username'] ?? '') !== 'user') {
+        return $memo[$memoKey];
+    }
+    if ($light) {
+        $memoKey .= ':light';
+    }
     // 'user' is the unresolved placeholder: rebuild it, the row may be real now.
     if (isset($memo[$memoKey]) && ($memo[$memoKey]['username'] ?? '') !== 'user') {
         if (!empty($GLOBALS['vaak_search_collect_account_sources'])) $GLOBALS['vaak_search_account_sources'][hash('sha256',json_encode($memo[$memoKey],JSON_THROW_ON_ERROR))]??=$actorId;
@@ -5080,7 +5110,9 @@ function ap_masto_remote_account(string $actorId, bool $allowFetch = false): arr
             $header = $ov;
         }
     }
-    if ($avatar === $fallback && function_exists('ap_remote_media_account_urls')) {
+    // Light (mentions): only id, username, acct and url are used, so skip the
+    // avatar/header lookups, which were a sixth of a cold Ice Cubes Home build.
+    if (!$light && $avatar === $fallback && function_exists('ap_remote_media_account_urls')) {
         try {
             $urls = ap_remote_media_account_urls($actorId);
             $avatar = $urls['avatar'] ?: $fallback;
@@ -5096,7 +5128,7 @@ function ap_masto_remote_account(string $actorId, bool $allowFetch = false): arr
     if (!empty($aliases[0])) {
         $canonicalActor = rtrim((string) $aliases[0], '/');
     }
-    if ($canonicalActor !== $actorId && function_exists('ap_remote_media_account_urls')) {
+    if (!$light && $canonicalActor !== $actorId && function_exists('ap_remote_media_account_urls')) {
         try {
             $urls = ap_remote_media_account_urls($canonicalActor);
             if (!empty($urls['avatar'])) {
