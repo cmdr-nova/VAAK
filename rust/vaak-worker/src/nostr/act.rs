@@ -36,6 +36,10 @@ const REPOST_KIND: i32 = 6;
 const QUOTE_KIND: i32 = 1;
 const MAX_PUBLISH_RELAYS: usize = 8;
 const RELAY_DEADLINE: Duration = Duration::from_secs(12);
+/// After the first relay accepts, how long the others get before the
+/// answer goes back. Slower relays keep going in the background until
+/// RELAY_DEADLINE; they no longer hold up the request.
+const RELAY_GRACE: Duration = Duration::from_millis(1500);
 const BACKUPS_KEPT: i64 = 20;
 const MUTE_LIST_KIND: i64 = 10000;
 /// NIP-56 report types.
@@ -850,6 +854,73 @@ pub async fn zap_status(cfg: &Config, owner: i64, watch: &str) -> Result<Value> 
     Ok(json!({"ok": true, "paid": paid}))
 }
 
+/// Sends `ev` to every relay (6 at a time) and answers with what came back
+/// by the time the first relay accepted plus RELAY_GRACE, or when all have
+/// answered, or at RELAY_DEADLINE when none accepted. Relays still working
+/// at that point finish in the background, and their tally is logged then.
+async fn publish_to_relays(relays: &[String], ev: &Event, owner: i64) -> Vec<(String, Result<(bool, String)>)> {
+    publish_to_relays_with(relays, ev, owner, RELAY_GRACE, Instant::now() + RELAY_DEADLINE, |url, ev, deadline| async move {
+        relay::publish(&url, &ev, deadline).await
+    })
+    .await
+}
+
+async fn publish_to_relays_with<F, Fut>(
+    relays: &[String],
+    ev: &Event,
+    owner: i64,
+    grace: Duration,
+    deadline: Instant,
+    send: F,
+) -> Vec<(String, Result<(bool, String)>)>
+where
+    F: Fn(String, Event, Instant) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<(bool, String)>> + Send + 'static,
+{
+    let asked = relays.len();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Result<(bool, String)>)>();
+    let urls = relays.to_vec();
+    let ev_bg = ev.clone();
+    tokio::spawn(async move {
+        let mut stream = futures_util::stream::iter(urls.into_iter().map(|url| {
+            let fut = send(url.clone(), ev_bg.clone(), deadline);
+            async move { (url, fut.await) }
+        }))
+        .buffer_unordered(6);
+        let mut late_ok = 0usize;
+        let mut late = 0usize;
+        while let Some(item) = stream.next().await {
+            let ok = matches!(item.1, Ok((true, _)));
+            if let Err(lost) = tx.send(item) {
+                // The request already answered; this relay finished late.
+                late += 1;
+                if ok {
+                    late_ok += 1;
+                } else if let Err(e) = &lost.0 .1 {
+                    tracing::debug!(owner, relay = %lost.0 .0, error = %format!("{e:#}"), "nostr publish late relay failed");
+                }
+            }
+        }
+        if late > 0 {
+            tracing::info!(owner, late, late_ok, "nostr publish background relays done");
+        }
+    });
+    let mut results = Vec::with_capacity(asked);
+    let mut stop_at = deadline;
+    while results.len() < asked {
+        match tokio::time::timeout_at(stop_at, rx.recv()).await {
+            Ok(Some(item)) => {
+                if matches!(item.1, Ok((true, _))) && stop_at == deadline {
+                    stop_at = (Instant::now() + grace).min(deadline);
+                }
+                results.push(item);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    results
+}
+
 pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> Result<Value> {
     if super::sync::disabled_by_env() {
         return refuse("Nostr is turned off on this server.");
@@ -937,17 +1008,7 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
         .await
         .context("nostr follow list backup prune")?;
     }
-    let deadline = Instant::now() + RELAY_DEADLINE;
-    let results: Vec<(String, Result<(bool, String)>)> = futures_util::stream::iter(pending.relays.iter().cloned().map(|url| {
-        let ev = ev.clone();
-        async move {
-            let res = relay::publish(&url, &ev, deadline).await;
-            (url, res)
-        }
-    }))
-    .buffer_unordered(6)
-    .collect()
-    .await;
+    let results = publish_to_relays(&pending.relays, &ev, owner).await;
     let mut accepted = 0usize;
     let mut accepted_by = String::new();
     let mut problems = Vec::new();
@@ -963,13 +1024,13 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
             Err(e) => problems.push(format!("{url}: {e:#}")),
         }
     }
-    tracing::info!(owner, purpose = %pending.purpose, accepted, asked = results.len(), "nostr publish");
+    tracing::info!(owner, purpose = %pending.purpose, accepted, answered = results.len(), asked = pending.relays.len(), "nostr publish");
     if accepted == 0 {
         tracing::warn!(owner, "nostr publish refused everywhere: {}", problems.join(" | "));
         return Ok(json!({
             "ok": false,
             "error": "No relay accepted it. Try again in a minute.",
-            "asked": results.len(),
+            "asked": pending.relays.len(),
         }));
     }
     let mut added: Vec<String> = Vec::new();
@@ -1055,7 +1116,7 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
         "ok": true,
         "purpose": pending.purpose,
         "accepted": accepted,
-        "asked": results.len(),
+        "asked": pending.relays.len(),
         "note": if matches!(pending.purpose.as_str(), "reply" | "quote" | "post") { Value::String(super::bech32::note(&ev.id)) } else { Value::Null },
         "zaps": pending.purpose == "lightning" && pending.zap.as_ref().is_some_and(|z| z.allows_nostr),
         "added": added,
@@ -1308,5 +1369,61 @@ mod tests {
         let relays = vec!["wss://nos.lol".to_string()];
         assert_eq!(repost_tags(P, A, "wss://relay.example", &relays)[0], tag(&["e", P, "wss://relay.example"]));
         assert_eq!(repost_tags(P, A, "", &relays), vec![tag(&["e", P, "wss://nos.lol"]), tag(&["p", A])]);
+    }
+
+    fn test_event() -> Event {
+        Event { id: "a".repeat(64), pubkey: "b".repeat(64), created_at: 0, kind: 1, tags: Vec::new(), content: String::new(), sig: String::new() }
+    }
+
+    /// Fake relays: "fast" accepts after 10 ms, "slowN" after N ms, "bad" refuses at once.
+    async fn fake_relay(url: String, _ev: Event, deadline: Instant) -> Result<(bool, String)> {
+        let (ok, ms) = match url.as_str() {
+            "fast" => (true, 10),
+            "bad" => (false, 0),
+            u => (true, u.trim_start_matches("slow").parse::<u64>().unwrap_or(0)),
+        };
+        if tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_millis(ms))).await.is_err() {
+            anyhow::bail!("deadline");
+        }
+        Ok((ok, String::new()))
+    }
+
+    fn relays(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn publish_answers_after_first_accept_plus_grace() {
+        let started = Instant::now();
+        let out = publish_to_relays_with(&relays(&["slow5000", "fast", "bad"]), &test_event(), 1, Duration::from_millis(200), started + Duration::from_secs(10), fake_relay).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+        let urls: HashSet<&str> = out.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(urls, ["fast", "bad"].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn publish_keeps_relays_that_answer_within_grace() {
+        let out = publish_to_relays_with(&relays(&["fast", "slow100"]), &test_event(), 1, Duration::from_millis(500), Instant::now() + Duration::from_secs(10), fake_relay).await;
+        assert_eq!(out.iter().filter(|(_, r)| matches!(r, Ok((true, _)))).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn publish_without_accept_waits_for_every_relay() {
+        let started = Instant::now();
+        let out = publish_to_relays_with(&relays(&["bad", "slow300"]), &test_event(), 1, Duration::from_millis(50), started + Duration::from_secs(10), |u, e, d| async move {
+            let r = fake_relay(u.clone(), e, d).await;
+            if u == "slow300" { Ok((false, "refused".into())) } else { r }
+        })
+        .await;
+        assert_eq!(out.len(), 2);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn publish_stops_at_deadline() {
+        let started = Instant::now();
+        let out = publish_to_relays_with(&relays(&["slow5000"]), &test_event(), 1, Duration::from_millis(50), started + Duration::from_millis(300), fake_relay).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(out.iter().all(|(_, r)| r.is_err()));
     }
 }
