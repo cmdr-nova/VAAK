@@ -257,6 +257,12 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
                     // relayed body lacks, and ap_as2_text_summary appends its
                     // URL to the summary; allow exactly that difference.
                     [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields, true);
+                    // Any other miss here is the origin's newer copy (moved
+                    // media host, reply parent gone, edited text), not Rust:
+                    // count it apart so direct deliveries stay readable.
+                    if ($fieldsField === 'fields_disagree') {
+                        $fieldsField = 'fields_disagree_relayed';
+                    }
                 } elseif (is_array($fields)) {
                     [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields);
                 }
@@ -267,8 +273,9 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
         if ($field === 'disagree') {
             ap_log(sprintf('route_shadow_disagree id=%d rust=%s php=%s why=%s', $id, $rust, $php, $why));
         }
-        if ($fieldsField === 'fields_disagree') {
-            ap_log(sprintf('route_shadow_fields_disagree id=%d rust=%s fields=%s', $id, $rust, implode(',', $diff)));
+        if ($fieldsField === 'fields_disagree' || $fieldsField === 'fields_disagree_relayed') {
+            ap_log(sprintf('route_shadow_fields_disagree id=%d rust=%s fields=%s%s', $id, $rust, implode(',', $diff),
+                $fieldsField === 'fields_disagree_relayed' ? ' relayed=1' : ''));
         }
     }
     $redis = function_exists('ap_redis_client') ? ap_redis_client() : null;
@@ -282,7 +289,7 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
         if ($fieldsField !== null) {
             $redis->hIncrBy($key, $fieldsField . ':create_' . $rust, 1);
             foreach ($diff as $name) {
-                $redis->hIncrBy($key, 'fields_diff:create_' . $name, 1);
+                $redis->hIncrBy($key, ($fieldsField === 'fields_disagree_relayed' ? 'fields_diff_relayed:create_' : 'fields_diff:create_') . $name, 1);
             }
         }
         $redis->expire($key, 14 * 86400);
