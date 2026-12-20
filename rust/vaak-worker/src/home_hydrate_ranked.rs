@@ -2848,13 +2848,14 @@ fn link_header(statuses: &[Value], limit: i64, view: &str) -> String {
     parts.join(", ")
 }
 
-async fn load_ranked_head_for_view(
+/// The ranked envelope Home/Local/Federated pages are cut from: the deepest
+/// one listed in the owner index (then the newest warm_ts).
+async fn select_ranked_envelope(
     redis: &mut redis::aio::MultiplexedConnection,
     owner: i64,
-    want: usize,
     view: &str,
     algorithm_on: bool,
-) -> Result<(Vec<RankedEntry>, String)> {
+) -> Result<(String, Value)> {
     let view = normalize_view(view);
     let index_key = format!("vaak:timeline:owner-index:v1:{owner}");
     let index = redis_util::json_get(redis, &index_key).await?;
@@ -2896,6 +2897,52 @@ async fn load_ranked_head_for_view(
     }
     let (logical, env, _n, _ts) = best
         .with_context(|| format!("ranked {view} envelope miss"))?;
+    Ok((logical, env))
+}
+
+/// Length of the ranked list and the oldest placement time in it.
+///
+/// The ranked head is not in time order: the algorithm nudges rows, and RSS
+/// items are queued in with no placement time at all. Older pages must start
+/// where the whole head stops, never at the time of whichever row happened
+/// to be last on a page.
+pub(crate) async fn ranked_head_bounds(
+    redis: &mut redis::aio::MultiplexedConnection,
+    owner: i64,
+    view: &str,
+    algorithm_on: bool,
+) -> Option<RankedBounds> {
+    let (_logical, env) = select_ranked_envelope(redis, owner, view, algorithm_on).await.ok()?;
+    let ranked = env.get("ranked").and_then(Value::as_array)?;
+    Some(RankedBounds {
+        len: ranked.len(),
+        floor: ranked_floor(ranked),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RankedBounds {
+    pub len: usize,
+    /// Oldest positive `sort` (unix seconds); None when no row carries one.
+    pub floor: Option<i64>,
+}
+
+fn ranked_floor(ranked: &[Value]) -> Option<i64> {
+    ranked
+        .iter()
+        .filter_map(|row| row.get("sort").and_then(Value::as_i64))
+        .filter(|sort| *sort > 0)
+        .min()
+}
+
+async fn load_ranked_head_for_view(
+    redis: &mut redis::aio::MultiplexedConnection,
+    owner: i64,
+    want: usize,
+    view: &str,
+    algorithm_on: bool,
+) -> Result<(Vec<RankedEntry>, String)> {
+    let (logical, env) = select_ranked_envelope(redis, owner, view, algorithm_on).await?;
     let ranked = env
         .get("ranked")
         .and_then(|v| v.as_array())
@@ -6235,6 +6282,23 @@ pub(crate) async fn statuses_for_older_hits(
     crate::nostr::share::attach_quotes(db, &mut statuses).await;
     crate::nostr::moderation::filter_statuses(db, owner_user_id, &mut statuses).await;
     Ok(statuses)
+}
+
+#[cfg(test)]
+mod ranked_floor_tests {
+    use serde_json::json;
+
+    #[test]
+    fn floor_skips_rss_rows_without_a_time() {
+        let ranked = vec![
+            json!({"k": "event", "id": "1", "sort": 1_700_000_900}),
+            json!({"k": "rss", "id": "7", "s": "rss"}),
+            json!({"k": "bsky", "id": "at://x", "sort": 1_700_000_100}),
+            json!({"k": "event", "id": "2", "sort": 1_700_000_500}),
+        ];
+        assert_eq!(super::ranked_floor(&ranked), Some(1_700_000_100));
+        assert_eq!(super::ranked_floor(&[json!({"k": "rss", "id": "7"})]), None);
+    }
 }
 
 #[cfg(test)]

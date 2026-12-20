@@ -1029,7 +1029,11 @@
           if (['home', 'local', 'feed'].includes(viewName)) {
             const nextCur = res.headers.get('X-Next-Cursor') || '';
             if (nextCur) {
-              if (tlBefore && nextCur === tlBefore) {
+              // Inside the ranked head every page hands back the same `*`
+              // handoff (the head's floor) and advances by offset, so only a
+              // repeated row cursor means the keyset stopped moving.
+              const handoff = /\|\*\|\*$/.test(nextCur);
+              if (tlBefore && nextCur === tlBefore && !handoff) {
                 hasMore = false;
               } else {
                 tlBefore = nextCur;
