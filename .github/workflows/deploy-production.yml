@@ -224,7 +224,7 @@ jobs:
             if [[ "${KIND}" == "version-only" ]]; then
               python3 deploy/release_commit.py verify --sha "${DEPLOY_SHA}" --parent "${SOURCE_SHA}"
             fi
-            python3 deploy/require_green_ci.py --sha "${SOURCE_SHA}"
+            python3 deploy/require_green_ci.py --sha "${SOURCE_SHA}" --wait
             VERSION="$(python3 deploy/bump_version.py --print-current)"
             if [[ "${VERSION_BUMP}" != "none" ]]; then
               HTML_API="${VAAK_HTML_API:-/srv/mkultra/html/api}"
@@ -235,7 +235,10 @@ jobs:
             SHA="${DEPLOY_SHA}"
             echo "shipping ${VERSION} at ${SHA} without a new commit (${KIND})"
           elif [[ "${VERSION_BUMP}" != "none" ]]; then
-            python3 deploy/require_green_ci.py --sha "${SOURCE_SHA}"
+            # --wait: a check that started after the guard (the scheduled
+            # CodeQL run re-analyzes main) is pending, not failed. Wait for it
+            # instead of failing the deploy (2026-12-20, #589's first deploy).
+            python3 deploy/require_green_ci.py --sha "${SOURCE_SHA}" --wait
             DATE="$(date -u +%F)"
             CURRENT="$(python3 deploy/bump_version.py --print-current)"
             NEXT="$(python3 deploy/bump_version.py --print-next "${VERSION_BUMP}")"
@@ -257,7 +260,7 @@ jobs:
             SHA="${NEW}"
             echo "pushed ${VERSION} at ${SHA}; parent ${SOURCE_SHA} is the CI-green commit"
           else
-            python3 deploy/require_green_ci.py --sha "${SOURCE_SHA}"
+            python3 deploy/require_green_ci.py --sha "${SOURCE_SHA}" --wait
             VERSION="$(python3 deploy/bump_version.py --print-current)"
             SHA="${DEPLOY_SHA}"
             echo "shipping ${VERSION} at ${SHA} with version_bump=none"

@@ -57,6 +57,9 @@ bg_check(str_starts_with($nostr['error'], 'No relay took it.') && str_contains($
 $spent = vaak_bg_nostr_failure_row(['event_id' => str_repeat('cd', 32), 'purpose' => 'weird', 'attempts' => 5, 'last_error' => '', 'updated_at' => 1]);
 bg_check($spent['can_retry'] === false && $spent['label'] === 'Nostr action', 'five sends: no more Try again');
 bg_check(str_contains($spent['error'], 'stopped while sending'), 'a lost send says so');
+$unsaved = vaak_bg_nostr_failure_row(['event_id' => str_repeat('ef', 32), 'purpose' => 'repost', 'status' => 'unrecorded', 'attempts' => 1, 'last_error' => "A relay took it, but VAAK couldn't save it here: db down", 'updated_at' => 1]);
+bg_check($unsaved['stage'] === 'save' && !str_starts_with($unsaved['error'], 'No relay took it.'), 'a relay-accepted send that was not saved says so');
+bg_check($nostr['stage'] === 'send', 'a refused send is a send-stage notice');
 bg_check(vaak_bg_nostr_failures(0) === [], 'no owner, no Nostr notices');
 
 // The browser and the server must agree on what never runs in the background.

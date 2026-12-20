@@ -4,7 +4,10 @@
 //!
 //! Each send has a row in `nostr_outbox` (api/migrations/
 //! 20261220_nostr_outbox_postgres.sql) while it is out. Accepted: the row
-//! goes. No relay took it: the row stays `failed` with the relays' answers,
+//! goes. No relay took it: the row stays `failed` with the relays' answers.
+//! A relay took it but VAAK couldn't write the like/share/etc. here: the row
+//! stays `unrecorded` (with the relay), and its Try again redoes only that
+//! local write (`recording`), so VAAK never drifts from what Nostr holds.
 //! and Notifications shows it with the background-save failure notices
 //! (Try again, Dismiss; api/ap-bg-saves.php, vaak-24.js). A row still `sending` after
 //! STALE_SENDING_SECS (the worker restarted mid-send) counts as failed.
@@ -61,6 +64,19 @@ pub fn error_summary(problems: &[String]) -> String {
     }
 }
 
+pub async fn mark_unrecorded(db: &Client, owner: i64, event_id: &str, accepted_by: &str, error: &str, now: i64) {
+    let why: String = format!("A relay took it, but VAAK couldn't save it here: {error}").chars().take(MAX_ERROR_CHARS).collect();
+    let r = db
+        .execute(
+            "UPDATE nostr_outbox SET status = 'unrecorded', accepted_by = $3, last_error = $4, updated_at = $5 WHERE owner_user_id = $1 AND event_id = $2",
+            &[&owner, &event_id, &accepted_by, &why, &now],
+        )
+        .await;
+    if let Err(e) = r {
+        tracing::warn!(owner, error = %e, "nostr outbox mark unrecorded");
+    }
+}
+
 pub async fn mark_failed(db: &Client, owner: i64, event_id: &str, problems: &[String], now: i64) {
     let r = db
         .execute(
@@ -80,13 +96,15 @@ pub async fn finish(db: &Client, owner: i64, event_id: &str) {
     }
 }
 
-/// Why a Retry can't go now, or None when it can.
+/// Why a Retry can't go now, or None when it can. `sending` and
+/// `recording` rows older than STALE_SENDING_SECS lost their worker.
 pub fn retry_refusal(status: &str, attempts: i32, updated_at: i64, now: i64) -> Option<String> {
-    let stale = status == "sending" && now - updated_at >= STALE_SENDING_SECS;
-    if status == "sending" && !stale {
-        return Some("It's still sending.".into());
+    let busy = matches!(status, "sending" | "recording");
+    let stale = busy && now - updated_at >= STALE_SENDING_SECS;
+    if busy && !stale {
+        return Some(if status == "recording" { "It's still being saved." } else { "It's still sending." }.into());
     }
-    if status != "failed" && !stale {
+    if !matches!(status, "failed" | "unrecorded") && !stale {
         return Some("That action is gone.".into());
     }
     if attempts >= MAX_ATTEMPTS {
@@ -97,6 +115,12 @@ pub fn retry_refusal(status: &str, attempts: i32, updated_at: i64, now: i64) -> 
         return Some(format!("Wait {wait} s before trying again."));
     }
     None
+}
+
+/// The relay already took an `unrecorded` (or stale `recording`) row: its
+/// Try again only redoes the local write.
+pub fn retry_records_only(status: &str) -> bool {
+    matches!(status, "unrecorded" | "recording")
 }
 
 /// Notifications > Retry: send the same signed event again in the background.
@@ -112,7 +136,7 @@ pub async fn retry(cfg: &Config, owner: i64, event_id: &str) -> Result<Value> {
     let now = chrono::Utc::now().timestamp();
     let Some(row) = db
         .query_opt(
-            "SELECT status, attempts, updated_at, event_json, pending_json FROM nostr_outbox WHERE owner_user_id = $1 AND event_id = $2",
+            "SELECT status, attempts, updated_at, event_json, pending_json, accepted_by FROM nostr_outbox WHERE owner_user_id = $1 AND event_id = $2",
             &[&owner, &event_id],
         )
         .await
@@ -121,6 +145,8 @@ pub async fn retry(cfg: &Config, owner: i64, event_id: &str) -> Result<Value> {
         return refuse("That action is gone.");
     };
     let status: String = row.get(0);
+    let accepted_by: String = row.get(5);
+    let records_only = retry_records_only(&status);
     let attempts: i32 = row.get(1);
     let updated_at: i64 = row.get(2);
     if let Some(why) = retry_refusal(&status, attempts, updated_at, now) {
@@ -137,9 +163,9 @@ pub async fn retry(cfg: &Config, owner: i64, event_id: &str) -> Result<Value> {
     // Claim the row: two quick taps on Retry send it once.
     let claimed = db
         .execute(
-            "UPDATE nostr_outbox SET status = 'sending', attempts = attempts + 1, updated_at = $3
+            "UPDATE nostr_outbox SET status = $6, attempts = attempts + 1, updated_at = $3
              WHERE owner_user_id = $1 AND event_id = $2 AND attempts = $4 AND updated_at = $5",
-            &[&owner, &event_id, &now, &attempts, &updated_at],
+            &[&owner, &event_id, &now, &attempts, &updated_at, &(if records_only { "recording" } else { "sending" })],
         )
         .await
         .context("nostr outbox claim")?;
@@ -149,10 +175,17 @@ pub async fn retry(cfg: &Config, owner: i64, event_id: &str) -> Result<Value> {
     let purpose = pending.purpose.clone();
     let cfg2 = cfg.clone();
     tokio::spawn(async move {
-        super::act::deliver_in_background(cfg2, owner, pending, ev).await;
+        if records_only {
+            match crate::db::connect(&cfg2.database_url).await {
+                Ok(db) => super::act::record_in_background(&db, owner, &pending, &ev, &accepted_by).await,
+                Err(e) => tracing::warn!(owner, error = %format!("{e:#}"), "nostr record retry: no database"),
+            }
+        } else {
+            super::act::deliver_in_background(cfg2, owner, pending, ev).await;
+        }
     });
-    tracing::info!(owner, purpose = %purpose, attempt = attempts + 1, "nostr publish retry queued");
-    Ok(json!({"ok": true, "queued": true, "attempt": attempts + 1, "max": MAX_ATTEMPTS}))
+    tracing::info!(owner, purpose = %purpose, attempt = attempts + 1, records_only, "nostr publish retry queued");
+    Ok(json!({"ok": true, "queued": true, "records_only": records_only, "attempt": attempts + 1, "max": MAX_ATTEMPTS}))
 }
 
 #[cfg(test)]
@@ -172,6 +205,16 @@ mod tests {
         assert_eq!(retry_refusal("sending", 1, 1000, 1010).as_deref(), Some("It's still sending."));
         assert_eq!(retry_refusal("sending", 1, 1000, 1000 + STALE_SENDING_SECS), None);
         assert_eq!(retry_refusal("sent", 1, 1000, 1010).as_deref(), Some("That action is gone."));
+    }
+
+    #[test]
+    fn unrecorded_rows_retry_only_the_local_write() {
+        assert_eq!(retry_refusal("unrecorded", 1, 1000, 1000 + RETRY_GAP_SECS), None);
+        assert!(retry_records_only("unrecorded"));
+        assert!(!retry_records_only("failed"));
+        assert_eq!(retry_refusal("recording", 2, 1000, 1010).as_deref(), Some("It's still being saved."));
+        assert_eq!(retry_refusal("recording", 2, 1000, 1000 + STALE_SENDING_SECS), None);
+        assert!(retry_records_only("recording"));
     }
 
     #[test]
@@ -215,6 +258,14 @@ mod tests {
         assert!(row.get::<_, String>(2).contains("deadline"));
         let back: Pending = serde_json::from_value(row.get(3)).unwrap();
         assert_eq!(back, pending);
+        mark_unrecorded(&db, owner, &ev.id, "wss://relay.example", "db down", now).await;
+        let row = db
+            .query_one("SELECT status, accepted_by, last_error FROM nostr_outbox WHERE owner_user_id = $1 AND event_id = $2", &[&owner, &ev.id])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "unrecorded");
+        assert_eq!(row.get::<_, String>(1), "wss://relay.example");
+        assert!(row.get::<_, String>(2).contains("couldn't save it here"));
         finish(&db, owner, &ev.id).await;
         let left = db.query_opt("SELECT 1 FROM nostr_outbox WHERE owner_user_id = $1", &[&owner]).await.unwrap();
         assert!(left.is_none());

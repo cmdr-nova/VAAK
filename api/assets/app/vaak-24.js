@@ -563,7 +563,7 @@
       data = await res.json().catch(() => null);
     } catch (e) {}
     if (!data || !data.ok) { toast((data && data.error) || 'VAAK could not send it again. Try in a minute.', true); return; }
-    toast('Sending it to Nostr again…');
+    toast(data.records_only ? 'Saving it on VAAK again…' : 'Sending it to Nostr again…');
     if (serverFailures) serverFailures = serverFailures.filter((r) => r.id !== row.id);
     paintFailures();
     setBadge(allFailures().length > 0);
@@ -584,7 +584,9 @@
     msg.className = 'bg-fail-text';
     if (row.kind === 'nostr') {
       const max = row.max_attempts || MAX_TRIES;
-      msg.textContent = 'Your “' + (row.label || 'Nostr action') + '” didn’t reach any relay (try ' + (row.attempts || 1) + ' of ' + max + ').'
+      msg.textContent = (row.stage === 'save'
+        ? 'Your “' + (row.label || 'Nostr action') + '” reached Nostr, but VAAK couldn’t save it here (try ' + (row.attempts || 1) + ' of ' + max + ').'
+        : 'Your “' + (row.label || 'Nostr action') + '” didn’t reach any relay (try ' + (row.attempts || 1) + ' of ' + max + ').')
         + (row.can_retry ? ' Try again?' : ' VAAK won’t try again; do it again from the post if you still want it.');
     } else {
       msg.textContent = 'Sorry, “' + (row.label || 'that change') + '” failed after ' + (row.attempts || MAX_TRIES) + ' tries. Try again?';

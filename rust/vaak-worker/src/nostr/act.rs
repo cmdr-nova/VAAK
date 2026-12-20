@@ -1110,19 +1110,39 @@ pub(super) async fn deliver_in_background(cfg: Config, owner: i64, pending: Pend
         super::outbox::mark_failed(&db, owner, &ev.id, &problems, now).await;
         return;
     }
-    let me = match linked_pubkey(&db, owner).await {
+    record_in_background(&db, owner, &pending, &ev, &accepted_by).await;
+}
+
+/// After a relay took it: write what it changes on VAAK. A few quick tries;
+/// if the database still refuses, the outbox row stays (`unrecorded`, with
+/// the relay that took it) so Notifications can offer Try again, which
+/// redoes only this local write, never the relay send.
+pub(super) async fn record_in_background(db: &Client, owner: i64, pending: &Pending, ev: &Event, accepted_by: &str) {
+    let me = match linked_pubkey(db, owner).await {
         Ok(Some((me, _, _))) => me,
         _ => ev.pubkey.clone(),
     };
-    if let Err(e) = apply_effects(&db, owner, &me, &pending, &ev, &accepted_by, now).await {
-        tracing::warn!(owner, purpose = %pending.purpose, error = %format!("{e:#}"), "nostr background publish: recording failed");
+    let mut last_err = String::new();
+    for wait_ms in [0u64, 2000, 8000] {
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let now = chrono::Utc::now().timestamp();
+        match apply_effects(db, owner, &me, pending, ev, accepted_by, now).await {
+            Ok(_) => {
+                super::outbox::finish(db, owner, &ev.id).await;
+                return;
+            }
+            Err(e) => last_err = format!("{e:#}"),
+        }
     }
-    super::outbox::finish(&db, owner, &ev.id).await;
+    tracing::warn!(owner, purpose = %pending.purpose, error = %last_err, "nostr background publish: relays took it, recording failed");
+    super::outbox::mark_unrecorded(db, owner, &ev.id, accepted_by, &last_err, chrono::Utc::now().timestamp()).await;
 }
 
 /// What an accepted action changes on VAAK (likes, shares, lists, profile).
 /// Answers the keys a follow pack added.
-async fn apply_effects(db: &Client, owner: i64, me: &str, pending: &Pending, ev: &Event, accepted_by: &str, now: i64) -> Result<Vec<String>> {
+pub(super) async fn apply_effects(db: &Client, owner: i64, me: &str, pending: &Pending, ev: &Event, accepted_by: &str, now: i64) -> Result<Vec<String>> {
     let mut added: Vec<String> = Vec::new();
     match pending.purpose.as_str() {
         "like" => {
