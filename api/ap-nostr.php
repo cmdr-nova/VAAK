@@ -471,6 +471,15 @@ function ap_nostr_action_route(string $action, int $ownerUserId, bool $isAdmin, 
         }
         $path = '/shadow/nostr-publish';
         $payload = ['owner_id' => $ownerUserId, 'nonce' => $nonce, 'event' => $event];
+    } elseif ($action === 'nostr_retry') {
+        // Notifications > Try again on a send no relay took: the worker
+        // re-sends the same signed event (nostr/outbox.rs: 5 sends at most,
+        // 30 s apart, and only while the same npub is linked).
+        $id = (string) ($post['event_id'] ?? '');
+        if (!preg_match('/^[0-9a-f]{64}$/', $id)) {
+            return $fail(400, 'Unknown Nostr action.');
+        }
+        return ap_nostr_worker_call('/shadow/nostr-retry', ['owner_id' => $ownerUserId, 'event_id' => $id], 15000);
     } elseif ($action === 'nostr_zap_status') {
         // A zap's pay panel asking whether its invoice was paid yet.
         $watch = (string) ($post['watch'] ?? '');

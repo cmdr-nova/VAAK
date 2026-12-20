@@ -14,6 +14,8 @@ declare(strict_types=1);
  *    request that reached the server but whose answer never got back).
  *  - Failure notices: after five failed tries the browser files a notice here.
  *    Notifications shows it with a Try again button, on every device.
+ *    Nostr actions the worker sent in the background and no relay took
+ *    (nostr_outbox) are listed with them; their Try again goes to the worker.
  *
  * Redis is optional: without it claims are skipped (retries may repeat an
  * action, as a manual resubmit would) and notices stay in the browser only.
@@ -156,7 +158,100 @@ function vaak_bg_failures(int $ownerUserId): array
 
 function vaak_bg_failure_count(int $ownerUserId): int
 {
-    return count(vaak_bg_failures($ownerUserId));
+    return count(vaak_bg_failures($ownerUserId)) + count(vaak_bg_nostr_failures($ownerUserId));
+}
+
+/** Sends at most (rust/vaak-worker/src/nostr/outbox.rs MAX_ATTEMPTS). */
+const VAAK_BG_NOSTR_MAX_ATTEMPTS = 5;
+/** A `sending` row older than this lost its worker (outbox.rs STALE_SENDING_SECS). */
+const VAAK_BG_NOSTR_STALE_SECS = 120;
+
+/**
+ * Nostr actions no relay took (nostr_outbox, written by the worker), shaped
+ * like the browser's failure notices. `kind: nostr` makes vaak-24.js send
+ * Try again to the worker (action nostr_retry) instead of replaying a form.
+ * Read once per request; [] before the migration or off Postgres.
+ *
+ * @return list<array<string,mixed>>
+ */
+function vaak_bg_nostr_failures(int $ownerUserId, bool $fresh = false): array
+{
+    static $memo = [];
+    if ($ownerUserId < 1) {
+        return [];
+    }
+    if (!$fresh && array_key_exists($ownerUserId, $memo)) {
+        return $memo[$ownerUserId];
+    }
+    $out = [];
+    try {
+        if (!function_exists('ap_db')) {
+            require_once __DIR__ . '/ap-db.php';
+        }
+        $db = ap_db();
+        if (strtolower((string) $db->getAttribute(PDO::ATTR_DRIVER_NAME)) === 'pgsql'
+            && is_string($db->query("SELECT to_regclass('public.nostr_outbox')")->fetchColumn())) {
+            $st = $db->prepare(
+                "SELECT event_id, purpose, attempts, last_error, updated_at FROM nostr_outbox
+                 WHERE owner_user_id = ? AND (status = 'failed' OR (status = 'sending' AND updated_at < ?))
+                 ORDER BY updated_at DESC LIMIT " . VAAK_BG_FAIL_MAX
+            );
+            $st->execute([$ownerUserId, time() - VAAK_BG_NOSTR_STALE_SECS]);
+            foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $out[] = vaak_bg_nostr_failure_row($row);
+            }
+        }
+    } catch (Throwable $e) {
+        $out = [];
+    }
+    return $memo[$ownerUserId] = $out;
+}
+
+/** @param array<string,mixed> $row nostr_outbox columns */
+function vaak_bg_nostr_failure_row(array $row): array
+{
+    $labels = [
+        'like' => 'Nostr like', 'unlike' => 'Nostr unlike', 'repost' => 'Nostr repost',
+        'unrepost' => 'Undo Nostr repost', 'quote' => 'Nostr quote', 'reply' => 'Nostr reply',
+        'post' => 'Nostr copy of your post', 'delete' => 'Nostr delete', 'report' => 'Nostr report',
+    ];
+    $purpose = (string) ($row['purpose'] ?? '');
+    $attempts = max(1, (int) ($row['attempts'] ?? 1));
+    $error = trim((string) ($row['last_error'] ?? ''));
+    if ($error === '') {
+        $error = 'VAAK stopped while sending it.';
+    }
+    return [
+        'id' => 'nostr-' . (string) ($row['event_id'] ?? ''),
+        'kind' => 'nostr',
+        'event_id' => (string) ($row['event_id'] ?? ''),
+        'label' => $labels[$purpose] ?? 'Nostr action',
+        'error' => mb_substr('No relay took it. ' . $error, 0, 300),
+        'attempts' => $attempts,
+        'max_attempts' => VAAK_BG_NOSTR_MAX_ATTEMPTS,
+        'can_retry' => $attempts < VAAK_BG_NOSTR_MAX_ATTEMPTS,
+        'failed_at' => gmdate('c', (int) ($row['updated_at'] ?? time())),
+    ];
+}
+
+/** Dismiss on a Nostr notice: forget the send (not one still going out). */
+function vaak_bg_nostr_dismiss(int $ownerUserId, string $id): void
+{
+    if ($ownerUserId < 1 || !preg_match('/^nostr-([0-9a-f]{64})$/', $id, $m)) {
+        return;
+    }
+    try {
+        $db = ap_db();
+        if (!is_string($db->query("SELECT to_regclass('public.nostr_outbox')")->fetchColumn())) {
+            return;
+        }
+        $db->prepare(
+            "DELETE FROM nostr_outbox WHERE owner_user_id = ? AND event_id = ?
+             AND (status = 'failed' OR (status = 'sending' AND updated_at < ?))"
+        )->execute([$ownerUserId, $m[1], time() - VAAK_BG_NOSTR_STALE_SECS]);
+    } catch (Throwable $e) {
+        error_log('[nostr] outbox dismiss failed: ' . $e->getMessage());
+    }
 }
 
 /** Same-origin admin URLs only: "?view=…" or "/vaak/?…". */
@@ -254,6 +349,9 @@ function vaak_bg_failure_action(string $action, int $ownerUserId, array $post): 
         $stored = ap_redis_json_set($key, $list, VAAK_BG_FAIL_TTL);
     } elseif ($action === 'bg_failure_dismiss') {
         $id = (string) ($post['id'] ?? '');
+        if (str_starts_with($id, 'nostr-')) {
+            vaak_bg_nostr_dismiss($ownerUserId, $id);
+        }
         $list = array_values(array_filter($list, static fn(array $r): bool => (string) $r['id'] !== $id));
         if ($list === []) {
             ap_redis_delete($key);
@@ -261,6 +359,9 @@ function vaak_bg_failure_action(string $action, int $ownerUserId, array $post): 
             $stored = ap_redis_json_set($key, $list, VAAK_BG_FAIL_TTL);
         }
     }
-    echo json_encode(['ok' => true, 'stored' => $stored, 'failures' => $list], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    // Nostr sends the worker gave up on come first; the browser's own
+    // notices follow (they stay in Redis, these in nostr_outbox).
+    $all = array_merge(vaak_bg_nostr_failures($ownerUserId, true), $list);
+    echo json_encode(['ok' => true, 'stored' => $stored, 'failures' => $all], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit;
 }

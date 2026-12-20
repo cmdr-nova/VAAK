@@ -31,6 +31,7 @@ pub mod home;
 pub mod moderation;
 pub mod nip44;
 pub mod notif;
+pub mod outbox;
 pub mod pack;
 pub mod quote;
 pub mod relay;

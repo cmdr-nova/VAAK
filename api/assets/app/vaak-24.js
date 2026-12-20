@@ -550,7 +550,27 @@
     setBadge(allFailures().length > 0);
     paintFailures();
   }
+  // A Nostr send no relay took (api/ap-bg-saves.php kind "nostr"): the
+  // worker sends the same signed event again (5 sends at most, 30 s apart).
+  async function nostrTryAgain(row) {
+    let data = null;
+    try {
+      const body = new URLSearchParams({ action: 'nostr_retry', event_id: String(row.event_id || ''), csrf: csrf() });
+      const res = await fetch('/vaak/', {
+        method: 'POST', body, credentials: 'same-origin',
+        headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      data = await res.json().catch(() => null);
+    } catch (e) {}
+    if (!data || !data.ok) { toast((data && data.error) || 'VAAK could not send it again. Try in a minute.', true); return; }
+    toast('Sending it to Nostr again…');
+    if (serverFailures) serverFailures = serverFailures.filter((r) => r.id !== row.id);
+    paintFailures();
+    setBadge(allFailures().length > 0);
+    setTimeout(() => { refreshFailures(); }, 15000);
+  }
   function tryAgain(row) {
+    if (row.kind === 'nostr') { nostrTryAgain(row); return; }
     const pairs = Array.isArray(row.fields) ? row.fields.filter((p) => Array.isArray(p) && p.length === 2) : [];
     if (!pairs.length) return;
     enqueue(row.url, pairs, row.label || 'That change');
@@ -562,7 +582,13 @@
     art.dataset.bgFail = row.id;
     const msg = document.createElement('div');
     msg.className = 'bg-fail-text';
-    msg.textContent = 'Sorry, “' + (row.label || 'that change') + '” failed after ' + (row.attempts || MAX_TRIES) + ' tries. Try again?';
+    if (row.kind === 'nostr') {
+      const max = row.max_attempts || MAX_TRIES;
+      msg.textContent = 'Your “' + (row.label || 'Nostr action') + '” didn’t reach any relay (try ' + (row.attempts || 1) + ' of ' + max + ').'
+        + (row.can_retry ? ' Try again?' : ' VAAK won’t try again; do it again from the post if you still want it.');
+    } else {
+      msg.textContent = 'Sorry, “' + (row.label || 'that change') + '” failed after ' + (row.attempts || MAX_TRIES) + ' tries. Try again?';
+    }
     art.appendChild(msg);
     const meta = document.createElement('div');
     meta.className = 'meta';
@@ -585,7 +611,7 @@
     no.className = 'btn btn-ghost';
     no.textContent = 'Dismiss';
     no.addEventListener('click', () => dismiss(row.id));
-    acts.appendChild(again);
+    if (row.kind !== 'nostr' || row.can_retry) acts.appendChild(again);
     acts.appendChild(no);
     art.appendChild(acts);
     return art;
@@ -622,6 +648,22 @@
     paintFailures();
     setBadge(allFailures().length > 0);
   }
+
+  // Ask the server for its notices now (a background Nostr send may have
+  // failed since the page loaded): badge and Notifications follow.
+  async function refreshFailures() {
+    try {
+      const data = await post({ action: 'bg_failure_list' });
+      serverFailures = Array.isArray(data.failures) ? data.failures : [];
+      noteServer(serverFailures.length > 0);
+    } catch (e) {
+      return allFailures();
+    }
+    paintFailures();
+    setBadge(allFailures().length > 0);
+    return allFailures();
+  }
+  window.vaakBgFailuresRefresh = refreshFailures;
 
   // Soft navigation replaces section.main's children: look again each time.
   function watchMain() {
