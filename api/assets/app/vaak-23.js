@@ -121,6 +121,18 @@
     if (!signed || typeof signed !== 'object') { toast(signError || 'Signing was cancelled.'); return null; }
     const done = await post({ action: 'nostr_publish', nonce: prep.nonce, event: JSON.stringify(signed) });
     if (!done.ok) { toast(done.error || 'No relay accepted it.'); return null; }
+    // Sent in the background (nostr/outbox.rs): relays answer within 12 s.
+    // One that none took waits in Notifications with Try again.
+    if (done.queued && signed.id && typeof window.vaakBgFailuresRefresh === 'function') {
+      const failedId = 'nostr-' + String(signed.id);
+      setTimeout(function () {
+        window.vaakBgFailuresRefresh().then(function (rows) {
+          if ((rows || []).some(function (r) { return r && r.id === failedId; })) {
+            toast('That didn’t reach any Nostr relay. Try again from Notifications.');
+          }
+        });
+      }, 14000);
+    }
     return done;
   }
 

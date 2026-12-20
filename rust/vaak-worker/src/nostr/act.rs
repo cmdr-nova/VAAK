@@ -1008,7 +1008,69 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
         .await
         .context("nostr follow list backup prune")?;
     }
-    let results = publish_to_relays(&pending.relays, &ev, owner).await;
+    if is_background(&pending.purpose) && super::outbox::available(&db).await {
+        super::outbox::insert_sending(&db, owner, &pending, &ev, now).await?;
+        let asked = pending.relays.len();
+        let note = note_ref(&pending, &ev);
+        let purpose = pending.purpose.clone();
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            deliver_in_background(cfg, owner, pending, ev).await;
+        });
+        tracing::info!(owner, purpose = %purpose, asked, "nostr publish queued");
+        return Ok(json!({
+            "ok": true,
+            "purpose": purpose,
+            "queued": true,
+            "accepted": 0,
+            "asked": asked,
+            "note": note,
+            "zaps": false,
+            "added": Vec::<String>::new(),
+        }));
+    }
+    let (accepted, accepted_by, problems) = deliver(&pending, &ev, owner).await;
+    if accepted == 0 {
+        tracing::warn!(owner, "nostr publish refused everywhere: {}", problems.join(" | "));
+        return Ok(json!({
+            "ok": false,
+            "error": "No relay accepted it. Try again in a minute.",
+            "asked": pending.relays.len(),
+        }));
+    }
+    let added = apply_effects(&db, owner, &me, &pending, &ev, &accepted_by, now).await?;
+    Ok(json!({
+        "ok": true,
+        "purpose": pending.purpose,
+        "accepted": accepted,
+        "asked": pending.relays.len(),
+        "note": note_ref(&pending, &ev),
+        "zaps": pending.purpose == "lightning" && pending.zap.as_ref().is_some_and(|z| z.allows_nostr),
+        "added": added,
+    }))
+}
+
+/// Actions on posts that answer at once and relay in the background: the
+/// page doesn't wait on relays, and a send no relay took shows up in
+/// Notifications with Retry (nostr::outbox). List edits (follows, mutes,
+/// Lightning) and zaps stay in the foreground: they replace whole lists or
+/// need the relay's answer.
+pub(super) fn is_background(purpose: &str) -> bool {
+    matches!(purpose, "like" | "unlike" | "repost" | "unrepost" | "quote" | "reply" | "post" | "delete" | "report")
+}
+
+fn note_ref(pending: &Pending, ev: &Event) -> Value {
+    if matches!(pending.purpose.as_str(), "reply" | "quote" | "post") {
+        Value::String(super::bech32::note(&ev.id))
+    } else {
+        Value::Null
+    }
+}
+
+/// Relays the signed event; answers (accepted count, first relay that took
+/// it, problems) and logs the tally.
+async fn deliver(pending: &Pending, ev: &Event, owner: i64) -> (usize, String, Vec<String>) {
+    let results = publish_to_relays(&pending.relays, ev, owner).await;
     let mut accepted = 0usize;
     let mut accepted_by = String::new();
     let mut problems = Vec::new();
@@ -1024,15 +1086,43 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
             Err(e) => problems.push(format!("{url}: {e:#}")),
         }
     }
-    tracing::info!(owner, purpose = %pending.purpose, accepted, answered = results.len(), asked = pending.relays.len(), "nostr publish");
-    if accepted == 0 {
-        tracing::warn!(owner, "nostr publish refused everywhere: {}", problems.join(" | "));
-        return Ok(json!({
-            "ok": false,
-            "error": "No relay accepted it. Try again in a minute.",
-            "asked": pending.relays.len(),
-        }));
+    if results.len() < pending.relays.len() && accepted == 0 {
+        problems.push(format!("{} relay(s) did not answer in time", pending.relays.len() - results.len()));
     }
+    tracing::info!(owner, purpose = %pending.purpose, accepted, answered = results.len(), asked = pending.relays.len(), "nostr publish");
+    (accepted, accepted_by, problems)
+}
+
+/// The background half of `publish` (and of a Retry): relay, then record
+/// what was accepted, or keep the row as failed for Notifications.
+pub(super) async fn deliver_in_background(cfg: Config, owner: i64, pending: Pending, ev: Event) {
+    let (accepted, accepted_by, problems) = deliver(&pending, &ev, owner).await;
+    let db = match crate::db::connect(&cfg.database_url).await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(owner, error = %format!("{e:#}"), "nostr background publish: no database");
+            return;
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    if accepted == 0 {
+        tracing::warn!(owner, purpose = %pending.purpose, "nostr publish refused everywhere: {}", problems.join(" | "));
+        super::outbox::mark_failed(&db, owner, &ev.id, &problems, now).await;
+        return;
+    }
+    let me = match linked_pubkey(&db, owner).await {
+        Ok(Some((me, _, _))) => me,
+        _ => ev.pubkey.clone(),
+    };
+    if let Err(e) = apply_effects(&db, owner, &me, &pending, &ev, &accepted_by, now).await {
+        tracing::warn!(owner, purpose = %pending.purpose, error = %format!("{e:#}"), "nostr background publish: recording failed");
+    }
+    super::outbox::finish(&db, owner, &ev.id).await;
+}
+
+/// What an accepted action changes on VAAK (likes, shares, lists, profile).
+/// Answers the keys a follow pack added.
+async fn apply_effects(db: &Client, owner: i64, me: &str, pending: &Pending, ev: &Event, accepted_by: &str, now: i64) -> Result<Vec<String>> {
     let mut added: Vec<String> = Vec::new();
     match pending.purpose.as_str() {
         "like" => {
@@ -1067,7 +1157,7 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
                 .await?;
             }
             let shown = if pending.purpose == "repost" { pending.target.as_str() } else { ev.id.as_str() };
-            super::share::mirror_boost(&db, owner, shown, pending.purpose == "quote", now).await?;
+            super::share::mirror_boost(db, owner, shown, pending.purpose == "quote", now).await?;
         }
         "unrepost" => {
             db.execute(
@@ -1084,43 +1174,35 @@ pub async fn publish(cfg: &Config, owner: i64, nonce: &str, signed: &Value) -> R
                 .await?
                 .is_some();
             if !own_quote {
-                super::share::unmirror_boost(&db, owner, &pending.target).await?;
+                super::share::unmirror_boost(db, owner, &pending.target).await?;
             }
         }
         "delete" => {
             db.execute("DELETE FROM nostr_shares WHERE owner_user_id = $1 AND event_id = $2", &[&owner, &pending.target])
                 .await?;
             db.execute("DELETE FROM nostr_events WHERE id = $1 AND pubkey = $2", &[&pending.target, &me]).await?;
-            super::share::unmirror_boost(&db, owner, &pending.target).await?;
+            super::share::unmirror_boost(db, owner, &pending.target).await?;
         }
         "follow" | "unfollow" => {
-            store_follow_list(&db, owner, &ev).await?;
+            store_follow_list(db, owner, &ev).await?;
         }
         "follow_pack" => {
             // Whoever the new list has that the replaced one didn't.
             let list = ev.follow_list();
             let before: HashSet<String> = pending.base.as_ref().map(|b| b.follow_list().into_iter().collect()).unwrap_or_default();
             let adds: Vec<String> = list.iter().filter(|pk| !before.contains(*pk)).cloned().collect();
-            store_follow_list(&db, owner, &ev).await?;
+            store_follow_list(db, owner, &ev).await?;
             added = adds;
         }
         "mute" | "unmute" => {
-            super::sync::store_mute_list(&db, owner, &ev).await?;
+            super::sync::store_mute_list(db, owner, &ev).await?;
         }
         "lightning" => {
-            super::sync::upsert_meta(&db, &me, Some(&ev), None, now).await?;
+            super::sync::upsert_meta(db, &me, Some(&ev), None, now).await?;
         }
         _ => {}
     }
-    Ok(json!({
-        "ok": true,
-        "purpose": pending.purpose,
-        "accepted": accepted,
-        "asked": pending.relays.len(),
-        "note": if matches!(pending.purpose.as_str(), "reply" | "quote" | "post") { Value::String(super::bech32::note(&ev.id)) } else { Value::Null },
-        "zaps": pending.purpose == "lightning" && pending.zap.as_ref().is_some_and(|z| z.allows_nostr),
-        "added": added,
-    }))
+    Ok(added)
 }
 
 /// After a follow edit, `nostr_follows` becomes exactly the kind 3 list the

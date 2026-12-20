@@ -49,6 +49,16 @@ bg_check($bad(['fields' => json_encode([['action', 'follow_tag'], ['tag', ['nest
 bg_check(vaak_bg_job_id_ok(str_repeat('a1', 12)), '24-char hex job id ok');
 bg_check(!vaak_bg_job_id_ok('a b'), 'spaces refused');
 
+// Nostr sends no relay took (nostr_outbox rows) as notices.
+$nostr = vaak_bg_nostr_failure_row(['event_id' => str_repeat('ab', 32), 'purpose' => 'like', 'attempts' => 2, 'last_error' => 'wss://nos.lol: deadline', 'updated_at' => 1766240000]);
+bg_check($nostr['id'] === 'nostr-' . str_repeat('ab', 32) && $nostr['kind'] === 'nostr', 'nostr notice id and kind');
+bg_check($nostr['label'] === 'Nostr like' && $nostr['can_retry'] === true && $nostr['max_attempts'] === 5, 'nostr notice label and retry');
+bg_check(str_starts_with($nostr['error'], 'No relay took it.') && str_contains($nostr['error'], 'nos.lol'), 'nostr notice says why');
+$spent = vaak_bg_nostr_failure_row(['event_id' => str_repeat('cd', 32), 'purpose' => 'weird', 'attempts' => 5, 'last_error' => '', 'updated_at' => 1]);
+bg_check($spent['can_retry'] === false && $spent['label'] === 'Nostr action', 'five sends: no more Try again');
+bg_check(str_contains($spent['error'], 'stopped while sending'), 'a lost send says so');
+bg_check(vaak_bg_nostr_failures(0) === [], 'no owner, no Nostr notices');
+
 // The browser and the server must agree on what never runs in the background.
 $js = (string) file_get_contents(dirname(__DIR__) . '/assets/app/vaak-24.js');
 bg_check(preg_match('/const EXCLUDED = new Set\(\[(.*?)\]\);/s', $js, $m) === 1, 'EXCLUDED list found in vaak-24.js');

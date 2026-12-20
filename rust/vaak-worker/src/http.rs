@@ -187,6 +187,8 @@ pub async fn serve(cfg: Config, bind: SocketAddr) -> Result<()> {
         // copy the viewer's signer extension signed (nostr::act).
         .route("/shadow/nostr-prepare", post(shadow_nostr_prepare))
         .route("/shadow/nostr-publish", post(shadow_nostr_publish))
+        // Notifications > Retry on a Nostr action no relay took (nostr::outbox).
+        .route("/shadow/nostr-retry", post(shadow_nostr_retry))
         .route("/shadow/nostr-pack", post(shadow_nostr_pack))
         // A zap's pay panel asking whether its invoice was paid yet.
         .route("/shadow/nostr-zap-status", post(shadow_nostr_zap_status))
@@ -288,6 +290,7 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
             "/api/v1/notifications",
             "/shadow/nostr-prepare (POST)",
             "/shadow/nostr-publish (POST)",
+            "/shadow/nostr-retry (POST)",
             "/shadow/nostr-pack (POST)",
             "/shadow/nostr-zap-status (POST)",
             "/shadow/nostr-bunker-connect (POST)",
@@ -769,6 +772,19 @@ async fn shadow_nostr_publish(State(state): State<AppState>, Json(body): Json<No
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": "owner required"}))).into_response();
     }
     nostr_reply(crate::nostr::act::publish(&state.cfg, body.owner_id, &body.nonce, &body.event).await)
+}
+
+#[derive(serde::Deserialize)]
+struct NostrRetryBody {
+    owner_id: i64,
+    event_id: String,
+}
+
+async fn shadow_nostr_retry(State(state): State<AppState>, Json(body): Json<NostrRetryBody>) -> axum::response::Response {
+    if body.owner_id < 1 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": "owner required"}))).into_response();
+    }
+    nostr_reply(crate::nostr::outbox::retry(&state.cfg, body.owner_id, &body.event_id).await)
 }
 
 #[derive(serde::Deserialize)]
