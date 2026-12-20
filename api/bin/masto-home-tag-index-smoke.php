@@ -5,7 +5,9 @@ declare(strict_types=1);
  * (ap_masto_followed_tag_event_rows_indexed, api/ap-masto-entities.php),
  * run against real PostgreSQL: a swallowed SQL error would silently fall
  * back to the slow scan, so the query itself is executed here.
- * Uses TEMP tables named like the real ones, so it touches no data.
+ * Uses its own schema (dropped at the end) with tables named like the real
+ * ones and search_path set to it only, so it touches no data and the real
+ * tables cannot answer in its place.
  * DSN: MASTO_TAG_INDEX_PG_DSN, else AP_DB_DSN (pgsql only). Without one it
  * checks the tsquery builder only.
  */
@@ -36,8 +38,14 @@ if (!str_starts_with($dsn, 'pgsql:')) {
 }
 $pdo = new PDO($dsn, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 function ap_db(): PDO { return $GLOBALS['pdo']; }
-$pdo->exec("CREATE TEMP TABLE events (id BIGINT PRIMARY KEY, type TEXT, actor_id TEXT, summary TEXT, action_taken TEXT, object_id TEXT, host TEXT, created_at TEXT)");
-$pdo->exec("CREATE TEMP TABLE ap_search_docs (id BIGSERIAL PRIMARY KEY, source TEXT NOT NULL, source_pk BIGINT NOT NULL, object_id TEXT, created_at TEXT NOT NULL, body TEXT NOT NULL,
+$schema = 'tag_index_smoke_' . getmypid();
+$pdo->exec("CREATE SCHEMA {$schema}");
+register_shutdown_function(static function () use ($pdo, $schema): void {
+    $pdo->exec("DROP SCHEMA IF EXISTS {$schema} CASCADE");
+});
+$pdo->exec("SET search_path TO {$schema}");
+$pdo->exec("CREATE TABLE events (id BIGINT PRIMARY KEY, type TEXT, actor_id TEXT, summary TEXT, action_taken TEXT, object_id TEXT, host TEXT, created_at TEXT)");
+$pdo->exec("CREATE TABLE ap_search_docs (id BIGSERIAL PRIMARY KEY, source TEXT NOT NULL, source_pk BIGINT NOT NULL, object_id TEXT, created_at TEXT NOT NULL, body TEXT NOT NULL,
     body_tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', body)) STORED)");
 $now = gmdate('Y-m-d\TH:i:s.000\Z');
 $old = gmdate('Y-m-d\TH:i:s.000\Z', time() - 30 * 86400);
