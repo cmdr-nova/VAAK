@@ -193,8 +193,24 @@ pub async fn tl_html_fill(
     let view = normalize_view(view);
     let limit = limit.clamp(1, 40) as usize;
     let offset = offset.max(0) as usize;
+    // Pages inside the ranked head carry a handoff cursor at the head's floor
+    // and are cut by offset, in ranked order. Keysetting from the time of the
+    // last row on a page jumped back by however old that row was (an RSS item
+    // or a nudged post could sit 14 h back) and skipped the rest of the head.
+    let mut bounds = None;
+    let mut paging_head = false;
     if let Some(token) = before.map(str::trim).filter(|token| !token.is_empty()) {
-        return tl_html_older(cfg, owner_user_id, view, limit, token).await;
+        if offset > 0 {
+            if let Some(cursor) = crate::timeline_cursor::unpack(token) {
+                if cursor_is_handoff(&cursor) {
+                    bounds = head_bounds(cfg, owner_user_id, view).await;
+                    paging_head = bounds.is_some_and(|b| still_in_head(&cursor, offset, b));
+                }
+            }
+        }
+        if !paging_head {
+            return tl_html_older(cfg, owner_user_id, view, limit, token).await;
+        }
     }
     // Warm heads go to 240 (0.7.25). Past that → miss → PHP extend.
     const MAX_WARM: usize = 240;
@@ -230,6 +246,11 @@ pub async fn tl_html_fill(
         }
     }
     if !report.cache_hit || report.items.is_empty() || report.items.len() <= offset {
+        // Past the warm hydrate head but still inside the ranked list: PHP
+        // carries on through the ranked cache by offset.
+        if paging_head {
+            return Ok(None);
+        }
         // A cold or just-invalidated Local hydrate must render, not answer
         // 200 with an empty body. Home and Federated keep the miss so PHP
         // paints them; their cached heads were fine on the 0.86.0 canary.
@@ -285,7 +306,7 @@ pub async fn tl_html_fill(
     };
     let (html, painted) = paint_feed_units(&units, view, &viewer_actor, &paint);
     if painted == 0 || !timeline_html_servable(&html) {
-        if view == "local" {
+        if view == "local" && !paging_head {
             return tl_html_older(cfg, owner_user_id, view, limit, "").await;
         }
         return Ok(None);
@@ -296,12 +317,13 @@ pub async fn tl_html_fill(
     // (0.7.25 — early "End of timeline" around ~80–160 posts).
     // The warm envelope is a head, not the stored timeline. A painted page
     // always has an older keyset page until that query comes back short.
-    let next_cursor = slice
-        .last()
-        .and_then(|st| st.get("vaak_tl_cursor"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    if bounds.is_none() {
+        bounds = head_bounds(cfg, owner_user_id, view).await;
+    }
+    let next_cursor = bounds
+        .and_then(|b| b.floor)
+        .map(handoff_cursor)
+        .unwrap_or_default();
     Ok(Some(HomeHtmlReport {
         html,
         count: painted,
@@ -315,6 +337,53 @@ pub async fn tl_html_fill(
         newest_ts: 0,
         next_cursor,
     }))
+}
+
+/// A `*` cursor: a time to continue from, not a row.
+fn cursor_is_handoff(cursor: &crate::timeline_cursor::TlCursor) -> bool {
+    cursor.source == "*" || cursor.id == "*"
+}
+
+/// The reader is still inside the ranked head while a handoff cursor comes
+/// with an offset short of the list's end. The handoff's own time is not
+/// compared with the floor: the floor moves newer on every rewarm, and a
+/// reader who scrolled for a few minutes would otherwise be thrown to the
+/// keyset from an old floor, skipping the rest of the head.
+fn still_in_head(
+    cursor: &crate::timeline_cursor::TlCursor,
+    offset: usize,
+    bounds: crate::home_hydrate_ranked::RankedBounds,
+) -> bool {
+    cursor_is_handoff(cursor) && offset < bounds.len
+}
+
+/// Handoff cursor at a unix time, formatted like PHP's `gmdate('c')`.
+fn handoff_cursor(ts: i64) -> String {
+    let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    crate::timeline_cursor::pack(&crate::timeline_cursor::TlCursor {
+        at: dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        source: "*".into(),
+        id: "*".into(),
+    })
+}
+
+async fn head_bounds(
+    cfg: &Config,
+    owner_user_id: i64,
+    view: &str,
+) -> Option<crate::home_hydrate_ranked::RankedBounds> {
+    let algorithm_on = if view == "home" {
+        let db = db::timeline_reused(&cfg.database_url).await.ok()?;
+        crate::recommendations::algorithm_enabled(&db, owner_user_id)
+            .await
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    let mut redis = crate::redis_util::connect(&cfg.redis_url).await.ok()?;
+    crate::home_hydrate_ranked::ranked_head_bounds(&mut redis, owner_user_id, view, algorithm_on).await
 }
 
 async fn tl_html_older(
@@ -642,6 +711,28 @@ pub fn timeline_html_servable(html: &str) -> bool {
 mod tests {
     use crate::notif_embed::paint_lean_feed_card;
     use serde_json::json;
+
+    #[test]
+    fn head_pages_continue_by_offset_until_the_end() {
+        use crate::home_hydrate_ranked::RankedBounds;
+        use crate::timeline_cursor::{unpack, TlCursor};
+        let floor = 1_766_200_000; // 2025-12-20T03:06:40Z
+        let bounds = RankedBounds { len: 300, floor: Some(floor) };
+        let token = super::handoff_cursor(floor);
+        assert_eq!(token, "v1|2025-12-20T03:06:40+00:00|*|*");
+        let cursor = unpack(&token).unwrap();
+        // Inside the ranked list: keep cutting the head by offset.
+        assert!(super::still_in_head(&cursor, 20, bounds));
+        assert!(super::still_in_head(&cursor, 299, bounds));
+        // Ran off the end: keyset from the floor.
+        assert!(!super::still_in_head(&cursor, 300, bounds));
+        // A rewarm moved the floor newer: still the head, not a jump.
+        let moved = RankedBounds { len: 300, floor: Some(floor + 900) };
+        assert!(super::still_in_head(&cursor, 60, moved));
+        // A row cursor is a keyset page, wherever it points.
+        let row = TlCursor { at: "2025-12-20T13:00:00+00:00".into(), source: "event".into(), id: "9".into() };
+        assert!(!super::still_in_head(&row, 20, bounds));
+    }
 
     #[test]
     fn blank_local_html_is_not_a_successful_render() {

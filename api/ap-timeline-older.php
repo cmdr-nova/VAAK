@@ -86,11 +86,14 @@ function admin_tl_cursor_token_from_ranked(array $ranked, int $index): string
 
 /**
  * Cursor for the next page after `$painted` ranked rows.
- * Inside the cache this is that row's keyset identity, so the next request
- * continues at the following cache index. Once the cache is consumed it is a
- * wildcard at the oldest cached timestamp, which does not match a cache row
- * and keysets into older stored posts. Using the last ranked slot's timestamp
- * would skip history when that slot is newer than earlier rows.
+ *
+ * Always a `*` handoff at the oldest placement time in the ranked cache.
+ * While the reader is inside the cache the next request is cut by offset
+ * (Rust home_html::tl_html_fill, admin_tl_older_page here), in ranked order;
+ * once the cache is used up the same handoff keysets into older stored posts.
+ * The ranked cache is not in time order (algorithm nudges; RSS items have no
+ * time at all), so the old "last painted row" cursor sent page two back by
+ * however old that row was, and skipped the rest of the head.
  *
  * @param list<array<string,mixed>> $ranked
  */
@@ -99,34 +102,46 @@ function admin_tl_cursor_after_paint(array $ranked, int $painted): string
     if ($ranked === [] || $painted < 1) {
         return '';
     }
-    if ($painted >= count($ranked)) {
-        return admin_tl_oldest_ranked_cursor($ranked);
-    }
-    return admin_tl_cursor_token_from_ranked($ranked, $painted - 1);
+    return admin_tl_oldest_ranked_cursor($ranked);
 }
 
 /**
+ * Whether a request is still inside the ranked cache: a `*` handoff with an
+ * offset short of the cache's end. The handoff's time is not compared with
+ * the floor, which moves newer on every rewarm (see home_html.rs).
+ *
+ * @param array{at:string,source:string,id:string}|null $cursor
+ * @param list<array<string,mixed>> $ranked
+ */
+function admin_tl_cursor_in_ranked_head(?array $cursor, array $ranked, int $offset): bool
+{
+    if ($cursor === null || $ranked === [] || $offset < 1 || $offset >= count($ranked)) {
+        return false;
+    }
+    return (string) ($cursor['source'] ?? '') === '*' || (string) ($cursor['id'] ?? '') === '*';
+}
+
+/**
+ * `*` handoff at the oldest placement time (`sort`) in the ranked cache, the
+ * same floor Rust's ranked_head_bounds reports. A row's own stored time is
+ * not used: a nudged row's is older than its place, a downranked row's newer.
+ *
  * @param list<array<string,mixed>> $ranked
  */
 function admin_tl_oldest_ranked_cursor(array $ranked): string
 {
-    $bestIndex = -1;
-    $bestSort = PHP_INT_MAX;
-    foreach ($ranked as $index => $entry) {
-        if (!is_array($entry)) {
-            continue;
-        }
-        $sort = (int) ($entry['sort'] ?? 0);
-        if ($sort > 0 && $sort < $bestSort) {
-            $bestSort = $sort;
-            $bestIndex = (int) $index;
+    $floor = 0;
+    foreach ($ranked as $entry) {
+        $sort = is_array($entry) ? (int) ($entry['sort'] ?? 0) : 0;
+        if ($sort > 0 && ($floor === 0 || $sort < $floor)) {
+            $floor = $sort;
         }
     }
-    if ($bestIndex < 0) {
-        $bestIndex = count($ranked) - 1;
+    if ($floor > 0) {
+        return vaak_tl_cursor_pack(['at' => gmdate('c', $floor), 'source' => '*', 'id' => '*']);
     }
-    $token = admin_tl_cursor_token_from_ranked($ranked, $bestIndex);
-    $cursor = vaak_tl_cursor_unpack($token);
+    // No placement times at all (an RSS-only list): the last row's own time.
+    $cursor = vaak_tl_cursor_unpack(admin_tl_cursor_token_from_ranked($ranked, count($ranked) - 1));
     if ($cursor === null) {
         return '';
     }
@@ -191,10 +206,23 @@ function admin_tl_older_page(
     int $limit,
     int $ownerUserId,
     string $ownerActorId,
-    array $ranked = []
+    array $ranked = [],
+    int $offset = 0
 ): array {
     $view = $view === 'local' || $view === 'feed' ? $view : 'home';
     $limit = max(1, min(40, $limit));
+    if (admin_tl_cursor_in_ranked_head($cursor, $ranked, $offset)) {
+        $keys = array_values(array_slice($ranked, $offset, $limit));
+        $items = function_exists('admin_tl_hydrate') ? admin_tl_hydrate($keys, $view) : [];
+        $items = admin_tl_older_finish_items($view, is_array($items) ? $items : [], $ownerUserId);
+        return [
+            'items' => $items,
+            'has_more' => true,
+            'next_cursor' => admin_tl_oldest_ranked_cursor($ranked),
+            'windows' => 0,
+        ];
+    }
+    // Row cursors from pages painted before handoffs (tabs left open).
     if ($cursor !== null && $ranked !== []) {
         $idx = admin_tl_ranked_index_of_cursor($ranked, $cursor);
         if ($idx >= 0) {

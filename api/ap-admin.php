@@ -9273,7 +9273,8 @@ if (
             $fillLimit,
             (int) $vaakOwnerId,
             (string) ($vaakActorId ?? ''),
-            is_array($adminTlRankedCached) ? $adminTlRankedCached : []
+            is_array($adminTlRankedCached) ? $adminTlRankedCached : [],
+            $fillOffset
         );
         // This page never rebuilds the ranked index. Holding the lock until
         // its 45 s expiry made the next page wait 2 s for a rebuild that
