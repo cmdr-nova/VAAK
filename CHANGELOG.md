@@ -12,6 +12,16 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.146.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.146.0) - 2026-12-20
+
+### ✨ Features
+* Nostr: post actions in the background, failures in Notifications with Try again by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/589
+* Agent map: skill.md, heartbeat, one-file client, discovery files by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/590
+### 🐛 Fixes
+* Nostr outbox: keep actions relays took but VAAK couldn't save, retry only the save by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/591
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.145.1...v0.146.0
+
 ## [0.145.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.145.1) - 2026-12-20
 
 ### ⚡ Performance
