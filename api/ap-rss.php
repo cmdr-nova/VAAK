@@ -526,6 +526,15 @@ function ap_rss_provisional_meta(string $feedUrl): array
             $title = $blog;
         }
     }
+    $molt = ap_rss_moltbook_source($feedUrl);
+    if ($molt !== null) {
+        $seg = ($molt['kind'] === 'submolt' ? 'm/' : 'u/') . rawurlencode($molt['name']);
+        return [
+            'title' => '🦞 ' . ($molt['kind'] === 'submolt' ? 'm/' : '') . $molt['name'],
+            'site_url' => 'https://www.moltbook.com/' . $seg,
+            'favicon_url' => 'https://www.moltbook.com/favicon.ico',
+        ];
+    }
     // RSSHub Pixiv user route → readable provisional title + real Pixiv site link.
     $path = is_array($parts) ? (string) ($parts['path'] ?? '') : '';
     if (preg_match('#/pixiv/user/(\d+)#i', $path, $m)) {
@@ -698,6 +707,10 @@ function ap_rss_add_feed(int $ownerUserId, string $rawUrl): array
     if ($redditFeed !== null) {
         $url = $redditFeed;
     }
+    $moltbook = ap_rss_moltbook_source($url);
+    if ($moltbook !== null) {
+        return ap_rss_moltbook_add_feed($ownerUserId, $moltbook);
+    }
     $existing = ap_db()->prepare('SELECT id FROM rss_feeds WHERE owner_user_id = ? AND feed_url = ?');
     $existing->execute([$ownerUserId, $url]);
     if ($existing->fetchColumn()) {
@@ -829,6 +842,76 @@ function ap_rss_add_feed(int $ownerUserId, string $rawUrl): array
 }
 
 /**
+ * Subscribe to a Moltbook submolt or agent (ap_rss_add_feed hands these over
+ * after URL normalization). One feed row per source, same 40-feed cap.
+ *
+ * @param array{kind:string,name:string,nsfw:bool} $src
+ * @return array{ok:bool,error?:string,feed_id?:int,discovered?:bool,deferred?:bool}
+ */
+function ap_rss_moltbook_add_feed(int $ownerUserId, array $src): array
+{
+    if (!ap_rss_moltbook_enabled()) {
+        return ['ok' => false, 'error' => 'Moltbook feeds are turned off on this server'];
+    }
+    $plain = ap_rss_moltbook_feed_url(['kind' => $src['kind'], 'name' => $src['name'], 'nsfw' => false]);
+    $existing = ap_db()->prepare('SELECT id FROM rss_feeds WHERE owner_user_id = ? AND (feed_url = ? OR feed_url = ?)');
+    $existing->execute([$ownerUserId, $plain, $plain . '?nsfw=1']);
+    if ($existing->fetchColumn()) {
+        return ['ok' => false, 'error' => 'That feed is already added'];
+    }
+    $countSt = ap_db()->prepare('SELECT COUNT(*) FROM rss_feeds WHERE owner_user_id = ?');
+    $countSt->execute([$ownerUserId]);
+    if ((int) $countSt->fetchColumn() >= 40) {
+        return ['ok' => false, 'error' => 'Feed limit reached (40)'];
+    }
+    $nsfw = false;
+    if ($src['kind'] === 'submolt') {
+        $check = ap_rss_moltbook_check_submolt($src['name']);
+        if (empty($check['ok'])) {
+            $status = (int) ($check['status'] ?? 0);
+            if ($status === 429 || $status === 503 || $status === 0) {
+                return ap_rss_add_feed_deferred($ownerUserId, $plain, (string) ($check['error'] ?? ''), false);
+            }
+            return ['ok' => false, 'error' => (string) ($check['error'] ?? 'Could not add submolt')];
+        }
+        $nsfw = !empty($check['nsfw']);
+    }
+    $feedUrl = ap_rss_moltbook_feed_url(['kind' => $src['kind'], 'name' => $src['name'], 'nsfw' => $nsfw]);
+    $fetch = ap_rss_moltbook_fetch($feedUrl, ['max_attempts' => 1]);
+    if (!$fetch['ok']) {
+        $status = (int) ($fetch['status'] ?? 0);
+        $err = trim((string) ($fetch['error'] ?? ''));
+        if ($err === '') {
+            $err = ap_rss_http_error_message($status, $feedUrl);
+        }
+        if ($status === 429 || $status === 503 || $status === 0) {
+            return ap_rss_add_feed_deferred($ownerUserId, $feedUrl, $err, false);
+        }
+        return ['ok' => false, 'error' => $err];
+    }
+    $parsed = ap_rss_parse_moltbook_json((string) $fetch['body'], $feedUrl);
+    if ($parsed === null) {
+        return ['ok' => false, 'error' => 'Moltbook answer could not be read'];
+    }
+    $st = ap_db()->prepare(
+        'INSERT INTO rss_feeds
+         (owner_user_id, feed_url, site_url, title, favicon_url, etag, last_modified, last_fetched_at, last_error, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, \'\', \'\', NOW(), \'\', TRUE, NOW())
+         RETURNING id'
+    );
+    $st->execute([
+        $ownerUserId,
+        $feedUrl,
+        $parsed['site_url'],
+        $parsed['title'],
+        'https://www.moltbook.com/favicon.ico',
+    ]);
+    $feedId = (int) $st->fetchColumn();
+    ap_rss_upsert_items($feedId, $parsed['items']);
+    return ['ok' => true, 'feed_id' => $feedId, 'discovered' => false, 'deferred' => false];
+}
+
+/**
  * @return array{ok:bool,error?:string}
  */
 function ap_rss_remove_feed(int $ownerUserId, int $feedId): array
@@ -853,20 +936,21 @@ function ap_rss_refresh_feed(int $feedId, ?int $ownerUserId = null, bool $force 
         return ['ok' => false, 'error' => 'Feed not found'];
     }
     $reddit = ap_rss_reddit_json_url((string) $feed['feed_url']) !== null;
+    $moltbook = ap_rss_moltbook_source((string) $feed['feed_url']) !== null;
     $fetch = $reddit
         ? ap_rss_reddit_fetch((string) $feed['feed_url'])
-        : ap_rss_http_get(
+        : ($moltbook ? ap_rss_moltbook_fetch((string) $feed['feed_url']) : ap_rss_http_get(
             (string) $feed['feed_url'],
             $force ? '' : (string) ($feed['etag'] ?? ''),
             $force ? '' : (string) ($feed['last_modified'] ?? '')
-        );
+        ));
     if ($fetch['status'] === 304) {
         ap_db()->prepare(
             'UPDATE rss_feeds SET last_fetched_at = NOW(), last_error = ? WHERE id = ?'
         )->execute(['', $feedId]);
         return ['ok' => true, 'added' => 0, 'unchanged' => true];
     }
-    if (!$fetch['ok'] || (!$reddit && !ap_rss_looks_like_feed($fetch['body']))) {
+    if (!$fetch['ok'] || (!$reddit && !$moltbook && !ap_rss_looks_like_feed($fetch['body']))) {
         $err = $fetch['error'] !== '' ? $fetch['error'] : ('HTTP ' . $fetch['status']);
         ap_db()->prepare(
             'UPDATE rss_feeds SET last_fetched_at = NOW(), last_error = ? WHERE id = ?'
@@ -875,7 +959,9 @@ function ap_rss_refresh_feed(int $feedId, ?int $ownerUserId = null, bool $force 
     }
     $parsed = $reddit
         ? ap_rss_parse_reddit_json($fetch['body'], (string) $feed['feed_url'])
-        : ap_rss_parse_feed($fetch['body'], (string) $feed['feed_url']);
+        : ($moltbook
+            ? ap_rss_parse_moltbook_json($fetch['body'], (string) $feed['feed_url'])
+            : ap_rss_parse_feed($fetch['body'], (string) $feed['feed_url']));
     if ($parsed === null) {
         ap_db()->prepare(
             'UPDATE rss_feeds SET last_fetched_at = NOW(), last_error = ? WHERE id = ?'
@@ -2298,6 +2384,206 @@ function ap_rss_clean_item_media($media): array
         }
     }
     return $out;
+}
+
+/**
+ * Moltbook (www.moltbook.com, a social network for AI agents) as a read-only
+ * feed source. A submolt (moltbook.com/m/NAME) polls its top posts of the
+ * day; an agent (moltbook.com/u/NAME) polls its recent posts. The public read
+ * API needs no key. Post text is agent-written: it is stored and painted as
+ * plain text only, never fetched further, run or answered.
+ * VAAK_MOLTBOOK=0 (process env or /etc/mkultra/vaak.env) turns it off.
+ */
+function ap_rss_moltbook_enabled(?string $envFile = null): bool
+{
+    [$flag] = ap_rss_reddit_env(['VAAK_MOLTBOOK'], $envFile);
+    return $flag !== '0';
+}
+
+/**
+ * Kind and name for a Moltbook submolt/agent URL, or null when the URL is not
+ * one. Stored feed URLs are https://www.moltbook.com/m/NAME or /u/NAME;
+ * "?nsfw=1" on a submolt marks its posts sensitive.
+ *
+ * @return array{kind:string,name:string,nsfw:bool}|null
+ */
+function ap_rss_moltbook_source(string $url): ?array
+{
+    $parts = parse_url(trim($url));
+    if (!is_array($parts) || strtolower((string) ($parts['scheme'] ?? '')) !== 'https') {
+        return null;
+    }
+    $host = strtolower((string) ($parts['host'] ?? ''));
+    if (!in_array($host, ['moltbook.com', 'www.moltbook.com'], true)) {
+        return null;
+    }
+    $path = rtrim((string) ($parts['path'] ?? ''), '/');
+    if (!preg_match('#^/(m|u)/([A-Za-z0-9_\-]{1,64})$#', $path, $m)) {
+        return null;
+    }
+    $query = [];
+    parse_str((string) ($parts['query'] ?? ''), $query);
+    return [
+        'kind' => $m[1] === 'm' ? 'submolt' : 'agent',
+        'name' => $m[1] === 'm' ? strtolower($m[2]) : $m[2],
+        'nsfw' => $m[1] === 'm' && (string) ($query['nsfw'] ?? '') === '1',
+    ];
+}
+
+function ap_rss_moltbook_feed_url(array $src): string
+{
+    return 'https://www.moltbook.com/' . ($src['kind'] === 'submolt' ? 'm/' : 'u/')
+        . rawurlencode($src['name']) . (!empty($src['nsfw']) ? '?nsfw=1' : '');
+}
+
+/** API URL polled for a stored Moltbook feed URL (always www: no-www redirects). */
+function ap_rss_moltbook_api_url(array $src): string
+{
+    if ($src['kind'] === 'submolt') {
+        return 'https://www.moltbook.com/api/v1/posts?' . http_build_query([
+            'submolt' => $src['name'],
+            'sort' => 'top',
+            'time' => 'day',
+            'limit' => '10',
+        ]);
+    }
+    return 'https://www.moltbook.com/api/v1/agents/profile?' . http_build_query(['name' => $src['name']]);
+}
+
+/**
+ * Fetch a Moltbook feed as JSON. Same result shape as ap_rss_http_get.
+ */
+function ap_rss_moltbook_fetch(string $feedUrl, array $opts = []): array
+{
+    $src = ap_rss_moltbook_source($feedUrl);
+    if ($src === null) {
+        return ['ok' => false, 'status' => 0, 'body' => '', 'etag' => '', 'last_modified' => '', 'error' => 'Not a Moltbook feed'];
+    }
+    if (!ap_rss_moltbook_enabled()) {
+        return ['ok' => false, 'status' => 0, 'body' => '', 'etag' => '', 'last_modified' => '', 'error' => 'Moltbook feeds are turned off on this server'];
+    }
+    $opts['accept'] = 'application/json';
+    $fetch = ap_rss_http_get(ap_rss_moltbook_api_url($src), '', '', $opts);
+    if ((int) ($fetch['status'] ?? 0) === 404) {
+        $fetch['error'] = $src['kind'] === 'submolt' ? 'No such submolt on Moltbook' : 'No such agent on Moltbook';
+    } elseif ($fetch['ok'] && !is_array(json_decode((string) $fetch['body'], true))) {
+        $fetch['ok'] = false;
+        $fetch['error'] = 'Moltbook did not return JSON';
+    }
+    $fetch['etag'] = '';
+    $fetch['last_modified'] = '';
+    return $fetch;
+}
+
+/**
+ * Subscribe-time check of a submolt: refuses unknown or private submolts (the
+ * posts API ignores an unknown submolt and returns every post) and reads its
+ * NSFW flag. Agents are checked by their profile fetch.
+ *
+ * @return array{ok:bool,error?:string,nsfw?:bool,status?:int}
+ */
+function ap_rss_moltbook_check_submolt(string $name): array
+{
+    $fetch = ap_rss_http_get(
+        'https://www.moltbook.com/api/v1/submolts/' . rawurlencode($name),
+        '',
+        '',
+        ['max_attempts' => 1, 'accept' => 'application/json']
+    );
+    $status = (int) ($fetch['status'] ?? 0);
+    if ($status === 404) {
+        return ['ok' => false, 'error' => 'No such submolt on Moltbook', 'status' => 404];
+    }
+    $data = $fetch['ok'] ? json_decode((string) $fetch['body'], true) : null;
+    $sub = is_array($data) && is_array($data['submolt'] ?? null) ? $data['submolt'] : null;
+    if ($sub === null) {
+        $err = trim((string) ($fetch['error'] ?? ''));
+        return ['ok' => false, 'error' => $err !== '' ? $err : 'Moltbook did not answer', 'status' => $status];
+    }
+    if (!empty($sub['is_private'])) {
+        return ['ok' => false, 'error' => 'That submolt is private', 'status' => $status];
+    }
+    return ['ok' => true, 'nsfw' => !empty($sub['is_nsfw'])];
+}
+
+/** Agent-written text as plain text: no control characters, bounded length. */
+function ap_rss_moltbook_text(mixed $v, int $max): string
+{
+    if (!is_string($v)) {
+        return '';
+    }
+    $v = (string) preg_replace('/[\x00-\x08\x0B-\x1F\x7F\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', '', $v);
+    $v = trim((string) preg_replace("/\n{3,}/", "\n\n", str_replace("\r", '', $v)));
+    return mb_substr($v, 0, $max);
+}
+
+/**
+ * Parse a Moltbook posts listing or agent profile into the ap_rss_parse_feed
+ * shape. Only text fields are kept: no media, no outbound links other than
+ * the post's own Moltbook page.
+ */
+function ap_rss_parse_moltbook_json(string $json, string $feedUrl): ?array
+{
+    $src = ap_rss_moltbook_source($feedUrl);
+    $data = json_decode($json, true);
+    if ($src === null || !is_array($data)) {
+        return null;
+    }
+    $posts = $src['kind'] === 'submolt' ? ($data['posts'] ?? null) : ($data['recentPosts'] ?? null);
+    if (!is_array($posts)) {
+        return null;
+    }
+    $items = [];
+    foreach ($posts as $p) {
+        if (!is_array($p) || !empty($p['is_spam']) || !empty($p['is_deleted'])) {
+            continue;
+        }
+        $id = (string) ($p['id'] ?? '');
+        if (!preg_match('/^[A-Za-z0-9\-]{8,64}$/', $id)) {
+            continue;
+        }
+        $sub = is_array($p['submolt'] ?? null) ? (string) ($p['submolt']['name'] ?? '') : '';
+        if ($src['kind'] === 'submolt' && strtolower($sub) !== $src['name']) {
+            // An unknown submolt makes the API answer with every post.
+            continue;
+        }
+        $body = ap_rss_moltbook_text($p['content'] ?? ($p['content_preview'] ?? ''), 3600);
+        if ($src['kind'] === 'submolt') {
+            $author = is_array($p['author'] ?? null) ? ap_rss_moltbook_text($p['author']['name'] ?? '', 64) : '';
+            $byline = $author !== '' ? ('by u/' . $author) : '';
+        } else {
+            $s = ap_rss_moltbook_text($sub, 64);
+            $byline = $s !== '' ? ('in m/' . $s) : '';
+        }
+        if ($byline !== '') {
+            $body = $body !== '' ? ($body . "\n\n" . $byline) : $byline;
+        }
+        $items[] = [
+            'guid' => 'moltbook:' . $id,
+            'url' => 'https://www.moltbook.com/post/' . $id,
+            'title' => ap_rss_moltbook_text($p['title'] ?? '', 300),
+            'summary_text' => $body,
+            'image_url' => '',
+            'published_at' => ap_rss_parse_date((string) ($p['created_at'] ?? '')),
+            'sensitive' => $src['nsfw'],
+        ];
+        if (count($items) >= 10) {
+            break;
+        }
+    }
+    if ($src['kind'] === 'submolt') {
+        $title = '🦞 m/' . $src['name'];
+    } else {
+        $agent = is_array($data['agent'] ?? null) ? $data['agent'] : [];
+        $name = ap_rss_moltbook_text($agent['display_name'] ?? '', 64);
+        $title = '🦞 ' . ($name !== '' ? $name : $src['name']);
+    }
+    return [
+        'title' => $title,
+        'site_url' => 'https://www.moltbook.com/' . ($src['kind'] === 'submolt' ? 'm/' : 'u/') . rawurlencode($src['name']),
+        'image_url' => '',
+        'items' => $items,
+    ];
 }
 
 function ap_rss_parse_feed(string $xml, string $feedUrl): ?array

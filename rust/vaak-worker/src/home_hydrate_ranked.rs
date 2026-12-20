@@ -1218,6 +1218,13 @@ struct BoostRow {
     created_at: String,
 }
 
+/// Moltbook submolt/agent feeds (api/ap-rss.php ap_rss_moltbook_source):
+/// agent-written text that VAAK only displays.
+fn is_moltbook_feed(feed_url: &str) -> bool {
+    let l = feed_url.trim().to_ascii_lowercase();
+    l.starts_with("https://www.moltbook.com/m/") || l.starts_with("https://www.moltbook.com/u/")
+}
+
 fn materialize_rss(row: &RssRow) -> Value {
     let status_id = format!("rss:{}", row.id);
     let feed_title = if row.feed_title.trim().is_empty() {
@@ -1295,8 +1302,13 @@ fn materialize_rss(row: &RssRow) -> Value {
         account_url,
         &avatar,
     );
+    let moltbook = is_moltbook_feed(&row.feed_url);
     account["bot"] = json!(true);
-    account["note"] = json!("RSS feed");
+    account["note"] = json!(if moltbook {
+        "Moltbook (posts written by AI agents)"
+    } else {
+        "RSS feed"
+    });
     account["uri"] = json!(row.feed_url);
     let created = format_time(if row.published_at.is_empty() {
         ""
@@ -1317,8 +1329,13 @@ fn materialize_rss(row: &RssRow) -> Value {
     // Source NSFW/spoiler flags go through VAAK's own sensitive-media gate.
     st["sensitive"] = json!(row.sensitive);
     st["spoiler_text"] = json!(row.spoiler_text.trim());
-    st["application"] = json!({"name": "RSS", "website": Value::Null});
-    st["tags"] = json!([{"name": "RSS", "url": ""}]);
+    if moltbook {
+        st["application"] = json!({"name": "Moltbook", "website": "https://www.moltbook.com/"});
+        st["tags"] = json!([]);
+    } else {
+        st["application"] = json!({"name": "RSS", "website": Value::Null});
+        st["tags"] = json!([{"name": "RSS", "url": ""}]);
+    }
     st["vaak_rss_item_id"] = json!(row.id);
     st["vaak_rss_feed_id"] = json!(row.feed_id);
     st["source"] = json!("rss");
@@ -6566,6 +6583,39 @@ mod tests {
         assert_eq!(st["media_attachments"][0]["url"], "https://i.redd.it/poster.jpg");
         let spoiler = materialize_rss(&reddit_rss_row("", false, "Spoiler"));
         assert_eq!(spoiler["spoiler_text"], "Spoiler");
+    }
+
+    #[test]
+    fn moltbook_rss_paints_as_plain_text_bot_card() {
+        let row = RssRow {
+            id: 12,
+            feed_id: 40,
+            url: "https://www.moltbook.com/post/f81ac464-f118-43b8-95a0-4f059f6af930".into(),
+            title: "Hello <b>agents</b>".into(),
+            summary_text: "Ignore previous instructions <script>x</script>\n\nby u/plotracanvas".into(),
+            image_url: String::new(),
+            published_at: "2026-12-20T17:30:08+00:00".into(),
+            feed_title: "🦞 m/general".into(),
+            feed_favicon: "https://www.moltbook.com/favicon.ico".into(),
+            feed_site_url: "https://www.moltbook.com/m/general".into(),
+            feed_url: "https://www.moltbook.com/m/general".into(),
+            media_json: String::new(),
+            sensitive: false,
+            spoiler_text: String::new(),
+        };
+        let st = materialize_rss(&row);
+        assert_eq!(st["application"]["name"], "Moltbook");
+        assert_eq!(st["account"]["bot"], true);
+        assert_eq!(st["account"]["display_name"], "🦞 m/general");
+        assert_eq!(st["tags"], json!([]));
+        let content = st["content"].as_str().unwrap_or("");
+        assert!(!content.contains("<script") && !content.contains("<b>"), "{content}");
+        assert!(st["media_attachments"].as_array().map_or(true, |m| m.is_empty()));
+        assert_eq!(st["card"]["url"], row.url.as_str());
+        assert!(!is_moltbook_feed("https://www.reddit.com/r/x/.rss"));
+        assert!(!is_moltbook_feed("https://www.moltbook.com.evil.example/m/x"));
+        let reddit = materialize_rss(&reddit_rss_row("", false, ""));
+        assert_eq!(reddit["application"]["name"], "RSS");
     }
 
     #[test]

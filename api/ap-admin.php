@@ -39117,7 +39117,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           <label class="meta" style="display:block;margin-bottom:.35rem">Feed or site URL</label>
           <input name="feed_url" type="url" required maxlength="2048" placeholder="https://example.com/feed.xml" style="width:100%">
           <div class="composer-actions">
-            <span class="meta">Up to 40 feeds · https only</span>
+            <span class="meta">Up to 40 feeds · https only · Moltbook: moltbook.com/m/name or /u/agent</span>
             <button class="btn btn-primary" type="submit">Add feed</button>
           </div>
         </form>
