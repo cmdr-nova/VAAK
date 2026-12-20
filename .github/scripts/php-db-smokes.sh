@@ -135,6 +135,7 @@ run() {
 }
 
 run "$runner" api/bin/normalize-fixture-smoke.php
+run "$runner" api/bin/masto-home-tag-index-smoke.php
 VAAK_DOWNRANK_DATABASE_URL="$AP_DB_DSN" run "$runner" api/bin/downrank-parity-smoke.php
 VAAK_ADMIN_PARITY_DATABASE_URL="$AP_DB_DSN" VAAK_ADMIN_PARITY_RUST_URL="$rust_url" \
   run "$runner" api/bin/admin-safety-smoke.php

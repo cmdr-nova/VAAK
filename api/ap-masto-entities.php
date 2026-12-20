@@ -17961,6 +17961,80 @@ function ap_masto_followed_tag_event_rows_cached(int $limit): array
     return $rows;
 }
 
+/**
+ * `htag_a | htag_b` for tags the search indexer can have written
+ * (letters, numbers and _, 2-64 long; same rule as the Rust Home's
+ * followed_tag_tsquery). Null when no tag qualifies.
+ *
+ * @param list<string> $names normalized tag names
+ */
+function ap_masto_followed_tag_tsquery(array $names): ?string
+{
+    $parts = [];
+    foreach ($names as $name) {
+        $name = (string) $name;
+        $len = mb_strlen($name);
+        if ($len < 2 || $len > 64 || trim($name, '_') === '' || !preg_match('/^[\p{L}\p{N}_]+$/u', $name)) {
+            continue;
+        }
+        $parts['htag_' . $name] = true;
+    }
+    return $parts !== [] ? implode(' | ', array_keys($parts)) : null;
+}
+
+/**
+ * Followed-tag events found through the search docs' htag_ tokens (GIN on
+ * ap_search_docs.body_tsv), as web Home does in Rust (ranked_warm.rs
+ * FOLLOWED_TAG_INDEXED_SQL). The LIKE scan it replaces took 0.4-1.4 s of
+ * each Ice Cubes Home build (2026-12-19/20). Last 14 days only, newest
+ * first. Null when the index path is not there (SQLite, no body_tsv,
+ * query error): the caller scans instead.
+ * VAAK_MASTO_HOME_TAG_INDEX=0 always scans.
+ *
+ * @param list<string> $names
+ * @return list<array<string,mixed>>|null
+ */
+function ap_masto_followed_tag_event_rows_indexed(array $names, int $limit): ?array
+{
+    $raw = strtolower(trim((string) getenv('VAAK_MASTO_HOME_TAG_INDEX')));
+    if (in_array($raw, ['0', 'off', 'false', 'no'], true)) {
+        return null;
+    }
+    $tsquery = ap_masto_followed_tag_tsquery($names);
+    if ($tsquery === null) {
+        return [];
+    }
+    $db = ap_db();
+    if ((string) $db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
+        return null;
+    }
+    $since = gmdate('Y-m-d\TH:i:s\Z', time() - 14 * 86400);
+    try {
+        $st = $db->prepare(
+            "WITH hits AS (
+                SELECT d.source_pk FROM ap_search_docs d
+                WHERE d.source = 'event'
+                  AND d.body_tsv @@ to_tsquery('simple', ?)
+                  AND d.created_at >= ?
+                ORDER BY d.created_at DESC
+                LIMIT 600
+             )
+             SELECT events.* FROM events
+             JOIN hits ON hits.source_pk = events.id
+             WHERE events.summary IS NOT NULL AND events.summary != ''
+               AND lower(COALESCE(events.type, '')) IN ('create', 'announce', 'update')
+               AND events.action_taken IN ('log', 'local_observe')
+             ORDER BY events.id DESC
+             LIMIT " . max(1, min(600, $limit))
+        );
+        $st->execute([$tsquery, $since]);
+        $rows = $st->fetchAll();
+        return is_array($rows) ? $rows : [];
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
 function ap_masto_followed_tag_event_rows(int $limit = 80, ?int $ownerUserId = null): array
 {
     $escapeSql = ap_masto_search_like_escape_sql();
@@ -17994,9 +18068,13 @@ function ap_masto_followed_tag_event_rows(int $limit = 80, ?int $ownerUserId = n
     $out = [];
     $seen = [];
     try {
-        $st = ap_db()->prepare($sql);
-        $st->execute($params);
-        foreach ($st->fetchAll() as $row) {
+        $rows = ap_masto_followed_tag_event_rows_indexed($names, max($limit * 3, 60));
+        if ($rows === null) {
+            $st = ap_db()->prepare($sql);
+            $st->execute($params);
+            $rows = $st->fetchAll();
+        }
+        foreach ($rows as $row) {
             $sum = html_entity_decode((string) ($row['summary'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8');
             $matched = false;
             foreach ($names as $n) {
