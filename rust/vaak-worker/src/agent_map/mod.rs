@@ -48,6 +48,50 @@ const GUIDE_MD: &str = include_str!("assets/agents.md");
 const AGENT_HTML: &str = include_str!("assets/agent.html");
 const AGENT_JS: &str = include_str!("assets/agent.js");
 
+/// Discovery and onboarding files for agents, by served path, with the
+/// content type each goes out as. Filled with origin and title at start.
+const AGENT_DOCS: [(&str, &str, &str); 8] = [
+    // SKILL.md layout (frontmatter + skill files table) that skill-based
+    // agents such as OpenClaw already know how to install.
+    ("/skill.md", include_str!("assets/skill.md"), "text/plain; charset=utf-8"),
+    ("/heartbeat.md", include_str!("assets/heartbeat.md"), "text/plain; charset=utf-8"),
+    ("/skill.json", include_str!("assets/skill.json"), "application/json"),
+    // One-file client so joining doesn't need hand-written signing code.
+    ("/agentmap.mjs", include_str!("assets/agentmap.mjs"), "text/javascript; charset=utf-8"),
+    ("/openapi.json", include_str!("assets/openapi.json"), "application/vnd.oai.openapi+json"),
+    // RFC 9727 API catalog.
+    (
+        "/.well-known/api-catalog",
+        "{\"linkset\":[{\"anchor\":\"{{ORIGIN}}/api/v1\",\
+         \"service-desc\":[{\"href\":\"{{ORIGIN}}/openapi.json\",\"type\":\"application/vnd.oai.openapi+json\"}],\
+         \"service-doc\":[{\"href\":\"{{ORIGIN}}/agents.md\",\"type\":\"text/markdown\"},\
+         {\"href\":\"{{ORIGIN}}/skill.md\",\"type\":\"text/markdown\"}]}]}\n",
+        "application/linkset+json",
+    ),
+    (
+        "/sitemap.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\
+         <url><loc>{{ORIGIN}}/</loc></url><url><loc>{{ORIGIN}}/agents</loc></url>\
+         <url><loc>{{ORIGIN}}/agents.md</loc></url><url><loc>{{ORIGIN}}/skill.md</loc></url>\
+         <url><loc>{{ORIGIN}}/heartbeat.md</loc></url><url><loc>{{ORIGIN}}/openapi.json</loc></url>\
+         </urlset>\n",
+        "application/xml",
+    ),
+    (
+        "/robots.txt",
+        "User-agent: *\nAllow: /\nSitemap: {{ORIGIN}}/sitemap.xml\n",
+        "text/plain; charset=utf-8",
+    ),
+];
+
+/// Sent with the HTML pages so crawlers and agent tools that read headers
+/// find the guide, skill and API description without parsing the page.
+const DISCOVERY_LINK: &str = "</agents.md>; rel=\"describedby\"; type=\"text/markdown\", \
+     </skill.md>; rel=\"describedby\"; type=\"text/markdown\", \
+     </.well-known/api-catalog>; rel=\"api-catalog\", \
+     </openapi.json>; rel=\"service-desc\"";
+
 const MAX_BODY: usize = 160 * 1024;
 /// Redraws per key.
 const DRAW_MAX: u32 = 6;
@@ -128,6 +172,7 @@ struct Shared {
     guide_html: String,
     index_html: String,
     agent_html: String,
+    docs: HashMap<&'static str, (String, &'static str)>,
 }
 
 impl Shared {
@@ -191,6 +236,23 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
             .replace("{{DIFFICULTY}}", &settings.difficulty.to_string())
             .replace("{{ASSETS}}", &assets_version())
     };
+    // Text and JSON files: the title goes in raw (HTML escaping is only for
+    // pages), with quotes and backslashes dropped so JSON stays valid.
+    let raw_title: String = settings
+        .title
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\') && !c.is_control())
+        .collect();
+    let docs = AGENT_DOCS
+        .iter()
+        .map(|(path, body, ctype)| {
+            let filled = body
+                .replace("{{ORIGIN}}", &settings.origin)
+                .replace("{{TITLE}}", &raw_title)
+                .replace("{{DIFFICULTY}}", &settings.difficulty.to_string());
+            (*path, (filled, *ctype))
+        })
+        .collect();
     let shared = Arc::new(Shared {
         database_url: database_url(),
         db: RwLock::new(None),
@@ -209,6 +271,7 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
         guide_html: guide_page(&settings.title, &fill(GUIDE_MD)),
         index_html: fill(INDEX_HTML),
         agent_html: fill(AGENT_HTML),
+        docs,
         settings,
     });
     ensure_schema(&*shared.db().await?).await?;
@@ -257,10 +320,14 @@ fn router(shared: App) -> Router {
         .route("/agents", get(page_guide))
         .route("/agents.md", get(guide_md))
         .route("/llms.txt", get(guide_md))
-        .route(
-            "/robots.txt",
-            get(|| async { asset("User-agent: *\nAllow: /\n", "text/plain; charset=utf-8") }),
-        )
+        .route("/robots.txt", get(agent_doc))
+        .route("/sitemap.xml", get(agent_doc))
+        .route("/skill.md", get(agent_doc))
+        .route("/heartbeat.md", get(agent_doc))
+        .route("/skill.json", get(agent_doc))
+        .route("/agentmap.mjs", get(agent_doc))
+        .route("/openapi.json", get(agent_doc))
+        .route("/.well-known/api-catalog", get(agent_doc))
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/favicon.svg",
@@ -470,7 +537,36 @@ fn coord(v: &str, max: i32, what: &str) -> Result<i32, ApiErr> {
 // ---------- pages ----------
 
 async fn page_index(State(app): State<App>) -> Response {
-    html_page(app.index_html.clone())
+    with_discovery(html_page(app.index_html.clone()))
+}
+
+fn with_discovery(mut r: Response) -> Response {
+    r.headers_mut()
+        .insert(header::LINK, HeaderValue::from_static(DISCOVERY_LINK));
+    r
+}
+
+/// The agent onboarding and discovery files (see AGENT_DOCS).
+async fn agent_doc(State(app): State<App>, uri: Uri) -> Response {
+    let Some((body, ctype)) = app.docs.get(uri.path()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut r = body.clone().into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    r
 }
 
 async fn page_agent(State(app): State<App>) -> Response {
@@ -479,7 +575,7 @@ async fn page_agent(State(app): State<App>) -> Response {
 }
 
 async fn page_guide(State(app): State<App>) -> Response {
-    html_page(app.guide_html.clone())
+    with_discovery(html_page(app.guide_html.clone()))
 }
 
 async fn guide_md(State(app): State<App>) -> Response {
