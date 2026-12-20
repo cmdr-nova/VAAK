@@ -192,8 +192,8 @@ function vaak_bg_nostr_failures(int $ownerUserId, bool $fresh = false): array
         if (strtolower((string) $db->getAttribute(PDO::ATTR_DRIVER_NAME)) === 'pgsql'
             && is_string($db->query("SELECT to_regclass('public.nostr_outbox')")->fetchColumn())) {
             $st = $db->prepare(
-                "SELECT event_id, purpose, attempts, last_error, updated_at FROM nostr_outbox
-                 WHERE owner_user_id = ? AND (status = 'failed' OR (status = 'sending' AND updated_at < ?))
+                "SELECT event_id, purpose, status, attempts, last_error, updated_at FROM nostr_outbox
+                 WHERE owner_user_id = ? AND (status IN ('failed', 'unrecorded') OR (status IN ('sending', 'recording') AND updated_at < ?))
                  ORDER BY updated_at DESC LIMIT " . VAAK_BG_FAIL_MAX
             );
             $st->execute([$ownerUserId, time() - VAAK_BG_NOSTR_STALE_SECS]);
@@ -217,16 +217,20 @@ function vaak_bg_nostr_failure_row(array $row): array
     ];
     $purpose = (string) ($row['purpose'] ?? '');
     $attempts = max(1, (int) ($row['attempts'] ?? 1));
+    // A relay already took it; VAAK couldn't write the like/share here.
+    // Its Try again only redoes that write (nostr/outbox.rs).
+    $saved = in_array((string) ($row['status'] ?? ''), ['unrecorded', 'recording'], true);
     $error = trim((string) ($row['last_error'] ?? ''));
     if ($error === '') {
-        $error = 'VAAK stopped while sending it.';
+        $error = $saved ? 'VAAK stopped while saving it.' : 'VAAK stopped while sending it.';
     }
     return [
         'id' => 'nostr-' . (string) ($row['event_id'] ?? ''),
         'kind' => 'nostr',
         'event_id' => (string) ($row['event_id'] ?? ''),
         'label' => $labels[$purpose] ?? 'Nostr action',
-        'error' => mb_substr('No relay took it. ' . $error, 0, 300),
+        'stage' => $saved ? 'save' : 'send',
+        'error' => mb_substr($saved ? $error : 'No relay took it. ' . $error, 0, 300),
         'attempts' => $attempts,
         'max_attempts' => VAAK_BG_NOSTR_MAX_ATTEMPTS,
         'can_retry' => $attempts < VAAK_BG_NOSTR_MAX_ATTEMPTS,
@@ -247,7 +251,7 @@ function vaak_bg_nostr_dismiss(int $ownerUserId, string $id): void
         }
         $db->prepare(
             "DELETE FROM nostr_outbox WHERE owner_user_id = ? AND event_id = ?
-             AND (status = 'failed' OR (status = 'sending' AND updated_at < ?))"
+             AND (status IN ('failed', 'unrecorded') OR (status IN ('sending', 'recording') AND updated_at < ?))"
         )->execute([$ownerUserId, $m[1], time() - VAAK_BG_NOSTR_STALE_SECS]);
     } catch (Throwable $e) {
         error_log('[nostr] outbox dismiss failed: ' . $e->getMessage());
