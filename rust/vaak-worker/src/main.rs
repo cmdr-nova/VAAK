@@ -31,6 +31,7 @@ mod home_html;
 mod bluemoji;
 mod home_quote_warm;
 mod home_bsky_mirrors;
+mod home_discovery;
 mod wafrn_crosspost;
 mod ap_public_doc;
 mod home_hydrate_ranked;
