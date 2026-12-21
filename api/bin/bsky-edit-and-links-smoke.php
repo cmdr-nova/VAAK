@@ -13,6 +13,7 @@ reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_facet_feature_keys', 'ap_bsky_embed_with_alt_text', 'ap_bsky_edit_mirror',
     'ap_bsky_build_facets', 'ap_bsky_split_thread_text', 'ap_bsky_grapheme_length',
     'ap_bsky_strip_leading_fedi_mentions', 'ap_bsky_media_rows_have_model', 'ap_bsky_session_did',
+    'ap_bsky_reply_parent_did', 'ap_bsky_local_twin_handles', 'ap_bsky_local_mentions_to_handles', 'ap_bsky_strip_leading_parent_mention',
     'ap_bsky_profile_links_enabled', 'ap_bsky_profile_links_migrate', 'ap_bsky_profile_links_from_fields',
     'ap_bsky_profile_links_sync', 'ap_bsky_profile_links_delete_stale',
 ]);

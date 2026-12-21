@@ -22,6 +22,17 @@ try {
     require_once __DIR__ . '/ap-worker-lock.php';
     ap_worker_lock_alarm(AP_ACTION_QUEUE_MAX_SECONDS, 'action_queue');
     $stats = ap_action_queue_worker_run($limit);
+    // At most every 15 minutes: catch VAAK follows of local Bluesky-linked
+    // accounts that changed outside the live hooks (every account that has not switched it off).
+    $mirrorStamp = sys_get_temp_dir() . '/vaak-bsky-follow-mirror.stamp';
+    if (empty($stats['busy']) && function_exists('ap_bsky_follow_mirror_reconcile_all')
+        && (int) @filemtime($mirrorStamp) < time() - 900 && @touch($mirrorStamp)) {
+        $mirror = ap_bsky_follow_mirror_reconcile_all();
+        if ($mirror['follow'] > 0 || $mirror['unfollow'] > 0) {
+            fwrite(STDOUT, sprintf("[%s] bsky_follow_mirror owners=%d follow=%d unfollow=%d\n",
+                gmdate('c'), $mirror['owners'], $mirror['follow'], $mirror['unfollow']));
+        }
+    }
     fwrite(STDOUT, sprintf("[%s] action_queue claimed=%d succeeded=%d retried=%d failed=%d%s%s\n",
         gmdate('c'), $stats['claimed'], $stats['succeeded'], $stats['retried'], $stats['failed'],
         !empty($stats['reaped']) ? ' reaped_hung=1' : '',

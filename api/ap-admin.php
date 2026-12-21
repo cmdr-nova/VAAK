@@ -4677,9 +4677,12 @@ $vaakAdminOnlyActions = [
                 ? ap_bsky_follow_carry_set($vaakOwnerId, $carryOn)
                 : ['ok' => false, 'error' => 'Bluesky follow carry unavailable.'];
             if (!empty($res['ok'])) {
+                $mirrored = $carryOn && function_exists('ap_bsky_follow_mirror_reconcile')
+                    ? ap_bsky_follow_mirror_reconcile($vaakOwnerId) : ['follow' => 0, 'unfollow' => 0];
                 $notice = $carryOn
-                    ? 'You will follow people you follow on VAAK when they create a VAAK Bluesky account.'
-                    : 'New VAAK Bluesky accounts will no longer be followed for you.';
+                    ? 'Your VAAK follows of people with a Bluesky account now carry over to Bluesky'
+                        . ($mirrored['follow'] > 0 ? ' (' . $mirrored['follow'] . ' queued now).' : '.')
+                    : 'Your VAAK follows will no longer carry over to Bluesky. Follows already made stay.';
             } else {
                 $error = $res['error'] ?? 'Could not save the setting.';
             }
@@ -35103,7 +35106,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               <input type="hidden" name="return_view" value="atmosphere">
               <label style="display:flex;gap:.5rem;align-items:flex-start;line-height:1.45">
                 <input type="checkbox" name="bsky_follow_carry" value="1" <?= $bskyFollowCarry ? 'checked' : '' ?> style="margin-top:.2rem">
-                <span>When someone I follow on VAAK creates a VAAK Bluesky account, follow them on Bluesky too.</span>
+                <span>Carry my VAAK follows over to Bluesky: when I follow (or unfollow) someone here who has a VAAK Bluesky account, do the same on Bluesky, including people who make one later.</span>
               </label>
               <div class="composer-actions" style="margin-top:.5rem">
                 <button class="btn btn-ghost" type="submit">Save</button>

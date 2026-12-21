@@ -206,6 +206,22 @@ function ap_masto_dm_local_mention_peer(string $status): ?string
     return null;
 }
 
+/**
+ * Follow/unfollow of a Bluesky account from a Mastodon app: queue it on the
+ * signed-in account's Bluesky (ap_bsky_masto_api_follow). handled=false means
+ * the ActivityPub path should run instead.
+ *
+ * @return array{handled:bool,ok?:bool,error?:string}
+ */
+function ap_masto_bsky_follow_route(string $actor, bool $want): array
+{
+    if (!function_exists('ap_bsky_masto_api_follow')) {
+        require_once __DIR__ . '/ap-bsky.php';
+    }
+    $ownerId = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
+    return ap_bsky_masto_api_follow($ownerId, $actor, $want);
+}
+
 function ap_masto_json(mixed $data, int $code = 200): void
 {
     http_response_code($code);
@@ -2140,6 +2156,16 @@ function ap_masto_api(string $method, string $path): void
             ap_masto_json(['error' => 'Record not found'], 404);
             return;
         }
+        $bskyFollow = ap_masto_bsky_follow_route($actor, true);
+        if ($bskyFollow['handled']) {
+            if (empty($bskyFollow['ok'])) {
+                ap_masto_json(['error' => $bskyFollow['error'] ?? 'Follow failed'], 422);
+                return;
+            }
+            // Queued: answer with the state the queue is heading to.
+            ap_masto_json(['following' => true, 'showing_reblogs' => true] + ap_masto_relationship_for_account_id($accountId));
+            return;
+        }
         if (!function_exists('ap_follow_remote_actor')) {
             if (!defined('AP_INBOX_LIB_ONLY')) {
                 define('AP_INBOX_LIB_ONLY', true);
@@ -2166,6 +2192,16 @@ function ap_masto_api(string $method, string $path): void
         $actor = ap_masto_actor_id_from_account_id($accountId);
         if (!$actor) {
             ap_masto_json(['error' => 'Record not found'], 404);
+            return;
+        }
+        $bskyUnfollow = ap_masto_bsky_follow_route($actor, false);
+        if ($bskyUnfollow['handled']) {
+            if (empty($bskyUnfollow['ok'])) {
+                ap_masto_json(['error' => $bskyUnfollow['error'] ?? 'Unfollow failed'], 422);
+                return;
+            }
+            ap_masto_json(['following' => false, 'showing_reblogs' => false, 'notifying' => false]
+                + ap_masto_relationship_for_account_id($accountId));
             return;
         }
         if (!function_exists('ap_unfollow_remote_actor')) {

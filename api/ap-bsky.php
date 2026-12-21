@@ -2984,21 +2984,22 @@ function ap_bsky_create_account(
 }
 
 /**
- * Whether this user wants to follow, on Bluesky, the people they follow on
- * VAAK when those people create a VAAK Bluesky account. Off by default: the
- * follow is a record in this user's own repo, so only they can opt in.
- * The table ships in api/migrations/20261021_bsky_follow_carry_postgres.sql;
- * until it exists this reads as off.
+ * Whether this user's VAAK follows carry over to Bluesky (follows of local
+ * accounts that have a VAAK Bluesky account, now and when they make one).
+ * On for every account; a row in bsky_follow_mirror_optout (ATmosphere
+ * setting) turns it off. Before the deploy migration
+ * api/migrations/20261221_bsky_follow_mirror_optout_postgres.sql runs, this
+ * reads as on.
  */
 function ap_bsky_follow_carry_enabled(int $ownerUserId): bool
 {
     if ($ownerUserId < 1) return false;
     try {
-        $st = ap_db()->prepare('SELECT 1 FROM bsky_follow_carry_optin WHERE owner_user_id = ? LIMIT 1');
+        $st = ap_db()->prepare('SELECT 1 FROM bsky_follow_mirror_optout WHERE owner_user_id = ? LIMIT 1');
         $st->execute([$ownerUserId]);
-        return $st->fetchColumn() !== false;
+        return $st->fetchColumn() === false;
     } catch (Throwable $e) {
-        return false;
+        return true;
     }
 }
 
@@ -3009,10 +3010,10 @@ function ap_bsky_follow_carry_set(int $ownerUserId, bool $enabled): array
     try {
         $db = ap_db();
         if ($enabled) {
-            $db->prepare('INSERT INTO bsky_follow_carry_optin (owner_user_id, enabled_at) VALUES (?, ?) ON CONFLICT (owner_user_id) DO NOTHING')
-                ->execute([$ownerUserId, gmdate('c')]);
+            $db->prepare('DELETE FROM bsky_follow_mirror_optout WHERE owner_user_id = ?')->execute([$ownerUserId]);
         } else {
-            $db->prepare('DELETE FROM bsky_follow_carry_optin WHERE owner_user_id = ?')->execute([$ownerUserId]);
+            $db->prepare('INSERT INTO bsky_follow_mirror_optout (owner_user_id, disabled_at) VALUES (?, ?) ON CONFLICT (owner_user_id) DO NOTHING')
+                ->execute([$ownerUserId, gmdate('c')]);
         }
         return ['ok' => true];
     } catch (Throwable $e) {
@@ -3024,7 +3025,7 @@ function ap_bsky_follow_carry_set(int $ownerUserId, bool $enabled): array
 /**
  * A VAAK user just created a Bluesky account with $did. Queue a Bluesky
  * follow of it for each local VAAK follower who has Bluesky connected and
- * opted in. The follows go through ap_action_queue so the account creation
+ * has not switched it off. The follows go through ap_action_queue so the account creation
  * request never waits on other users' PDS writes, and failures retry.
  *
  * @return int follows queued
@@ -3046,7 +3047,6 @@ function ap_bsky_follow_carry_enqueue(int $newOwnerUserId, string $did): int
              FROM followers f
              JOIN ap_users u ON u.actor_id = f.actor_id OR u.actor_id || '/' = f.actor_id
              JOIN bsky_sessions s ON s.owner_user_id = u.id
-             JOIN bsky_follow_carry_optin o ON o.owner_user_id = u.id
              WHERE (f.owner_actor_id = ? OR f.owner_actor_id = ?)
                AND u.id <> ? AND u.disabled_at IS NULL"
         );
@@ -3059,11 +3059,156 @@ function ap_bsky_follow_carry_enqueue(int $newOwnerUserId, string $did): int
     $queued = 0;
     foreach ($rows ?: [] as $row) {
         $followerId = (int) ($row['id'] ?? 0);
-        if ($followerId < 1 || (string) ($row['did'] ?? '') === $did) continue;
+        if ($followerId < 1 || (string) ($row['did'] ?? '') === $did || !ap_bsky_follow_carry_enabled($followerId)) continue;
         $q = ap_action_queue_enqueue($followerId, 'bsky', 'follow', $did, true, ['actor' => $did, 'source' => 'local_follow_carry']);
         if (!empty($q['ok'])) $queued++;
     }
     return $queued;
+}
+
+/**
+ * Keep this user's Bluesky follows in step with their VAAK follows of local
+ * accounts that have a Bluesky account (bsky_sessions). On for every
+ * account, like the creation-time carry above; the ATmosphere setting
+ * turns both off (ap_bsky_follow_carry_enabled).
+ *
+ * Follows a twin DID when the user follows its VAAK account and no queue row
+ * says otherwise. A user's own Bluesky unfollow of that DID (a queue row with
+ * desired_state 0 that this mirror did not write) is respected. Unfollows only
+ * undo follows that the mirror or the carry queued, so a follow made by hand
+ * on Bluesky is never removed. Writes go through ap_action_queue (retries).
+ *
+ * @return array{follow:int,unfollow:int}
+ */
+function ap_bsky_follow_mirror_reconcile(int $ownerUserId): array
+{
+    $out = ['follow' => 0, 'unfollow' => 0];
+    if ($ownerUserId < 1 || !ap_bsky_follow_carry_enabled($ownerUserId)) return $out;
+    $session = ap_bsky_session_row($ownerUserId);
+    $ownDid = trim((string) ($session['did'] ?? ''));
+    if (!str_starts_with($ownDid, 'did:')) return $out;
+    if (!function_exists('ap_action_queue_enqueue')) require_once __DIR__ . '/ap-action-queue.php';
+    try {
+        $db = ap_db();
+        $st = $db->prepare('SELECT actor_id FROM ap_users WHERE id = ? LIMIT 1');
+        $st->execute([$ownerUserId]);
+        $actorId = rtrim((string) ($st->fetchColumn() ?: ''), '/');
+        if ($actorId === '') return $out;
+        $st = $db->prepare(
+            "SELECT DISTINCT s.did
+             FROM following f
+             JOIN ap_users u ON u.actor_id = f.actor_id OR u.actor_id || '/' = f.actor_id
+             JOIN bsky_sessions s ON s.owner_user_id = u.id
+             WHERE (f.owner_actor_id = ? OR f.owner_actor_id = ?)
+               AND u.id <> ? AND u.disabled_at IS NULL
+               AND COALESCE(f.follow_state, 'accepted') NOT IN ('pending', 'rejected')"
+        );
+        $st->execute([$actorId, $actorId . '/', $ownerUserId]);
+        $wanted = [];
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $did) {
+            $did = trim((string) $did);
+            if (str_starts_with($did, 'did:') && $did !== $ownDid) $wanted[$did] = true;
+        }
+        $st = $db->prepare(
+            "SELECT target_key, desired_state, payload_json FROM ap_action_queue
+             WHERE owner_user_id = ? AND platform = 'bsky' AND action_kind = 'follow'"
+        );
+        $st->execute([$ownerUserId]);
+        $rows = $st->fetchAll();
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] follow mirror lookup: ' . $e->getMessage());
+        return $out;
+    }
+    $queued = [];
+    foreach ($rows ?: [] as $row) {
+        $payload = json_decode((string) ($row['payload_json'] ?? '{}'), true);
+        $queued[(string) $row['target_key']] = [
+            'on' => !empty($row['desired_state']),
+            'ours' => in_array((string) ($payload['source'] ?? ''), ['local_follow_mirror', 'local_follow_carry'], true),
+        ];
+    }
+    foreach ($wanted as $did => $_) {
+        $q = $queued[$did] ?? null;
+        if ($q !== null && ($q['on'] || !$q['ours'])) continue;
+        $res = ap_action_queue_enqueue($ownerUserId, 'bsky', 'follow', $did, true, ['actor' => $did, 'source' => 'local_follow_mirror']);
+        if (!empty($res['ok']) && empty($res['coalesced'])) $out['follow']++;
+    }
+    foreach ($queued as $did => $q) {
+        if (!$q['on'] || !$q['ours'] || isset($wanted[$did]) || !str_starts_with($did, 'did:')) continue;
+        $res = ap_action_queue_enqueue($ownerUserId, 'bsky', 'follow', $did, false, ['actor' => $did, 'source' => 'local_follow_mirror']);
+        if (!empty($res['ok']) && empty($res['coalesced'])) $out['unfollow']++;
+    }
+    return $out;
+}
+
+/** Run the follow mirror for every active account with Bluesky connected (opted-out ones return at once). */
+function ap_bsky_follow_mirror_reconcile_all(): array
+{
+    $out = ['owners' => 0, 'follow' => 0, 'unfollow' => 0];
+    try {
+        $ids = ap_db()->query(
+            'SELECT s.owner_user_id FROM bsky_sessions s
+             JOIN ap_users u ON u.id = s.owner_user_id
+             WHERE u.disabled_at IS NULL ORDER BY s.owner_user_id'
+        )->fetchAll(PDO::FETCH_COLUMN);
+    } catch (Throwable $e) {
+        return $out;
+    }
+    foreach ($ids ?: [] as $id) {
+        $r = ap_bsky_follow_mirror_reconcile((int) $id);
+        $out['owners']++;
+        $out['follow'] += $r['follow'];
+        $out['unfollow'] += $r['unfollow'];
+    }
+    return $out;
+}
+
+/**
+ * A local account's VAAK follow of $targetActorId changed. When the target is
+ * a local account, bring the follower's Bluesky follows in step right away.
+ * Never throws: follow bookkeeping must not fail because of the mirror.
+ */
+function ap_bsky_follow_mirror_after_local_change(string $ownerActorId, string $targetActorId): void
+{
+    $host = strtolower((string) (parse_url($targetActorId, PHP_URL_HOST) ?: ''));
+    if ($host !== 'mkultra.monster' || !function_exists('ap_db_owner_user_id_for_actor')) return;
+    try {
+        // The queue opens its own transaction; inside a caller's one the
+        // periodic pass in the action queue worker picks this up instead.
+        if (ap_db()->inTransaction()) return;
+        $uid = ap_db_owner_user_id_for_actor($ownerActorId);
+        if ($uid > 0) ap_bsky_follow_mirror_reconcile($uid);
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] follow mirror: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Mastodon API follow/unfollow (Ice Cubes, bots) of a Bluesky account.
+ * Returns handled=false when $actor is not a Bluesky ref, or is a Bridgy
+ * bsky.brid.gy actor and Bluesky is not connected (then the ActivityPub
+ * follow works). A plain Bluesky account with Bluesky not connected is
+ * handled with an error, since ActivityPub can't reach it. The write goes
+ * through ap_action_queue like the web Follow button, so it retries.
+ *
+ * @return array{handled:bool,ok?:bool,error?:string}
+ */
+function ap_bsky_masto_api_follow(int $ownerUserId, string $actor, bool $want): array
+{
+    $actor = rtrim(trim($actor), '/');
+    if ($actor === '' || !ap_bsky_is_profile_ref($actor)) return ['handled' => false];
+    $connected = $ownerUserId > 0 && is_array(ap_bsky_session_row($ownerUserId));
+    if (!$connected) {
+        if (str_starts_with($actor, 'https://bsky.brid.gy/')) return ['handled' => false];
+        return ['handled' => true, 'ok' => false, 'error' => 'Connect Bluesky in VAAK settings first'];
+    }
+    if (!function_exists('ap_action_queue_enqueue')) require_once __DIR__ . '/ap-action-queue.php';
+    $did = ap_bsky_resolve_target_did($actor, $ownerUserId);
+    $target = is_string($did) && str_starts_with($did, 'did:') ? $did : $actor;
+    $q = ap_action_queue_enqueue($ownerUserId, 'bsky', 'follow', $target, $want, ['actor' => $target, 'source' => 'masto_api']);
+    return empty($q['ok'])
+        ? ['handled' => true, 'ok' => false, 'error' => (string) ($q['error'] ?? 'Could not queue the Bluesky follow')]
+        : ['handled' => true, 'ok' => true];
 }
 
 /** Read the local PDS admin credentials without exposing them to callers. */
@@ -15871,12 +16016,95 @@ function ap_bsky_text_with_model_link(string $plainText, string $postUrl): strin
 }
 
 /**
+ * Local VAAK accounts that have a Bluesky account: lowercased actor key =>
+ * Bluesky handle. Read once per request.
+ *
+ * @return array<string,string>
+ */
+function ap_bsky_local_twin_handles(): array
+{
+    static $map = null;
+    if ($map !== null) return $map;
+    $map = [];
+    try {
+        $st = ap_db()->query(
+            "SELECT u.actor_key, u.username, s.handle FROM bsky_sessions s
+             JOIN ap_users u ON u.id = s.owner_user_id
+             WHERE u.disabled_at IS NULL AND s.handle IS NOT NULL AND s.handle <> ''"
+        );
+        foreach ($st ? $st->fetchAll() : [] as $row) {
+            $handle = strtolower(trim((string) ($row['handle'] ?? '')));
+            if ($handle === '' || !str_contains($handle, '.')) continue;
+            foreach (['actor_key', 'username'] as $col) {
+                $k = strtolower(trim((string) ($row[$col] ?? '')));
+                if ($k !== '' && !isset($map[$k])) $map[$k] = $handle;
+            }
+        }
+    } catch (Throwable $e) {
+        $map = [];
+    }
+    return $map;
+}
+
+/**
+ * Bluesky copy only: a mention of a local VAAK account (@user or
+ * @user@mkultra.monster) that has a Bluesky account becomes its Bluesky
+ * handle ("@cmdr_nova" -> "@valerie.bsky.mkultra.monster"), so it turns into
+ * a real mention there. Other mentions stay as written.
+ *
+ * @param array<string,string>|null $twins actor key => handle (tests)
+ */
+function ap_bsky_local_mentions_to_handles(string $text, ?array $twins = null): string
+{
+    if (!str_contains($text, '@')) return $text;
+    $twins ??= ap_bsky_local_twin_handles();
+    if ($twins === []) return $text;
+    $out = preg_replace_callback(
+        '/(^|[^A-Za-z0-9_@\/.])@([A-Za-z][A-Za-z0-9_]{0,29})(?:@mkultra\.monster)?(?![A-Za-z0-9_@-]|\.[A-Za-z0-9])/u',
+        static function (array $m) use ($twins): string {
+            $handle = $twins[strtolower($m[2])] ?? '';
+            return $handle !== '' ? $m[1] . '@' . $handle : $m[0];
+        },
+        $text
+    );
+    return is_string($out) ? $out : $text;
+}
+
+/**
+ * Bluesky copy of a reply: drop the leading run of @handles that name the
+ * parent post's author (Bluesky already shows who it answers, and its apps
+ * add no handle). Other handles, and any later in the text, stay.
+ *
+ * @param callable(string):?string|null $resolveDid handle => DID (tests)
+ */
+function ap_bsky_strip_leading_parent_mention(string $text, string $parentDid, ?callable $resolveDid = null): string
+{
+    if (!str_starts_with($parentDid, 'did:')) return $text;
+    $resolveDid ??= static fn (string $h): ?string => ap_bsky_resolve_handle_did($h, 0);
+    $out = $text;
+    while (preg_match('/^\s*@([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})[,:;]?(?=\s|$)/u', $out, $m)) {
+        if ($resolveDid(strtolower($m[1])) !== $parentDid) break;
+        $out = (string) substr($out, strlen($m[0]));
+    }
+    return $out === $text ? $text : ltrim($out);
+}
+
+/** DID of a reply ref's parent post author (at://did/...), or ''. */
+function ap_bsky_reply_parent_did(?array $replyRef): string
+{
+    $uri = (string) ($replyRef['parent']['uri'] ?? '');
+    return preg_match('~^at://(did:[a-z0-9]+:[A-Za-z0-9._:%-]+)/~', $uri, $m) ? $m[1] : '';
+}
+
+/**
  * Text a VAAK post carries on its Bluesky mirror: drops VAAK's empty-body
  * sentinels, the fediverse @user@host seed on replies that thread on Bluesky,
+ * a leading @handle of the parent's author, turns local @user mentions of
+ * Bluesky-linked accounts into their Bluesky handle,
  * and puts a content warning in front as "CW: ...". Shared by the first
  * mirror and by edits, so an edit lands with the same shape.
  */
-function ap_bsky_mirror_text(string $plainText, string $spoilerText, bool $threaded, bool $hasEmbed): string
+function ap_bsky_mirror_text(string $plainText, string $spoilerText, bool $threaded, bool $hasEmbed, string $parentDid = ''): string
 {
     $plainText = trim(ap_fix_utf8($plainText));
     // VAAK stores "(media)" / "(poll)" / "(quote)" as masto_statuses sentinels for
@@ -15889,6 +16117,13 @@ function ap_bsky_mirror_text(string $plainText, string $spoilerText, bool $threa
     // those handles would only show as unlinked text there.
     if ($threaded) {
         $stripped = ap_bsky_strip_leading_fedi_mentions($plainText);
+        if ($stripped !== '' || $hasEmbed) {
+            $plainText = $stripped;
+        }
+    }
+    $plainText = ap_bsky_local_mentions_to_handles($plainText);
+    if ($threaded && $parentDid !== '') {
+        $stripped = ap_bsky_strip_leading_parent_mention($plainText, $parentDid);
         if ($stripped !== '' || $hasEmbed) {
             $plainText = $stripped;
         }
@@ -16017,7 +16252,8 @@ function ap_bsky_crosspost_status_inner(
         $plainText,
         $spoilerText,
         is_array($replyRef),
-        $mediaLocalIds !== [] || $quoteRef !== null
+        $mediaLocalIds !== [] || $quoteRef !== null,
+        ap_bsky_reply_parent_did($replyRef)
     );
     // Only append quote URL as text when we could not build a native quote embed.
     if ($quoteRef === null && is_string($quoteObjectId) && $quoteObjectId !== '' && str_starts_with($quoteObjectId, 'https://')) {
@@ -16542,7 +16778,8 @@ function ap_bsky_edit_mirror(
         }
 
         $hasEmbed = is_array($record['embed'] ?? null);
-        $text = ap_bsky_mirror_text($plainText, $spoilerText, is_array($record['reply'] ?? null), $hasEmbed);
+        $text = ap_bsky_mirror_text($plainText, $spoilerText, is_array($record['reply'] ?? null), $hasEmbed,
+            ap_bsky_reply_parent_did(is_array($record['reply'] ?? null) ? $record['reply'] : null));
         if (ap_bsky_media_rows_have_model($mediaRows)) {
             $text = ap_bsky_text_with_model_link($text, $noteId);
         }
