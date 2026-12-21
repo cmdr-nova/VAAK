@@ -14483,6 +14483,275 @@ function ap_bsky_video_aspect_ratio(array $mediaRow): ?array
     return null;
 }
 
+/** Bluesky shows at most this many profile links. */
+const AP_BSKY_PROFILE_LINKS_MAX = 10;
+
+/** Kill switch: VAAK_BSKY_PROFILE_LINKS=0 leaves Bluesky profile links alone. */
+function ap_bsky_profile_links_enabled(): bool
+{
+    $v = getenv('VAAK_BSKY_PROFILE_LINKS');
+    return $v === false || trim((string) $v) !== '0';
+}
+
+/** app.bsky.actor.link records VAAK made, so it only ever removes its own. */
+function ap_bsky_profile_links_migrate(): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    try {
+        ap_db()->exec(
+            'CREATE TABLE IF NOT EXISTS bsky_profile_links (
+                bsky_uri TEXT PRIMARY KEY,
+                owner_user_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )'
+        );
+    } catch (Throwable $e) {
+        // ops may provision
+    }
+}
+
+/**
+ * The links in a VAAK profile's fields (Mastodon-style name/value rows) as
+ * Bluesky profile links, in field order: an https URL in the value (link or
+ * bare text), titled with the field's name.
+ *
+ * @param mixed $attachment actor_profile attachment rows
+ * @return list<array{url:string,title:string}>
+ */
+function ap_bsky_profile_links_from_fields($attachment): array
+{
+    $out = [];
+    $seen = [];
+    if (!is_array($attachment)) {
+        return $out;
+    }
+    foreach ($attachment as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        $value = (string) ($row['value'] ?? '');
+        $url = '';
+        if (preg_match('~href\s*=\s*["\'](https://[^"\'\s]+)["\']~i', $value, $m)) {
+            $url = html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        } else {
+            $plain = trim(html_entity_decode(strip_tags($value), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            if (preg_match('~^https://\S+$~i', $plain)) {
+                $url = $plain;
+            } elseif (preg_match('~^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:/\S*)?$~i', $plain)) {
+                // Bare "example.com/page" values, as Mastodon fields often hold.
+                $url = 'https://' . $plain;
+            }
+        }
+        $url = rtrim($url, '.,;:!?)');
+        $host = (string) (parse_url($url, PHP_URL_HOST) ?? '');
+        if ($url === '' || $host === '' || strlen($url) > 2000 || filter_var($url, FILTER_VALIDATE_URL) === false) {
+            continue;
+        }
+        if (isset($seen[$url])) {
+            continue;
+        }
+        $seen[$url] = true;
+        $title = trim(preg_replace('/\s+/u', ' ', ap_fix_utf8((string) ($row['name'] ?? ''))) ?? '');
+        if ($title !== '' && ap_bsky_grapheme_length($title) > 40) {
+            $title = function_exists('grapheme_substr')
+                ? (string) grapheme_substr($title, 0, 40)
+                : mb_substr($title, 0, 40);
+        }
+        $out[] = ['url' => $url, 'title' => $title];
+        if (count($out) >= AP_BSKY_PROFILE_LINKS_MAX) {
+            break;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Make the linked Bluesky account's app.bsky.actor.link records match the
+ * VAAK profile's link fields and return the profile's new `links` order:
+ * VAAK's links first, then links added on Bluesky itself (kept, never
+ * deleted) while there is room. Records VAAK made for links since removed
+ * from VAAK come back in `stale`, to delete once the profile no longer
+ * points at them. `links` is null when nothing should change.
+ *
+ * @param list<array{url:string,title:string}> $wanted
+ * @param mixed $currentLinks the profile record's links field now
+ * @return array{links:?list<array{uri:string,cid:string}>,stale:list<string>,error?:string}
+ */
+function ap_bsky_profile_links_sync(
+    int $ownerUserId,
+    string $pds,
+    string $did,
+    string $access,
+    array $wanted,
+    $currentLinks
+): array {
+    ap_bsky_profile_links_migrate();
+    $owned = [];
+    try {
+        $st = ap_db()->prepare('SELECT bsky_uri FROM bsky_profile_links WHERE owner_user_id = ?');
+        $st->execute([$ownerUserId]);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $u) {
+            $owned[(string) $u] = true;
+        }
+    } catch (Throwable $e) {
+        return ['links' => null, 'stale' => [], 'error' => 'Link history lookup failed'];
+    }
+    if ($wanted === [] && $owned === []) {
+        // Nothing from VAAK, now or before: leave Bluesky's own links as they are.
+        return ['links' => null, 'stale' => []];
+    }
+
+    // Every link record in the repo, by URI.
+    $records = [];
+    $cursor = null;
+    for ($page = 0; $page < 3; $page++) {
+        $q = ['repo' => $did, 'collection' => 'app.bsky.actor.link', 'limit' => 100];
+        if ($cursor !== null) {
+            $q['cursor'] = $cursor;
+        }
+        $list = ap_bsky_xrpc($pds, 'com.atproto.repo.listRecords', 'GET', $q, null, $access, 10);
+        if (empty($list['ok'])) {
+            return ['links' => null, 'stale' => [], 'error' => (string) ($list['error'] ?? 'listRecords failed')];
+        }
+        foreach ((array) ($list['json']['records'] ?? []) as $r) {
+            if (is_array($r) && is_string($r['uri'] ?? null) && is_string($r['cid'] ?? null) && is_array($r['value'] ?? null)) {
+                $records[$r['uri']] = $r;
+            }
+        }
+        $cursor = isset($list['json']['cursor']) && is_string($list['json']['cursor']) ? $list['json']['cursor'] : null;
+        if ($cursor === null) {
+            break;
+        }
+    }
+
+    $refs = [];
+    $used = [];
+    $remember = ap_db()->prepare(
+        'INSERT INTO bsky_profile_links (bsky_uri, owner_user_id, url, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (bsky_uri) DO UPDATE SET url = excluded.url'
+    );
+    foreach ($wanted as $w) {
+        $match = null;
+        // Reuse a record for the same URL, VAAK's own first.
+        foreach ([true, false] as $preferOwned) {
+            foreach ($records as $u => $r) {
+                if (!isset($used[$u]) && isset($owned[$u]) === $preferOwned
+                    && (string) ($r['value']['url'] ?? '') === $w['url']) {
+                    $match = $r;
+                    break 2;
+                }
+            }
+        }
+        if ($match !== null) {
+            $u = (string) $match['uri'];
+            $ref = ['uri' => $u, 'cid' => (string) $match['cid']];
+            $title = (string) ($match['value']['title'] ?? '');
+            if (isset($owned[$u]) && $title !== $w['title']) {
+                $value = $match['value'];
+                $value['$type'] = 'app.bsky.actor.link';
+                if ($w['title'] !== '') {
+                    $value['title'] = $w['title'];
+                } else {
+                    unset($value['title']);
+                }
+                $rkey = substr($u, strrpos($u, '/') + 1);
+                $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
+                    'repo' => $did,
+                    'collection' => 'app.bsky.actor.link',
+                    'rkey' => $rkey,
+                    'record' => $value,
+                    'swapRecord' => (string) $match['cid'],
+                ], $access, 10);
+                if (!empty($put['ok']) && is_string($put['json']['cid'] ?? null)) {
+                    $ref['cid'] = (string) $put['json']['cid'];
+                }
+            }
+            $used[$u] = true;
+            $refs[] = $ref;
+            continue;
+        }
+        $value = [
+            '$type' => 'app.bsky.actor.link',
+            'url' => $w['url'],
+            'createdAt' => gmdate('c'),
+        ];
+        if ($w['title'] !== '') {
+            $value['title'] = $w['title'];
+        }
+        $made = ap_bsky_xrpc($pds, 'com.atproto.repo.createRecord', 'POST', null, [
+            'repo' => $did,
+            'collection' => 'app.bsky.actor.link',
+            'record' => $value,
+        ], $access, 10);
+        $u = (string) ($made['json']['uri'] ?? '');
+        $c = (string) ($made['json']['cid'] ?? '');
+        if (empty($made['ok']) || $u === '' || $c === '') {
+            return ['links' => null, 'stale' => [], 'error' => (string) ($made['error'] ?? 'Could not create profile link')];
+        }
+        try {
+            $remember->execute([$u, $ownerUserId, $w['url'], gmdate('c')]);
+        } catch (Throwable $e) {
+            error_log('[ap-bsky] profile_links remember: ' . $e->getMessage());
+        }
+        $owned[$u] = true;
+        $used[$u] = true;
+        $refs[] = ['uri' => $u, 'cid' => $c];
+    }
+
+    // Links added on Bluesky itself stay, after VAAK's, while there is room.
+    if (is_array($currentLinks)) {
+        foreach ($currentLinks as $ref) {
+            $u = is_array($ref) ? (string) ($ref['uri'] ?? '') : '';
+            if ($u === '' || isset($used[$u]) || isset($owned[$u]) || !isset($records[$u])) {
+                continue;
+            }
+            if (count($refs) >= AP_BSKY_PROFILE_LINKS_MAX) {
+                break;
+            }
+            $used[$u] = true;
+            $refs[] = ['uri' => $u, 'cid' => (string) $records[$u]['cid']];
+        }
+    }
+
+    $stale = [];
+    foreach (array_keys($owned) as $u) {
+        if (!isset($used[$u])) {
+            $stale[] = (string) $u;
+        }
+    }
+    return ['links' => $refs, 'stale' => $stale];
+}
+
+/** Delete VAAK-made link records the profile no longer shows. */
+function ap_bsky_profile_links_delete_stale(int $ownerUserId, string $pds, string $did, string $access, array $stale): void
+{
+    $prefix = 'at://' . $did . '/app.bsky.actor.link/';
+    foreach ($stale as $u) {
+        $u = (string) $u;
+        if (!str_starts_with($u, $prefix)) {
+            continue;
+        }
+        $del = ap_bsky_xrpc($pds, 'com.atproto.repo.deleteRecord', 'POST', null, [
+            'repo' => $did,
+            'collection' => 'app.bsky.actor.link',
+            'rkey' => substr($u, strlen($prefix)),
+        ], $access, 10);
+        if (!empty($del['ok']) || (int) ($del['status'] ?? 0) === 404) {
+            try {
+                ap_db()->prepare('DELETE FROM bsky_profile_links WHERE bsky_uri = ? AND owner_user_id = ?')
+                    ->execute([$u, $ownerUserId]);
+            } catch (Throwable $e) {
+                // retried on the next sync
+            }
+        }
+    }
+}
+
 /**
  * Push VAAK actor_profile (name, summary, icon, banner) onto the linked Bluesky
  * app.bsky.actor.profile record. Bio truncated to 256 graphemes with a link to
@@ -14526,7 +14795,7 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
         return ['ok' => false, 'error' => 'Missing DID'];
     }
 
-    $profileUrl = 'https://mkultra.monster/users/' . rawurlencode($actorKey);
+    $profileUrl = 'https://mkultra.monster/vaak/users/' . rawurlencode($actorKey);
     $bio = ap_bsky_bio_from_vaak_summary((string) ($prof['summary'] ?? ''), $profileUrl);
     $displayName = trim((string) ($prof['name'] ?? ''));
     if (mb_strlen($displayName) > 64) {
@@ -14586,6 +14855,27 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
     if (is_array($bannerBlob)) {
         $record['banner'] = $bannerBlob;
     }
+    // Profile links: VAAK fields that hold a link become Bluesky profile links.
+    $linkSync = null;
+    if (ap_bsky_profile_links_enabled()) {
+        $linkSync = ap_bsky_profile_links_sync(
+            $ownerUserId,
+            $pds,
+            $did,
+            $access,
+            ap_bsky_profile_links_from_fields($prof['attachment'] ?? []),
+            $record['links'] ?? null
+        );
+        if (is_array($linkSync['links'] ?? null)) {
+            if ($linkSync['links'] !== []) {
+                $record['links'] = $linkSync['links'];
+            } else {
+                unset($record['links']);
+            }
+        } elseif (!empty($linkSync['error'])) {
+            error_log('[ap-bsky] profile links skipped: ' . (string) $linkSync['error']);
+        }
+    }
     // Keep pinnedPost in sync with the newest VAAK pin that has a Bluesky twin.
     // (Bluesky supports a single profile pin; VAAK allows up to 5.)
     $pinRef = ap_bsky_pinned_strong_ref_from_vaak($ownerUserId);
@@ -14617,7 +14907,14 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
     if (empty($put['ok'])) {
         return ['ok' => false, 'error' => (string) ($put['error'] ?? 'putRecord failed'), 'truncated' => !empty($bio['truncated'])];
     }
-    return ['ok' => true, 'truncated' => !empty($bio['truncated'])];
+    if (is_array($linkSync) && !empty($linkSync['stale'])) {
+        ap_bsky_profile_links_delete_stale($ownerUserId, $pds, $did, $access, $linkSync['stale']);
+    }
+    return [
+        'ok' => true,
+        'truncated' => !empty($bio['truncated']),
+        'links' => is_array($linkSync['links'] ?? null) ? count($linkSync['links']) : null,
+    ];
 }
 
 /**
@@ -15497,6 +15794,38 @@ function ap_bsky_text_with_model_link(string $plainText, string $postUrl): strin
 }
 
 /**
+ * Text a VAAK post carries on its Bluesky mirror: drops VAAK's empty-body
+ * sentinels, the fediverse @user@host seed on replies that thread on Bluesky,
+ * and puts a content warning in front as "CW: ...". Shared by the first
+ * mirror and by edits, so an edit lands with the same shape.
+ */
+function ap_bsky_mirror_text(string $plainText, string $spoilerText, bool $threaded, bool $hasEmbed): string
+{
+    $plainText = trim(ap_fix_utf8($plainText));
+    // VAAK stores "(media)" / "(poll)" / "(quote)" as masto_statuses sentinels for
+    // empty commentary — never mirror those placeholders onto Bluesky.
+    if (in_array($plainText, ['(media)', '(poll)', '(quote)'], true)) {
+        $plainText = '';
+    }
+    // A reply that threads on Bluesky does not need the fediverse @user@host
+    // seed the composer put in front: Bluesky links it by the reply ref, and
+    // those handles would only show as unlinked text there.
+    if ($threaded) {
+        $stripped = ap_bsky_strip_leading_fedi_mentions($plainText);
+        if ($stripped !== '' || $hasEmbed) {
+            $plainText = $stripped;
+        }
+    }
+    $spoilerText = trim(ap_fix_utf8($spoilerText));
+    if ($spoilerText !== '') {
+        $plainText = ($plainText !== '')
+            ? ("CW: " . $spoilerText . "\n\n" . $plainText)
+            : ('CW: ' . $spoilerText);
+    }
+    return $plainText;
+}
+
+/**
  * @param array<string,mixed> $row bsky_sessions row
  * @return array{ok:bool,skipped?:bool,error?:string,uri?:string,cid?:string,uris?:list<string>,cids?:list<string>,posts?:int,deferred?:bool}
  */
@@ -15607,27 +15936,12 @@ function ap_bsky_crosspost_status_inner(
         return ['ok' => false, 'error' => 'Missing DID'];
     }
 
-    $plainText = trim(ap_fix_utf8($plainText));
-    // VAAK stores "(media)" / "(poll)" / "(quote)" as masto_statuses sentinels for
-    // empty commentary — never mirror those placeholders onto Bluesky.
-    if (in_array($plainText, ['(media)', '(poll)', '(quote)'], true)) {
-        $plainText = '';
-    }
-    // A reply that threads on Bluesky does not need the fediverse @user@host
-    // seed the composer put in front: Bluesky links it by the reply ref, and
-    // those handles would only show as unlinked text there.
-    if (is_array($replyRef)) {
-        $stripped = ap_bsky_strip_leading_fedi_mentions($plainText);
-        if ($stripped !== '' || $mediaLocalIds !== [] || $quoteRef !== null) {
-            $plainText = $stripped;
-        }
-    }
-    $spoilerText = trim(ap_fix_utf8($spoilerText));
-    if ($spoilerText !== '') {
-        $plainText = ($plainText !== '')
-            ? ("CW: " . $spoilerText . "\n\n" . $plainText)
-            : ('CW: ' . $spoilerText);
-    }
+    $plainText = ap_bsky_mirror_text(
+        $plainText,
+        $spoilerText,
+        is_array($replyRef),
+        $mediaLocalIds !== [] || $quoteRef !== null
+    );
     // Only append quote URL as text when we could not build a native quote embed.
     if ($quoteRef === null && is_string($quoteObjectId) && $quoteObjectId !== '' && str_starts_with($quoteObjectId, 'https://')) {
         $plainText = trim($plainText . ($plainText !== '' ? "\n\n" : '') . $quoteObjectId);
@@ -15901,6 +16215,322 @@ function ap_bsky_crosspost_status_inner(
         'reply_nested' => is_array($replyRef),
         'reply_fallback' => is_string($replyFallbackLink) && $replyFallbackLink !== '',
     ];
+}
+
+/** Bluesky's AppView only accepts an edit this soon after posting (seconds). */
+const AP_BSKY_EDIT_WINDOW_SEC = 300;
+/** Leave room for the request itself: skip edits this close to the end of the window. */
+const AP_BSKY_EDIT_WINDOW_MARGIN_SEC = 15;
+/** Bluesky turns editing off for accounts younger than this (seconds). */
+const AP_BSKY_EDIT_MIN_ACCOUNT_AGE_SEC = 7 * 86400;
+
+/** Kill switch: VAAK_BSKY_EDIT_SYNC=0 keeps edits Fediverse-only again. */
+function ap_bsky_edit_sync_enabled(): bool
+{
+    $v = getenv('VAAK_BSKY_EDIT_SYNC');
+    return $v === false || trim((string) $v) !== '0';
+}
+
+/** One row per Bluesky mirror VAAK has edited: Bluesky accepts one edit per post. */
+function ap_bsky_post_edits_migrate(): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    try {
+        ap_db()->exec(
+            'CREATE TABLE IF NOT EXISTS bsky_post_edits (
+                bsky_uri TEXT PRIMARY KEY,
+                note_id TEXT NOT NULL,
+                old_cid TEXT,
+                new_cid TEXT,
+                edited_at TEXT NOT NULL
+            )'
+        );
+    } catch (Throwable $e) {
+        // ops may provision
+    }
+}
+
+/**
+ * Facet features in order, without byte offsets. Bluesky rejects an edit that
+ * adds, removes or changes a link, mention or tag, so VAAK compares these
+ * before it sends one.
+ *
+ * @param mixed $facets
+ * @return list<string>
+ */
+function ap_bsky_facet_feature_keys($facets): array
+{
+    $out = [];
+    if (!is_array($facets)) {
+        return $out;
+    }
+    foreach ($facets as $facet) {
+        if (!is_array($facet) || !is_array($facet['features'] ?? null)) {
+            continue;
+        }
+        foreach ($facet['features'] as $f) {
+            if (!is_array($f)) {
+                continue;
+            }
+            $type = (string) ($f['$type'] ?? '');
+            $val = (string) ($f['uri'] ?? $f['did'] ?? $f['tag'] ?? '');
+            $out[] = $type . '|' . $val;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Copy VAAK's current alt text onto the images or video of a Bluesky post
+ * embed. Media itself can't change on an edit, so this only runs when the
+ * embed and VAAK hold the same number of images (or one video).
+ *
+ * @param array<string,mixed> $embed
+ * @param list<array<string,mixed>> $mediaRows
+ * @return array<string,mixed>
+ */
+function ap_bsky_embed_with_alt_text(array $embed, array $mediaRows): array
+{
+    $type = (string) ($embed['$type'] ?? '');
+    if ($type === 'app.bsky.embed.recordWithMedia' && is_array($embed['media'] ?? null)) {
+        $embed['media'] = ap_bsky_embed_with_alt_text($embed['media'], $mediaRows);
+        return $embed;
+    }
+    $alts = [];
+    $videoAlt = null;
+    foreach ($mediaRows as $m) {
+        if (!is_array($m)) {
+            continue;
+        }
+        $mime = strtolower((string) ($m['mime'] ?? $m['content_type'] ?? ''));
+        $alt = (string) ($m['description'] ?? $m['alt'] ?? '');
+        if (str_starts_with($mime, 'video/')) {
+            $videoAlt ??= $alt;
+        } elseif ($mime === '' || str_starts_with($mime, 'image/')) {
+            $alts[] = $alt;
+        }
+    }
+    if ($type === 'app.bsky.embed.images' && is_array($embed['images'] ?? null)
+        && count($embed['images']) === count($alts)) {
+        foreach ($embed['images'] as $i => $img) {
+            if (is_array($img)) {
+                $embed['images'][$i]['alt'] = $alts[$i];
+            }
+        }
+    } elseif ($type === 'app.bsky.embed.video' && $videoAlt !== null) {
+        if (trim($videoAlt) !== '') {
+            $embed['alt'] = trim($videoAlt);
+        } else {
+            unset($embed['alt']);
+        }
+    }
+    return $embed;
+}
+
+/**
+ * Send a VAAK post edit to its Bluesky mirror (putRecord on the same rkey,
+ * swapRecord on the CID it replaces). Bluesky's rules: one edit per post,
+ * within 5 minutes of posting, text and alt text only, the same links,
+ * mentions and tags, accounts at least 7 days old. Anything outside those
+ * rules stays Fediverse-only, as before, and says why in `skipped`/`error`.
+ *
+ * @param list<array<string,mixed>> $mediaRows the post's media after the edit
+ * @return array{ok:bool,skipped?:bool,error?:string,uri?:string,cid?:string}
+ */
+function ap_bsky_edit_mirror(
+    int $ownerUserId,
+    string $noteId,
+    string $plainText,
+    string $spoilerText = '',
+    array $mediaRows = []
+): array {
+    $noteId = rtrim(trim($noteId), '/');
+    if (!ap_bsky_edit_sync_enabled()) {
+        return ['ok' => true, 'skipped' => true, 'error' => 'Bluesky edit sync turned off'];
+    }
+    if ($ownerUserId < 1 || $noteId === '') {
+        return ['ok' => true, 'skipped' => true, 'error' => 'No owner'];
+    }
+    $session = ap_bsky_session_row($ownerUserId);
+    if ($session === null) {
+        return ['ok' => true, 'skipped' => true, 'error' => 'Bluesky not connected'];
+    }
+    $did = ap_bsky_session_did($session);
+    if ($did === '') {
+        return ['ok' => true, 'skipped' => true, 'error' => 'Missing DID'];
+    }
+
+    // Every Bluesky post that mirrors this note. A long post was split into a
+    // thread, and an edit can't add or remove posts from it.
+    ap_bsky_post_links_migrate();
+    $uris = [];
+    try {
+        $st = ap_db()->prepare(
+            'SELECT bsky_uri FROM bsky_post_links
+             WHERE fediverse_id = ? OR fediverse_id = ? OR ap_object_id = ? OR ap_object_id = ?'
+        );
+        $st->execute([$noteId, $noteId . '/', $noteId, $noteId . '/']);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $u) {
+            $u = (string) $u;
+            if (str_starts_with($u, 'at://' . $did . '/app.bsky.feed.post/')) {
+                $uris[$u] = true;
+            }
+        }
+    } catch (Throwable $e) {
+        return ['ok' => false, 'error' => 'Mirror lookup failed'];
+    }
+    if ($uris === []) {
+        return ['ok' => true, 'skipped' => true, 'error' => 'No Bluesky mirror'];
+    }
+    if (count($uris) > 1) {
+        return ['ok' => true, 'skipped' => true, 'error' => 'Mirror is a thread of several Bluesky posts'];
+    }
+    $uri = (string) array_key_first($uris);
+    $rkey = substr($uri, strlen('at://' . $did . '/app.bsky.feed.post/'));
+    if ($rkey === '' || !preg_match('/^[A-Za-z0-9._~:-]{1,512}$/', $rkey)) {
+        return ['ok' => true, 'skipped' => true, 'error' => 'Bad mirror record key'];
+    }
+
+    ap_bsky_post_edits_migrate();
+    try {
+        $st = ap_db()->prepare('SELECT 1 FROM bsky_post_edits WHERE bsky_uri = ? LIMIT 1');
+        $st->execute([$uri]);
+        if ($st->fetchColumn()) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Bluesky allows one edit per post'];
+        }
+    } catch (Throwable $e) {
+        return ['ok' => false, 'error' => 'Edit history lookup failed'];
+    }
+
+    // A Bluesky Ask answer carries the question in its mirror text; rebuilding
+    // that here would drift from the first mirror, so it stays as posted.
+    if (!function_exists('ap_ask_answer_for_note') && is_file(__DIR__ . '/ap-asks.php')) {
+        require_once __DIR__ . '/ap-asks.php';
+    }
+    if (function_exists('ap_ask_answer_for_note') && is_array(ap_ask_answer_for_note($noteId))) {
+        return ['ok' => true, 'skipped' => true, 'error' => 'Ask answers keep their first Bluesky text'];
+    }
+
+    $isCli = (PHP_SAPI === 'cli');
+    ap_bsky_budget_begin($isCli ? AP_BSKY_CROSSPOST_BUDGET_CLI : AP_BSKY_CROSSPOST_BUDGET_WEB);
+    try {
+        $tok = ap_bsky_access_token($ownerUserId, false, 4);
+        if (empty($tok['ok'])) {
+            $tok = ap_bsky_access_token($ownerUserId, true, 4);
+        }
+        if (empty($tok['ok'])) {
+            return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'No Bluesky session')];
+        }
+        $access = (string) $tok['access'];
+        $pds = rtrim((string) ($session['pds_host'] ?? AP_BSKY_DEFAULT_PDS), '/');
+
+        $get = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
+            'repo' => $did,
+            'collection' => 'app.bsky.feed.post',
+            'rkey' => $rkey,
+        ], null, $access, 6);
+        if (empty($get['ok']) && (($get['status'] ?? 0) === 401)) {
+            $tok = ap_bsky_access_token($ownerUserId, true, 4);
+            if (!empty($tok['ok'])) {
+                $access = (string) $tok['access'];
+                $get = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
+                    'repo' => $did,
+                    'collection' => 'app.bsky.feed.post',
+                    'rkey' => $rkey,
+                ], null, $access, 6);
+            }
+        }
+        $record = $get['json']['value'] ?? null;
+        $oldCid = (string) ($get['json']['cid'] ?? '');
+        if (empty($get['ok']) || !is_array($record) || $oldCid === '') {
+            return ['ok' => false, 'error' => (string) ($get['error'] ?? 'Mirror record unavailable')];
+        }
+
+        $createdTs = strtotime((string) ($record['createdAt'] ?? ''));
+        if ($createdTs === false
+            || time() - $createdTs > AP_BSKY_EDIT_WINDOW_SEC - AP_BSKY_EDIT_WINDOW_MARGIN_SEC) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Past Bluesky\'s 5-minute edit window'];
+        }
+
+        // Accounts under 7 days old can't edit; the AppView would ignore it.
+        $prof = ap_bsky_xrpc($pds, 'app.bsky.actor.getProfile', 'GET', ['actor' => $did], null, $access, 4);
+        $joinedTs = strtotime((string) ($prof['json']['createdAt'] ?? ''));
+        if (!empty($prof['ok']) && $joinedTs !== false
+            && time() - $joinedTs < AP_BSKY_EDIT_MIN_ACCOUNT_AGE_SEC) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Bluesky account is under 7 days old'];
+        }
+
+        $hasEmbed = is_array($record['embed'] ?? null);
+        $text = ap_bsky_mirror_text($plainText, $spoilerText, is_array($record['reply'] ?? null), $hasEmbed);
+        if (ap_bsky_media_rows_have_model($mediaRows)) {
+            $text = ap_bsky_text_with_model_link($text, $noteId);
+        }
+        if ($text !== '' && function_exists('ap_collapse_duplicate_leading_mentions')) {
+            $text = ap_collapse_duplicate_leading_mentions($text);
+        }
+        if ($text === '' && !$hasEmbed) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Nothing to mirror'];
+        }
+        if (count(ap_bsky_split_thread_text($text)) > 1) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Edited text no longer fits one Bluesky post'];
+        }
+        $facets = $text !== '' ? ap_bsky_build_facets($text) : [];
+        if (ap_bsky_facet_feature_keys($facets) !== ap_bsky_facet_feature_keys($record['facets'] ?? [])) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Edit changes links, mentions or tags'];
+        }
+
+        $next = $record;
+        $next['$type'] = 'app.bsky.feed.post';
+        $next['text'] = $text;
+        if ($facets !== []) {
+            $next['facets'] = $facets;
+        } else {
+            unset($next['facets']);
+        }
+        if ($hasEmbed) {
+            $next['embed'] = ap_bsky_embed_with_alt_text($record['embed'], $mediaRows);
+        }
+        if ($next == $record) {
+            return ['ok' => true, 'skipped' => true, 'error' => 'Bluesky text unchanged'];
+        }
+
+        $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
+            'repo' => $did,
+            'collection' => 'app.bsky.feed.post',
+            'rkey' => $rkey,
+            'record' => $next,
+            'swapRecord' => $oldCid,
+        ], $access, 8);
+        if (empty($put['ok'])) {
+            return ['ok' => false, 'error' => (string) ($put['error'] ?? 'putRecord failed')];
+        }
+        $newCid = (string) ($put['json']['cid'] ?? '');
+        try {
+            ap_db()->prepare(
+                'INSERT INTO bsky_post_edits (bsky_uri, note_id, old_cid, new_cid, edited_at)
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT (bsky_uri) DO NOTHING'
+            )->execute([$uri, $noteId, $oldCid, $newCid !== '' ? $newCid : null, gmdate('c')]);
+        } catch (Throwable $e) {
+            error_log('[ap-bsky] post_edits insert: ' . $e->getMessage());
+        }
+        if ($newCid !== '') {
+            // Replies, quotes and the profile pin point at the newest CID.
+            ap_bsky_post_link_upsert($uri, $newCid, $noteId, $noteId);
+            ap_bsky_crosspost_save($noteId, $uri, $newCid, $ownerUserId);
+            try {
+                ap_db()->prepare('UPDATE bsky_posts SET bsky_cid = ? WHERE bsky_uri = ?')->execute([$newCid, $uri]);
+            } catch (Throwable $e) {
+                // the mirror may not be cached yet
+            }
+        }
+        return ['ok' => true, 'uri' => $uri, 'cid' => $newCid];
+    } finally {
+        ap_bsky_budget_clear();
+    }
 }
 
 /**
