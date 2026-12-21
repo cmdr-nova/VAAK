@@ -10,9 +10,15 @@ if (!is_dir($processing)) mkdir($processing, 0750, true);
 $lock = fopen($stateDir . '/worker.lock', 'c');
 if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) exit(0);
 $files = array_merge(glob($processing . '/*.jsonl') ?: [], glob($incoming . '/*.jsonl') ?: []);
+// Jetstream only carries followed and own accounts. Once a minute the same
+// run asks AppView about cached posts by everyone else (ap_bsky_gone_sweep).
+// VAAK_BSKY_GONE_SWEEP=0 turns that off.
+$sweepStamp = $stateDir . '/gone-sweep.stamp';
+$sweepAge = is_file($sweepStamp) ? time() - (int) @filemtime($sweepStamp) : PHP_INT_MAX;
+$sweepDue = getenv('VAAK_BSKY_GONE_SWEEP') !== '0' && ($sweepAge < 0 || $sweepAge >= 60);
 // The timer fires every 5 seconds. Most runs find nothing, so check the spool
 // before compiling the Bluesky libraries (about 0.1 s of CPU per run).
-if ($files === []) { flock($lock, LOCK_UN); fclose($lock); exit(0); }
+if ($files === [] && !$sweepDue) { flock($lock, LOCK_UN); fclose($lock); exit(0); }
 if (!defined('AP_INBOX_LIB_ONLY')) define('AP_INBOX_LIB_ONLY', true);
 require_once __DIR__ . '/ap-db.php';
 require_once __DIR__ . '/ap-auth.php';
@@ -46,6 +52,17 @@ foreach ($files as $file) {
     }
     fclose($fh);
     unlink($active);
+}
+if ($sweepDue) {
+    @touch($sweepStamp);
+    try {
+        $sweep = ap_bsky_gone_sweep();
+        if ($sweep['checked'] > 0 || $sweep['failed'] > 0) {
+            fwrite(STDOUT, sprintf("gone-sweep checked=%d removed=%d failed=%d\n", $sweep['checked'], $sweep['removed'], $sweep['failed']));
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky-jetstream-worker] gone sweep: ' . $e->getMessage());
+    }
 }
 flock($lock, LOCK_UN); fclose($lock);
 fwrite(STDOUT, sprintf("jetstream processed=%d ignored=%d failed=%d\n", $done, $ignored, $failed));
