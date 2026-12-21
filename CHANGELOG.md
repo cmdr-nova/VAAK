@@ -12,6 +12,16 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.148.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.148.0) - 2026-12-21
+
+### ✨ Features
+* Blocks and mutes take the account off open timelines at once by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/593
+* Bluesky deletes: drop deleted posts from cached timelines, sweep unfollowed authors by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/594
+* Send post edits and profile links to Bluesky by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/596
+* Busier Home: a third discovery posts, plus resend Follow to silent follows by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/595
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.147.0...v0.148.0
+
 ## [0.147.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.147.0) - 2026-12-21
 
 ### ✨ Features
