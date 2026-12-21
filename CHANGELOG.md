@@ -12,6 +12,17 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.149.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.149.0) - 2026-12-21
+
+### ✨ Features
+* Pin the first segment of split posts on Bluesky by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/598
+* Carry follows to Bluesky for every account, fix Bluesky handles in replies by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/599
+### 🧹 Maintenance
+* ci: mirror main to the Tangled copy of VAAK by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/597
+* ci: retry Tangled mirror instead of failing silently by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/600
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.148.0...v0.149.0
+
 ## [0.148.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.148.0) - 2026-12-21
 
 ### ✨ Features
