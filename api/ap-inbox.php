@@ -9450,7 +9450,9 @@ function ap_update_local_status(
     // alt text only. Outside that window the edit stays Fediverse-only.
     $bskyEdit = null;
     try {
-        if (!function_exists('ap_bsky_edit_mirror')) {
+        // Load ap-bsky.php only when none of it is loaded yet; test harnesses
+        // load single functions from it and must not get the whole file.
+        if (!function_exists('ap_bsky_edit_mirror') && !function_exists('ap_bsky_tab_enabled')) {
             require_once __DIR__ . '/ap-bsky.php';
         }
         $bskyOwnerId = function_exists('ap_db_owner_user_id_for_actor')
