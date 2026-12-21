@@ -10,6 +10,8 @@ declare(strict_types=1);
  *   2. fediverse accounts you follow or that follow you (@user@host);
  *   3. Bluesky, when you have a Bluesky account connected: Bluesky's own
  *      typeahead through your session, people you follow first (@handle);
+ *      a VAAK account's own connected Bluesky account folds into its VAAK
+ *      row (one person, one row; the mirror turns @user into the handle);
  *   4. any other fediverse account this server has seen (username prefix).
  * Blocks and mutes (VAAK and Bluesky) are left out. Nostr is not offered:
  * nobody types an npub.
@@ -84,7 +86,7 @@ function ap_mention_suggest(int $ownerUserId, string $ownerActorId, string $q): 
     if ($parts === null || $ownerUserId < 1) {
         return [];
     }
-    $cacheKey = 'vaak:mention_suggest:v1:' . $ownerUserId . ':' . hash('sha256', $parts['raw']);
+    $cacheKey = 'vaak:mention_suggest:v2:' . $ownerUserId . ':' . hash('sha256', $parts['raw']);
     $redis = function_exists('ap_redis_client') ? ap_redis_client('cache') : null;
     if ($redis) {
         try {
@@ -149,6 +151,38 @@ function ap_mention_suggest_collect(int $ownerUserId, string $ownerActorId, arra
         $wantLocal = $parts['host'] === '' || in_array($parts['host'], $localHosts, true)
             || array_filter($localHosts, static fn($h) => str_starts_with($h, $parts['host'])) !== [];
 
+        // VAAK accounts with a connected Bluesky account, by DID and handle,
+        // so their Bluesky hit becomes the VAAK row (small table).
+        $twins = ap_mention_suggest_local_twins($ownerUserId);
+        $twinFor = static function (array $r) use ($twins): array {
+            $id = (int) ($r['id'] ?? 0);
+            foreach ($twins as $t) {
+                if ((int) $t['id'] === $id) {
+                    return $t;
+                }
+            }
+            return [];
+        };
+        $localRow = static function (array $r) use ($twinFor): ?array {
+            $username = (string) ($r['username'] ?? '');
+            if ($username === '' || !preg_match('/^[A-Za-z0-9_]+$/', $username)) {
+                return null;
+            }
+            $avatar = function_exists('ap_local_avatar_url')
+                ? ap_local_avatar_url($r['icon_url'] ?? null)
+                : ap_mention_suggest_https($r['icon_url'] ?? null);
+            $twin = $twinFor($r);
+            return [
+                'network' => 'local',
+                'insert' => '@' . $username,
+                'handle' => '@' . $username,
+                'name' => (string) ($r['name'] ?? '') !== '' ? (string) $r['name'] : $username,
+                'avatar' => ap_mention_suggest_https($avatar),
+                'following' => false,
+                'bsky_handle' => (string) ($twin['handle'] ?? '') !== '' ? '@' . $twin['handle'] : '',
+            ];
+        };
+
         // 1. Local accounts.
         if ($wantLocal) {
             try {
@@ -161,21 +195,10 @@ function ap_mention_suggest_collect(int $ownerUserId, string $ownerActorId, arra
                 );
                 $st->execute([$ownerUserId, $userPre, $nameHas, $userPre, $limit]);
                 foreach ($st->fetchAll() as $r) {
-                    $username = (string) ($r['username'] ?? '');
-                    if ($username === '' || !preg_match('/^[A-Za-z0-9_]+$/', $username)) {
-                        continue;
+                    $row = $localRow($r);
+                    if ($row !== null) {
+                        $add($row);
                     }
-                    $avatar = function_exists('ap_local_avatar_url')
-                        ? ap_local_avatar_url($r['icon_url'] ?? null)
-                        : ap_mention_suggest_https($r['icon_url'] ?? null);
-                    $add([
-                        'network' => 'local',
-                        'insert' => '@' . $username,
-                        'handle' => '@' . $username,
-                        'name' => (string) ($r['name'] ?? '') !== '' ? (string) $r['name'] : $username,
-                        'avatar' => ap_mention_suggest_https($avatar),
-                        'following' => false,
-                    ]);
                 }
             } catch (Throwable $e) {
                 // keep going with the other sources
@@ -253,7 +276,18 @@ function ap_mention_suggest_collect(int $ownerUserId, string $ownerActorId, arra
         // 3. Bluesky.
         if ($hasBsky && count($out) < $limit && $parts['host'] === '') {
             foreach (ap_mention_suggest_bluesky($ownerUserId, $parts['user'], $limit) as $row) {
-                $add($row);
+                $twin = null;
+                foreach ($twins as $t) {
+                    if ($t['did'] === ($row['did'] ?? '') || '@' . $t['handle'] === $row['insert']) {
+                        $twin = $t;
+                        break;
+                    }
+                }
+                if ($twin === null) {
+                    $add($row);
+                } elseif ((int) $twin['id'] !== $ownerUserId && ($local = $localRow($twin)) !== null) {
+                    $add($local);
+                }
             }
         }
 
@@ -295,7 +329,48 @@ function ap_mention_suggest_collect(int $ownerUserId, string $ownerActorId, arra
     // the rest (usort is stable, so each source keeps its own order).
     usort($out, static fn(array $a, array $b): int
         => ap_mention_suggest_rank($a) <=> ap_mention_suggest_rank($b));
-    return array_slice($out, 0, $limit);
+    $out = array_slice($out, 0, $limit);
+    foreach ($out as &$row) {
+        unset($row['did']);
+    }
+    unset($row);
+    return $out;
+}
+
+/**
+ * Active VAAK accounts that have a Bluesky account connected.
+ *
+ * @return list<array{id:int,username:string,name:string,icon_url:?string,handle:string,did:string}>
+ */
+function ap_mention_suggest_local_twins(int $ownerUserId): array
+{
+    try {
+        $st = ap_db()->query(
+            "SELECT u.id, u.username, p.name, p.icon_url, s.handle, s.did
+             FROM bsky_sessions s JOIN ap_users u ON u.id = s.owner_user_id
+             LEFT JOIN actor_profile p ON p.actor_key = u.actor_key
+             WHERE u.disabled_at IS NULL"
+        );
+        $out = [];
+        foreach ($st ? $st->fetchAll() : [] as $r) {
+            $handle = strtolower(trim((string) ($r['handle'] ?? '')));
+            $did = trim((string) ($r['did'] ?? ''));
+            if ($handle === '' && $did === '') {
+                continue;
+            }
+            $out[] = [
+                'id' => (int) $r['id'],
+                'username' => (string) ($r['username'] ?? ''),
+                'name' => (string) ($r['name'] ?? ''),
+                'icon_url' => $r['icon_url'] ?? null,
+                'handle' => $handle,
+                'did' => $did,
+            ];
+        }
+        return $out;
+    } catch (Throwable $e) {
+        return [];
+    }
 }
 
 function ap_mention_suggest_rank(array $row): int
@@ -379,6 +454,7 @@ function ap_mention_suggest_bluesky(int $ownerUserId, string $term, int $limit):
         }
         $name = trim((string) ($a['displayName'] ?? ''));
         $rows[] = [
+            'did' => $did,
             'network' => 'bsky',
             'insert' => '@' . $handle,
             'handle' => '@' . $handle,

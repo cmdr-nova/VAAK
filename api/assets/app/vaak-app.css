@@ -3795,3 +3795,4 @@
       color: var(--primary); font-weight: 700; font-size: .8rem; background: var(--primary-dim);
     }
     .mention-chip__av.mention-av-letter { font-size: .62rem; }
+    .mention-chip .mention-chip__net--bsky { color: #5aa9ff; }

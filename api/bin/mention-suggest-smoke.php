@@ -52,6 +52,8 @@ function ap_bsky_xrpc(string $base, string $nsid, string $method = 'GET', ?array
         ['did' => 'did:plc:listed', 'handle' => 'alilist.bsky.social', 'viewer' => []],
         ['did' => 'did:plc:self', 'handle' => 'me.bsky.social', 'viewer' => []],
         ['did' => 'did:plc:bad', 'handle' => 'handle.invalid', 'viewer' => []],
+        ['did' => 'did:plc:alicetwin', 'handle' => 'alitwin.bsky.mkultra.monster', 'displayName' => 'Alice Twin', 'viewer' => ['following' => 'at://t']],
+        ['did' => 'did:plc:zed', 'handle' => 'alized.bsky.social', 'displayName' => 'Zed on Bluesky', 'viewer' => []],
         ['did' => 'did:plc:js', 'handle' => 'alijs.bsky.social', 'avatar' => 'javascript:alert(1)', 'viewer' => []],
     ]]];
 }
@@ -74,12 +76,16 @@ CREATE TABLE actor_profile(actor_key TEXT PRIMARY KEY, name TEXT, icon_url TEXT)
 CREATE TABLE remote_actors(actor_id TEXT PRIMARY KEY, username TEXT, display_name TEXT, host TEXT, updated_at TEXT);
 CREATE TABLE following(owner_actor_id TEXT, actor_id TEXT, followed_at TEXT, host TEXT);
 CREATE TABLE followers(owner_actor_id TEXT, actor_id TEXT, followed_at TEXT, host TEXT, username TEXT);
-CREATE TABLE bsky_hide_dids(owner_user_id INTEGER, did TEXT, reason TEXT);");
+CREATE TABLE bsky_hide_dids(owner_user_id INTEGER, did TEXT, reason TEXT);
+CREATE TABLE bsky_sessions(owner_user_id INTEGER PRIMARY KEY, handle TEXT, did TEXT);");
 $me = 'https://mkultra.monster/users/cmdr_nova';
 $db->exec("INSERT INTO ap_users VALUES
  (1,'cmdr_nova','cmdr_nova','$me',NULL),
  (2,'alice_local','alice_local','https://mkultra.monster/users/alice_local',NULL),
- (3,'gone','alias_gone','https://mkultra.monster/users/gone','2026-01-01');
+ (3,'gone','alias_gone','https://mkultra.monster/users/gone','2026-01-01'),
+ (4,'zed','zed','https://mkultra.monster/users/zed',NULL);
+INSERT INTO bsky_sessions VALUES (1,'me.bsky.social','did:plc:self'),
+ (2,'alitwin.bsky.mkultra.monster','did:plc:alicetwin'), (4,'old-zed.bsky.social','did:plc:zed');
 INSERT INTO actor_profile VALUES ('alice_local','Alice Here',NULL);
 INSERT INTO remote_actors VALUES
  ('https://mastodon.example/users/alix','alix','Alix','mastodon.example','2026-12-01'),
@@ -109,6 +115,11 @@ $rows = ap_mention_suggest(1, $me, 'ali');
 $inserts = array_column($rows, 'insert');
 ms_check(count($rows) <= AP_MENTION_SUGGEST_LIMIT, 'limit kept');
 ms_check($inserts[0] === '@alice_local' && $rows[0]['network'] === 'local' && $rows[0]['name'] === 'Alice Here', 'local first, as bare @user');
+ms_check($rows[0]['bsky_handle'] === '@alitwin.bsky.mkultra.monster', 'local row carries its Bluesky handle');
+ms_check(!in_array('@alitwin.bsky.mkultra.monster', $inserts, true), 'Bluesky twin folded into the VAAK row');
+ms_check(in_array('@zed', $inserts, true) && !in_array('@alized.bsky.social', $inserts, true)
+    && array_column($rows, null, 'insert')['@zed']['bsky_handle'] === '@old-zed.bsky.social', 'Bluesky-only hit on a twin (matched by DID) shows as the VAAK account');
+ms_check(!array_key_exists('did', $rows[3]), 'internal did key not sent');
 ms_check(!in_array('@cmdr_nova', $inserts, true) && !in_array('@alias_gone', $inserts, true), 'self and disabled left out');
 ms_check(in_array('@alix@mastodon.example', $inserts, true), 'followed fediverse account as @user@host');
 ms_check(in_array('@alison.bsky.social', $inserts, true), 'followed Bluesky account as @handle');
