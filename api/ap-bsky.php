@@ -14918,7 +14918,109 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
 }
 
 /**
- * Newest VAAK pin that has a Bluesky crosspost map → strongRef for profile.pinnedPost.
+ * Strong ref for the FIRST Bluesky segment of a VAAK note's mirror.
+ *
+ * Long posts split into a self-thread on Bluesky. bsky_crossposts keeps the
+ * *tip* (last chunk, so replies nest under it), which is the wrong post to pin:
+ * it is often just the trailing hashtags. Pins, and anything else that should
+ * point at "the post", use the root segment. Order: Note.blueskyUri (always
+ * segment 0), the tip's reply root when that root belongs to the same note,
+ * bsky_post_links (prefers root), then the tip map for single-segment mirrors.
+ *
+ * @return array{uri:string,cid:string}|null
+ */
+function ap_bsky_mirror_root_strong_ref(string $noteId, int $ownerUserId): ?array
+{
+    $noteId = rtrim(trim($noteId), '/');
+    if ($noteId === '') {
+        return null;
+    }
+    $finish = static function (string $uri, string $cid) use ($ownerUserId): ?array {
+        $uri = trim($uri);
+        if (!str_starts_with($uri, 'at://')) {
+            return null;
+        }
+        if ($cid !== '') {
+            return ['uri' => $uri, 'cid' => $cid];
+        }
+        return function_exists('ap_bsky_resolve_strong_ref') ? ap_bsky_resolve_strong_ref($uri, $ownerUserId) : null;
+    };
+    ap_bsky_crossposts_migrate();
+    ap_bsky_post_links_migrate();
+    $sameNote = static function (string $uri) use ($noteId): bool {
+        try {
+            $st = ap_db()->prepare(
+                'SELECT 1 FROM bsky_post_links WHERE bsky_uri = ? AND (fediverse_id IN (?, ?) OR ap_object_id IN (?, ?))
+                 UNION ALL
+                 SELECT 1 FROM bsky_crossposts WHERE bsky_uri = ? AND note_id IN (?, ?)
+                 LIMIT 1'
+            );
+            $st->execute([$uri, $noteId, $noteId . '/', $noteId, $noteId . '/', $uri, $noteId, $noteId . '/']);
+            return (bool) $st->fetchColumn();
+        } catch (Throwable $e) {
+            return false;
+        }
+    };
+
+    // 1) Note.blueskyUri / blueskyCid: written from the publish result's first segment.
+    try {
+        $st = ap_db()->prepare('SELECT raw_create_json FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1');
+        $st->execute([$noteId, $noteId . '/']);
+        $raw = $st->fetchColumn();
+        $j = is_string($raw) ? json_decode($raw, true) : null;
+        $obj = is_array($j) ? ($j['object'] ?? $j) : null;
+        if (is_array($obj) && is_string($obj['blueskyUri'] ?? null) && str_starts_with($obj['blueskyUri'], 'at://')) {
+            $ref = $finish((string) $obj['blueskyUri'], is_string($obj['blueskyCid'] ?? null) ? (string) $obj['blueskyCid'] : '');
+            if ($ref !== null) {
+                return $ref;
+            }
+        }
+    } catch (Throwable $e) {
+        // fall through
+    }
+
+    $map = function_exists('ap_bsky_crosspost_by_note_id') ? ap_bsky_crosspost_by_note_id($noteId) : null;
+    $tipUri = is_array($map) ? trim((string) ($map['bsky_uri'] ?? '')) : '';
+    $tipCid = is_array($map) ? trim((string) ($map['bsky_cid'] ?? '')) : '';
+
+    // 2) Tip is a split tail: its thread root is segment 0 when that root is the same note.
+    if ($tipUri !== '') {
+        try {
+            $st = ap_db()->prepare('SELECT reply_root FROM bsky_posts WHERE bsky_uri = ? LIMIT 1');
+            $st->execute([$tipUri]);
+            $rootUri = trim((string) ($st->fetchColumn() ?: ''));
+        } catch (Throwable $e) {
+            $rootUri = '';
+        }
+        if ($rootUri !== '' && $rootUri !== $tipUri && $sameNote($rootUri)) {
+            $ref = $finish($rootUri, '');
+            if ($ref !== null) {
+                return $ref;
+            }
+        }
+    }
+
+    // 3) Segment index (prefers the thread root when bsky_posts knows it).
+    if (function_exists('ap_bsky_post_link_by_fedi')) {
+        $link = ap_bsky_post_link_by_fedi($noteId);
+        if (is_array($link) && !empty($link['bsky_uri'])) {
+            $ref = $finish((string) $link['bsky_uri'], (string) ($link['bsky_cid'] ?? ''));
+            if ($ref !== null) {
+                return $ref;
+            }
+        }
+    }
+
+    // 4) Single-segment mirror: the tip is the post.
+    if ($tipUri !== '') {
+        return $finish($tipUri, $tipCid);
+    }
+    return null;
+}
+
+/**
+ * Newest VAAK pin of this owner that has a Bluesky mirror → strongRef for
+ * profile.pinnedPost (always the first segment of a split mirror).
  *
  * @return array{uri:string,cid:string}|null
  */
@@ -14927,8 +15029,14 @@ function ap_bsky_pinned_strong_ref_from_vaak(int $ownerUserId): ?array
     if ($ownerUserId < 1 || !function_exists('ap_masto_pinned_statuses')) {
         return null;
     }
+    // Scope to this owner: without an actor key the list is the default owner's.
+    $actorId = function_exists('ap_db_owner_actor_id_for_user_id') ? ap_db_owner_actor_id_for_user_id($ownerUserId) : '';
+    $actorKey = $actorId !== '' ? (string) basename(rtrim($actorId, '/')) : '';
+    if ($actorKey === '') {
+        return null;
+    }
     try {
-        $pins = ap_masto_pinned_statuses(5);
+        $pins = ap_masto_pinned_statuses(5, $actorKey);
     } catch (Throwable $e) {
         return null;
     }
@@ -14937,43 +15045,13 @@ function ap_bsky_pinned_strong_ref_from_vaak(int $ownerUserId): ?array
             continue;
         }
         $noteId = rtrim((string) ($prow['note_id'] ?? ''), '/');
-        if ($noteId === '' || !function_exists('ap_bsky_crosspost_by_note_id')) {
+        if ($noteId === '') {
             continue;
         }
-        $map = ap_bsky_crosspost_by_note_id($noteId);
-        if (!is_array($map) || empty($map['bsky_uri'])) {
-            // Tip map may be last segment; also try post_links by fedi id.
-            if (function_exists('ap_bsky_post_link_by_fedi')) {
-                $link = ap_bsky_post_link_by_fedi($noteId);
-                if (is_array($link) && !empty($link['bsky_uri'])) {
-                    $uri = (string) $link['bsky_uri'];
-                    $cid = (string) ($link['bsky_cid'] ?? '');
-                    if ($uri !== '' && $cid !== '') {
-                        return ['uri' => $uri, 'cid' => $cid];
-                    }
-                    if ($uri !== '') {
-                        $resolved = ap_bsky_resolve_strong_ref($uri, $ownerUserId);
-                        if ($resolved !== null) {
-                            return $resolved;
-                        }
-                    }
-                }
-            }
-            continue;
+        $ref = ap_bsky_mirror_root_strong_ref($noteId, $ownerUserId);
+        if ($ref !== null) {
+            return $ref;
         }
-        $uri = (string) $map['bsky_uri'];
-        $cid = (string) ($map['bsky_cid'] ?? '');
-        if ($uri === '') {
-            continue;
-        }
-        if ($cid === '') {
-            $resolved = ap_bsky_resolve_strong_ref($uri, $ownerUserId);
-            if ($resolved !== null) {
-                return $resolved;
-            }
-            continue;
-        }
-        return ['uri' => $uri, 'cid' => $cid];
     }
     return null;
 }
@@ -15101,11 +15179,10 @@ function ap_bsky_maybe_sync_pin_after_crosspost(int $ownerUserId, string $noteId
         if (!ap_masto_status_is_pinned($localId, $ownerUserId)) {
             return;
         }
-        // Twin for this note — if Bluesky already has it pinned, stop (no retry churn).
-        $map = function_exists('ap_bsky_crosspost_by_note_id')
-            ? ap_bsky_crosspost_by_note_id($noteId)
-            : null;
-        $wantUri = is_array($map) ? rtrim((string) ($map['bsky_uri'] ?? ''), '/') : '';
+        // Twin for this note (first segment of a split mirror) — if Bluesky
+        // already has it pinned, stop (no retry churn).
+        $want = ap_bsky_mirror_root_strong_ref($noteId, $ownerUserId);
+        $wantUri = is_array($want) ? rtrim((string) ($want['uri'] ?? ''), '/') : '';
         if ($wantUri !== '') {
             $have = ap_bsky_get_profile_pinned_post($ownerUserId);
             $haveUri = is_array($have) ? rtrim((string) ($have['uri'] ?? ''), '/') : '';
