@@ -11,6 +11,7 @@ declare(strict_types=1);
 require __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-mastodon.php', [
     'ap_masto_timeline_cache_try',
+    'ap_masto_timeline_body_drop_deleted_bsky',
     'ap_masto_timeline_cache_key',
     'ap_masto_timeline_cache_dir',
     'ap_masto_timeline_page_cache_secs',
@@ -96,7 +97,7 @@ $code = 'return ap_masto_timeline_cache_try("/api/v1/timelines/home", 40, null, 
 $runTry = static function (array $entry) use ($code, $headKey): string {
     // cache_try exits after answering: run it in a child PHP process.
     $script = '<?php ob_start(); require ' . var_export(__DIR__ . '/migration-reference-functions.php', true) . ';'
-        . 'reference_load(' . var_export(dirname(__DIR__) . '/ap-mastodon.php', true) . ', ["ap_masto_timeline_cache_try","ap_masto_timeline_cache_key","ap_masto_timeline_cache_dir"]);'
+        . 'reference_load(' . var_export(dirname(__DIR__) . '/ap-mastodon.php', true) . ', ["ap_masto_timeline_cache_try","ap_masto_timeline_body_drop_deleted_bsky","ap_masto_timeline_cache_key","ap_masto_timeline_cache_dir"]);'
         . 'function ap_db_masto_owner_user_id(): int { return 1; }'
         . 'function ap_masto_home_algorithm_enabled(int $o): bool { return false; }'
         . '$GLOBALS["e"] = ' . var_export([$headKey => $entry], true) . ';'

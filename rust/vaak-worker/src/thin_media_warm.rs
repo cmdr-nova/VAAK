@@ -233,6 +233,10 @@ async fn upsert_from_appview(
     let owner_opt = if owner > 0 { Some(owner) } else { None };
 
     let db = crate::db::connect(&cfg.database_url).await?;
+    // The author deleted it while this warm job was queued.
+    if crate::bsky_gone::is_gone(&db, uri).await {
+        return Ok(false);
+    }
     let n = db
         .execute(
             "INSERT INTO bsky_posts (

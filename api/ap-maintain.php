@@ -520,6 +520,7 @@ try {
                 $stats['bsky_posts_deleted'] = (int) ($bskyPrune['posts'] ?? 0);
                 $stats['bsky_post_links_deleted'] = (int) ($bskyPrune['links'] ?? 0);
                 $stats['bsky_post_observations_deleted'] = (int) ($bskyPrune['observations'] ?? 0);
+                $stats['bsky_post_gone_deleted'] = (int) ($bskyPrune['gone'] ?? 0);
                 if ($stats['bsky_posts_deleted'] > 0 || $stats['bsky_post_links_deleted'] > 0
                     || $stats['bsky_post_observations_deleted'] > 0) {
                     $log(

@@ -46,6 +46,7 @@ php_tests=(
   api/bin/bsky-muted-words-smoke.php
   api/bin/bsky-follow-sync-viewer-targets-smoke.php
   api/bin/bsky-author-reconcile-batch-smoke.php
+  api/bin/bsky-deleted-posts-smoke.php
   api/bin/suggestions-stale-refresh-smoke.php
   api/bin/session-early-release-smoke.php
   api/bin/settings-native-prefetch-smoke.php

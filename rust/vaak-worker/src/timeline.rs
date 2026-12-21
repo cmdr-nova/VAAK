@@ -338,6 +338,10 @@ pub async fn view_hydrate(
         }
         let _ = crate::wafrn_crosspost::filter_statuses(&moderation_db, &mut report.items).await;
         let _ = crate::wafrn_crosspost::filter_bridgy_twins(&moderation_db, &mut report.items).await;
+        // A Bluesky post deleted after this envelope was cached.
+        if let Err(e) = crate::bsky_gone::drop_deleted(&moderation_db, &mut report.items).await {
+            tracing::warn!(error = %format!("{e:#}"), "deleted Bluesky filter skipped");
+        }
         report.filtered = report.items.len() != before;
         report.n = report.items.len();
     }

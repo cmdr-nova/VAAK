@@ -3689,6 +3689,12 @@ function ap_bsky_index_feed_post_links(array $post): void
 
 /** Max plain text stored for a cached Bluesky post (mirrors events.summary cap). */
 const AP_BSKY_POST_TEXT_MAX = 4000;
+/** Ages (seconds) at which the delete sweep re-asks AppView about a post. */
+const AP_BSKY_GONE_CHECK_POINTS = [300, 1800, 10800, 43200, 129600];
+/** Posts older than this are no longer swept (48 h). */
+const AP_BSKY_GONE_SWEEP_WINDOW = 172800;
+/** Posts asked about per sweep (getPosts takes 25 URIs per call). */
+const AP_BSKY_GONE_SWEEP_BATCH = 100;
 
 function ap_bsky_posts_migrate(?PDO $db = null): void
 {
@@ -3803,9 +3809,118 @@ SQL);
             $db->exec('CREATE INDEX IF NOT EXISTS idx_bsky_posts_reply_root ON bsky_posts (reply_root)');
         }
         ap_bsky_post_observations_migrate($db);
+        ap_bsky_post_gone_migrate($db);
     } catch (Throwable $e) {
         // ops may provision
     }
+}
+
+/**
+ * Remembered Bluesky deletes and the delete-check state for posts by
+ * accounts no VAAK user follows.
+ *
+ * bsky_post_gone keeps every URI a Jetstream delete commit named. Record
+ * keys are never reused, so a remembered URI can never be a live post
+ * again; without it, an AppView or author-feed read that raced the delete
+ * wrote the post back and nothing ever removed it a second time.
+ *
+ * bsky_post_gone_checks holds when the delete sweep last asked AppView
+ * about a post Jetstream does not cover (see ap_bsky_gone_sweep).
+ */
+function ap_bsky_post_gone_migrate(?PDO $db = null): void
+{
+    static $doneByConnection = [];
+    $db ??= ap_db();
+    $connectionKey = spl_object_id($db);
+    if (isset($doneByConnection[$connectionKey])) {
+        return;
+    }
+    $doneByConnection[$connectionKey] = true;
+    try {
+        $driver = function_exists('ap_db_driver') ? ap_db_driver($db) : 'sqlite';
+        $ready = $driver === 'pgsql'
+            && function_exists('ap_schema_has_table')
+            && ap_schema_has_table($db, 'bsky_post_gone')
+            && ap_schema_has_table($db, 'bsky_post_gone_checks');
+        if ($ready) {
+            return;
+        }
+        $db->exec('CREATE TABLE IF NOT EXISTS bsky_post_gone (
+            bsky_uri TEXT PRIMARY KEY,
+            deleted_at TEXT NOT NULL
+        )');
+        $db->exec('CREATE INDEX IF NOT EXISTS idx_bsky_post_gone_deleted ON bsky_post_gone (deleted_at)');
+        $db->exec('CREATE TABLE IF NOT EXISTS bsky_post_gone_checks (
+            bsky_uri TEXT PRIMARY KEY,
+            checked_at TEXT NOT NULL
+        )');
+        $db->exec('CREATE INDEX IF NOT EXISTS idx_bsky_post_gone_checks_at ON bsky_post_gone_checks (checked_at)');
+        if ($driver === 'pgsql' && function_exists('ap_schema_remember_table')) {
+            ap_schema_remember_table($db, 'bsky_post_gone');
+            ap_schema_remember_table($db, 'bsky_post_gone_checks');
+            if (function_exists('ap_schema_remember_index')) {
+                ap_schema_remember_index($db, 'idx_bsky_post_gone_deleted');
+                ap_schema_remember_index($db, 'idx_bsky_post_gone_checks_at');
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] post gone migration failed: ' . $e->getMessage());
+    }
+}
+
+/** Remember a Bluesky post its author deleted (Jetstream delete commit). */
+function ap_bsky_post_gone_remember(string $uri): void
+{
+    $uri = trim($uri);
+    if (!str_starts_with($uri, 'at://') || !str_contains($uri, '/app.bsky.feed.post/')) {
+        return;
+    }
+    try {
+        ap_bsky_post_gone_migrate();
+        ap_db()->prepare('INSERT INTO bsky_post_gone (bsky_uri, deleted_at) VALUES (?, ?) ON CONFLICT (bsky_uri) DO NOTHING')
+            ->execute([$uri, gmdate('c')]);
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] post gone remember: ' . $e->getMessage());
+    }
+}
+
+/** True when a Jetstream delete already named this post. */
+function ap_bsky_post_is_gone(string $uri): bool
+{
+    $uri = trim($uri);
+    if (!str_starts_with($uri, 'at://')) {
+        return false;
+    }
+    try {
+        ap_bsky_post_gone_migrate();
+        $st = ap_db()->prepare('SELECT 1 FROM bsky_post_gone WHERE bsky_uri = ? LIMIT 1');
+        $st->execute([$uri]);
+        return (bool) $st->fetchColumn();
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+/**
+ * True when a delete check for a post published at $published is due: the
+ * newest check point it has passed came after its last check.
+ */
+function ap_bsky_gone_check_due(int $published, ?int $checkedAt, int $now): bool
+{
+    $age = $now - $published;
+    if ($age < 0 || $age > AP_BSKY_GONE_SWEEP_WINDOW) {
+        return false;
+    }
+    $due = null;
+    foreach (AP_BSKY_GONE_CHECK_POINTS as $point) {
+        if ($age >= $point) {
+            $due = $point;
+        }
+    }
+    if ($due === null) {
+        return false;
+    }
+    return $checkedAt === null || $checkedAt < $published + $due;
 }
 
 /**
@@ -4252,7 +4367,7 @@ function ap_bsky_jetstream_ingest_event(array $event): array
         ap_notification_dismiss_follow_object($uri);
     }
     if ($action === 'delete' && ($collection === 'app.bsky.feed.post' || $collection === 'app.bsky.feed.repost')) {
-        ap_bsky_tombstone_uri($uri);
+        ap_bsky_tombstone_uri($uri, null, $collection === 'app.bsky.feed.post');
         try {
             ap_db()->prepare('DELETE FROM bsky_post_observations WHERE bsky_uri = ?')->execute([$uri]);
         } catch (Throwable $e) { /* optional relation cleanup */ }
@@ -4894,8 +5009,12 @@ function ap_bsky_post_upsert_from_feed_item(array $itemOrPost, ?int $ownerUserId
     if ($authorDid === '') {
         return;
     }
-    $avatarPublic = ap_bsky_avatar_public_url($author['avatar'] ?? null, $authorDid);
     ap_bsky_posts_migrate();
+    // A read that raced the author's delete must not bring the post back.
+    if (function_exists('ap_bsky_post_is_gone') && ap_bsky_post_is_gone($uri)) {
+        return;
+    }
+    $avatarPublic = ap_bsky_avatar_public_url($author['avatar'] ?? null, $authorDid);
     $record = is_array($post['record'] ?? null) ? $post['record'] : [];
     $originalText = (string) ($record['text'] ?? '');
     $leadBytes = strlen($originalText) - strlen(ltrim($originalText));
@@ -7513,13 +7632,18 @@ function ap_bsky_author_feed_refresh_enqueue(int $ownerUserId, string $authorDid
  *
  * @return bool True when a bsky_posts row was removed
  */
-function ap_bsky_tombstone_uri(string $uri, ?int $ownerUserId = null): bool
+function ap_bsky_tombstone_uri(string $uri, ?int $ownerUserId = null, bool $remember = false): bool
 {
     $uri = trim($uri);
     if (!str_starts_with($uri, 'at://')) {
         return false;
     }
     ap_bsky_posts_migrate();
+    // Only an author's own delete commit is remembered. AppView can also
+    // omit a post for a takedown it later lifts, so those stay re-cacheable.
+    if ($remember) {
+        ap_bsky_post_gone_remember($uri);
+    }
     $removed = false;
     try {
         $st = ap_db()->prepare('DELETE FROM bsky_posts WHERE bsky_uri = ?');
@@ -7584,6 +7708,113 @@ function ap_bsky_tombstone_uri(string $uri, ?int $ownerUserId = null): bool
         }
     }
     return $removed;
+}
+
+/**
+ * Delete sweep for cached posts by accounts that no VAAK user follows.
+ *
+ * Jetstream only carries commits from followed DIDs and VAAK's own accounts
+ * (wanted-dids.json), so a stranger's post that reached Home as a
+ * recommendation, a followed hashtag, a quote or a reply parent stayed
+ * cached after its author deleted it. This asks AppView about those posts
+ * at fixed ages (AP_BSKY_GONE_CHECK_POINTS) and removes the ones it no longer
+ * returns. Only a successful getPosts answer counts: a failed call checks
+ * nothing and removes nothing.
+ *
+ * @return array{checked:int,removed:int,failed:int}
+ */
+function ap_bsky_gone_sweep(int $batch = AP_BSKY_GONE_SWEEP_BATCH, float $budgetSec = 8.0, ?int $now = null): array
+{
+    $out = ['checked' => 0, 'removed' => 0, 'failed' => 0];
+    $now ??= time();
+    $started = microtime(true);
+    ap_bsky_posts_migrate();
+    ap_bsky_post_gone_migrate();
+    $since = gmdate('c', $now - AP_BSKY_GONE_SWEEP_WINDOW - 86400);
+    try {
+        $st = ap_db()->prepare(
+            "SELECT p.bsky_uri, COALESCE(p.published_at, p.indexed_at, ''), c.checked_at
+             FROM bsky_posts p
+             LEFT JOIN bsky_post_gone_checks c ON c.bsky_uri = p.bsky_uri
+             WHERE p.seen_at >= ?
+               AND NOT EXISTS (SELECT 1 FROM bsky_sessions s WHERE s.did = p.author_did)
+               AND NOT EXISTS (
+                 SELECT 1 FROM bsky_graph_sync g
+                 WHERE g.kind = 'follow' AND g.target_did = p.author_did
+               )
+             ORDER BY p.seen_at DESC
+             LIMIT 3000"
+        );
+        $st->execute([$since]);
+        $rows = $st->fetchAll(PDO::FETCH_NUM) ?: [];
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] gone sweep select: ' . $e->getMessage());
+        return $out;
+    }
+    $due = [];
+    foreach ($rows as $row) {
+        $uri = (string) ($row[0] ?? '');
+        if (!str_starts_with($uri, 'at://') || !str_contains($uri, '/app.bsky.feed.post/')) {
+            continue;
+        }
+        $published = strtotime((string) ($row[1] ?? ''));
+        if ($published === false) {
+            continue;
+        }
+        $checked = isset($row[2]) && $row[2] !== null ? strtotime((string) $row[2]) : null;
+        if (ap_bsky_gone_check_due($published, $checked === false ? null : $checked, $now)) {
+            $due[] = $uri;
+            if (count($due) >= max(1, $batch)) {
+                break;
+            }
+        }
+    }
+    if ($due === []) {
+        return $out;
+    }
+    $stamp = gmdate('c', $now);
+    foreach (array_chunk($due, 25) as $chunk) {
+        if (microtime(true) - $started > $budgetSec) {
+            break;
+        }
+        $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', [
+            'uris' => implode(',', $chunk),
+        ], null, null, 6);
+        if (empty($got['ok']) || !is_array($got['json']['posts'] ?? null)) {
+            $out['failed'] += count($chunk);
+            continue;
+        }
+        $found = [];
+        foreach ($got['json']['posts'] as $post) {
+            $u = is_array($post) ? trim((string) ($post['uri'] ?? '')) : '';
+            if ($u !== '') {
+                $found[$u] = true;
+            }
+        }
+        foreach ($chunk as $uri) {
+            $out['checked']++;
+            if (isset($found[$uri])) {
+                try {
+                    ap_db()->prepare(
+                        'INSERT INTO bsky_post_gone_checks (bsky_uri, checked_at) VALUES (?, ?)
+                         ON CONFLICT (bsky_uri) DO UPDATE SET checked_at = excluded.checked_at'
+                    )->execute([$uri, $stamp]);
+                } catch (Throwable $e) {
+                    // The next sweep asks again.
+                }
+                continue;
+            }
+            if (ap_bsky_tombstone_uri($uri)) {
+                $out['removed']++;
+            }
+            try {
+                ap_db()->prepare('DELETE FROM bsky_post_gone_checks WHERE bsky_uri = ?')->execute([$uri]);
+            } catch (Throwable $e) {
+                // Pruned with the post cache.
+            }
+        }
+    }
+    return $out;
 }
 
 /**
@@ -7863,7 +8094,29 @@ function ap_bsky_posts_prune(string $cutoffIso, bool $dryRun = false): array
         error_log('[ap-bsky] post_observations orphan prune: ' . $e->getMessage());
         $observations = 0;
     }
-    return ['posts' => $posts, 'links' => $links, 'observations' => $observations];
+    // Remembered deletes and sweep stamps age out with the post cache.
+    $gone = 0;
+    try {
+        ap_bsky_post_gone_migrate();
+        if ($dryRun) {
+            $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_post_gone WHERE deleted_at < ?');
+            $st->execute([$cutoffIso]);
+            $gone = (int) $st->fetchColumn();
+        } else {
+            $del = ap_db()->prepare('DELETE FROM bsky_post_gone WHERE deleted_at < ?');
+            $del->execute([$cutoffIso]);
+            $gone = $del->rowCount();
+            ap_db()->prepare(
+                'DELETE FROM bsky_post_gone_checks AS c
+                 WHERE c.checked_at < ?
+                    OR NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = c.bsky_uri)'
+            )->execute([gmdate('c', time() - AP_BSKY_GONE_SWEEP_WINDOW - 86400)]);
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] post gone prune: ' . $e->getMessage());
+        $gone = 0;
+    }
+    return ['posts' => $posts, 'links' => $links, 'observations' => $observations, 'gone' => $gone];
 }
 
 /**

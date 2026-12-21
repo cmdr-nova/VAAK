@@ -323,6 +323,63 @@ function ap_masto_timeline_cache_key(string $path, int $limit, ?string $sinceId,
 }
 
 /**
+ * Drop Bluesky posts deleted after a cached timeline body was written.
+ *
+ * Every Bluesky card in a timeline body was built from a bsky_posts row, and
+ * a Bluesky delete removes that row (ap_bsky_tombstone_uri), so a card whose
+ * row is gone is a deleted post. Quoted posts are left alone: an uncached
+ * quote target is normal. Returns the body unchanged when nothing is gone.
+ */
+function ap_masto_timeline_body_drop_deleted_bsky(string $body): string
+{
+    if (!str_contains($body, 'app.bsky.feed.post')) {
+        return $body;
+    }
+    $items = json_decode($body);
+    if (!is_array($items)) {
+        return $body;
+    }
+    $isPost = static fn($status): string => (is_object($status) && is_string($status->uri ?? null)
+        && str_starts_with($status->uri, 'at://') && str_contains($status->uri, '/app.bsky.feed.post/'))
+        ? $status->uri : '';
+    $uris = [];
+    foreach ($items as $status) {
+        foreach ([$status, is_object($status) ? ($status->reblog ?? null) : null] as $candidate) {
+            $uri = $isPost($candidate);
+            if ($uri !== '') {
+                $uris[$uri] = true;
+            }
+        }
+    }
+    if ($uris === []) {
+        return $body;
+    }
+    try {
+        $list = array_keys($uris);
+        $st = ap_db()->prepare('SELECT bsky_uri FROM bsky_posts WHERE bsky_uri IN (' . implode(',', array_fill(0, count($list), '?')) . ')');
+        $st->execute($list);
+        $live = array_fill_keys(array_map('strval', $st->fetchAll(PDO::FETCH_COLUMN) ?: []), true);
+    } catch (Throwable $e) {
+        return $body;
+    }
+    if (count($live) >= count($uris)) {
+        return $body;
+    }
+    $kept = [];
+    foreach ($items as $status) {
+        foreach ([$status, is_object($status) ? ($status->reblog ?? null) : null] as $candidate) {
+            $uri = $isPost($candidate);
+            if ($uri !== '' && !isset($live[$uri])) {
+                continue 2;
+            }
+        }
+        $kept[] = $status;
+    }
+    $out = json_encode($kept, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    return is_string($out) ? $out : $body;
+}
+
+/**
  * Serve a cached timeline JSON body when fresh. Returns true if responded.
  *
  * @param array<string,scalar|null> $extraQuery
@@ -363,7 +420,7 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
             header('X-VAAK-TL-Cache: ' . ($stale ? 'stale' : 'redis'));
             header('X-VAAK-TL-Age: ' . $age);
             if (!empty($redisCached['link'])) header('Link: ' . (string) $redisCached['link']);
-            echo $redisCached['body'];
+            echo ap_masto_timeline_body_drop_deleted_bsky($redisCached['body']);
             exit;
         }
     }
@@ -401,7 +458,7 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
     if ($link !== '') {
         header('Link: ' . $link);
     }
-    echo $raw;
+    echo ap_masto_timeline_body_drop_deleted_bsky($raw);
     exit;
 }
 
