@@ -22113,7 +22113,45 @@ function admin_reply_self_acct_keys(): array
             $keys[] = $user . '@' . $host;
         }
     }
+    // The viewer's own Bluesky handle names them too: a parent that tagged
+    // @you.bsky.example must not seed it back into your reply.
+    foreach (admin_reply_self_bsky_handles() as $bsky) {
+        $keys[] = $bsky;
+        $keys[] = $bsky . '@bsky.app';
+    }
     return $keys;
+}
+
+/**
+ * Lowercased Bluesky handle(s) linked to the signed-in account (bsky_sessions).
+ * One lookup per request; empty for guests or accounts without Bluesky.
+ *
+ * @return list<string>
+ */
+function admin_reply_self_bsky_handles(): array
+{
+    static $cache = null;
+    if (is_array($cache)) {
+        return $cache;
+    }
+    $cache = [];
+    $owner = function_exists('admin_owner_user_id') ? admin_owner_user_id() : 0;
+    if ($owner < 1 || !function_exists('ap_db')) {
+        return $cache;
+    }
+    try {
+        $st = ap_db()->prepare('SELECT handle FROM bsky_sessions WHERE owner_user_id = ?');
+        $st->execute([$owner]);
+        foreach ($st->fetchAll() ?: [] as $row) {
+            $h = strtolower(ltrim(trim((string) ($row['handle'] ?? '')), '@'));
+            if ($h !== '' && !in_array($h, $cache, true)) {
+                $cache[] = $h;
+            }
+        }
+    } catch (Throwable $e) {
+        $cache = [];
+    }
+    return $cache;
 }
 
 function admin_reply_mention_is_self(string $handle): bool
@@ -40494,7 +40532,7 @@ $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
   </div>
 </div>
 <script src="<?= h(admin_static_asset_url('app/vaak-14.js')) ?>"></script>
-<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s15=[<?= json_encode((string) $vaakActorKey) ?>,<?= json_encode($prefillReplyTo !== '' || $prefillQuoteObject !== '' || $prefillEditNote !== '' || $prefillDraftId > 0) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode($composerReturnView) ?>];</script>
+<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s15=[<?= json_encode((string) $vaakActorKey) ?>,<?= json_encode($prefillReplyTo !== '' || $prefillQuoteObject !== '' || $prefillEditNote !== '' || $prefillDraftId > 0) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode($composerReturnView) ?>,<?= json_encode(function_exists('admin_reply_self_bsky_handles') ? admin_reply_self_bsky_handles() : []) ?>];</script>
 <script src="<?= h(admin_static_asset_url('app/vaak-15.js')) ?>"></script>
 <?php endif; ?>
 

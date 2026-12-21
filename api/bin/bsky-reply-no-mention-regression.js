@@ -49,7 +49,8 @@ function openReply(opts) {
   const ctx = {
     form,
     document: { getElementById: (id) => byId[id] || null },
-    window: { VAAK_ACTOR_KEY: 'cmdr_nova' },
+    window: { VAAK_ACTOR_KEY: 'cmdr_nova', VAAK_BOOT: {} },
+    VAAK_BOOT: {},
     composeMode: '',
     actionField: el('input'), noteIdField: el('input'), draftIdField: el('input'),
     returnField: null, timelineItems: null,
@@ -64,6 +65,8 @@ function openReply(opts) {
   vm.runInContext([
     extractFunction(source, '  function isOwnNoteUrl('),
     extractFunction(source, '  function vaakIsBlueskyPostUrl('),
+    // Boot value s15[6] = the viewer's own Bluesky handle(s).
+    extractFunction(source, '  function vaakOwnBskyHandles(').replace(/<\?=[\s\S]*?\?>/g, '["Valerie.bsky.mkultra.monster"]'),
     // The shell inlines PHP boot values; stand in a plain string.
     extractFunction(source, '  function applyReplyQuoteChrome(').replace(/<\?=[\s\S]*?\?>/g, "'home'"),
     'applyReplyQuoteChrome(' + JSON.stringify(opts) + ');',
@@ -107,6 +110,15 @@ assert.strictEqual(ta.value, '@alice.bsky.social@bsky.brid.gy ');
 ta = openReply({
   replyTo: 'https://mkultra.monster/users/shana_flux/notes/9',
   toActor: 'https://mkultra.monster/users/shana_flux',
+});
+assert.strictEqual(ta.value, '@shana_flux ');
+
+// A local parent that tagged your own Bluesky handle: that handle is you, so
+// it is not seeded back (either spelling), the parent author still is.
+ta = openReply({
+  replyTo: 'https://mkultra.monster/users/shana_flux/notes/10',
+  toActor: 'https://mkultra.monster/users/shana_flux',
+  mention: 'shana_flux,valerie.bsky.mkultra.monster,valerie.bsky.mkultra.monster@bsky.app,cmdr_nova@vaak.monster',
 });
 assert.strictEqual(ta.value, '@shana_flux ');
 
