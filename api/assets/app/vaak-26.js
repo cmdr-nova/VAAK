@@ -155,6 +155,10 @@
     return img;
   }
 
+  function hasTwin(row) {
+    return row.network === 'local' && typeof row.bsky_handle === 'string' && row.bsky_handle.charAt(0) === '@';
+  }
+
   function netBadge(row) {
     const n = NET[row.network] || NET.fedi;
     const s = el('span', 'mention-net mention-net--' + (NET[row.network] ? row.network : 'fedi'));
@@ -187,6 +191,11 @@
       opt.appendChild(text);
       const meta = el('div', 'mention-suggest__meta');
       meta.appendChild(netBadge(row));
+      // A VAAK account with its own Bluesky account: one row, both badges.
+      if (hasTwin(row)) {
+        meta.appendChild(netBadge({ network: 'bsky' }));
+        opt.title = row.handle + ' (also ' + row.bsky_handle + ' on Bluesky)';
+      }
       if (row.following) meta.appendChild(el('span', 'mention-suggest__follow', 'Following'));
       opt.appendChild(meta);
       b.appendChild(opt);
@@ -274,6 +283,12 @@
       const i = el('i', 'ph ' + (NET[row.network] || NET.fedi).icon + ' mention-chip__net');
       i.setAttribute('aria-label', (NET[row.network] || NET.fedi).label);
       chip.appendChild(i);
+      if (hasTwin(row)) {
+        const b = el('i', 'ph ' + NET.bsky.icon + ' mention-chip__net mention-chip__net--bsky');
+        b.setAttribute('aria-label', NET.bsky.label);
+        chip.appendChild(b);
+        chip.title = row.handle + ' (VAAK, and ' + row.bsky_handle + ' on Bluesky)';
+      }
       wrap.appendChild(chip);
     });
   }
