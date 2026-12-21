@@ -161,8 +161,21 @@
   const REMOVE_RX = /^(un(?!deprioritize)|remove_|delete_)|_(remove|delete|dismiss|ignore|cancel|reject|unlink|disable|clear)$/;
   const ADD_RX = /(_add|_create|_send|_reply|_answer)$/;
   const hiddenRows = new Map();
-  function optimistic(form, action, jobId) {
+  function optimistic(form, action, jobId, pairs) {
     if (action === 'follow_tag' || action === 'unfollow_tag') { tagsOptimistic(form, action, jobId); return; }
+    if (MOD_ACTIONS.has(action)) {
+      // An open ⋯ panel is portaled to <body>; closing puts it back in its
+      // card, so the card's own menu fields count as its author again.
+      if (typeof window.vaakClosePostActionMenus === 'function') {
+        try { window.vaakClosePostActionMenus(); } catch (e) {}
+      } else {
+        const menu = form.closest('details.post-action-menu');
+        if (menu) menu.removeAttribute('open');
+      }
+      const target = modTarget(action, pairs);
+      if (target) modHide(target, jobId, form);
+      if (FEED_VIEWS.has(currentView())) return;
+    }
     if (FEED_VIEWS.has(currentView())) return;
     if (REMOVE_RX.test(action)) {
       const row = form.closest('article.tweet, li, tr');
@@ -243,6 +256,7 @@
     hiddenRows.set(jobId, { added: art });
   }
   function undoOptimistic(jobId) {
+    modUndo(jobId);
     const row = hiddenRows.get(jobId);
     if (!row) return;
     hiddenRows.delete(jobId);
@@ -250,11 +264,155 @@
     if (row.isConnected) row.hidden = false;
   }
   function settleOptimistic(jobId) {
+    modSettle(jobId);
     const row = hiddenRows.get(jobId);
     hiddenRows.delete(jobId);
     if (row && !row.added && row.isConnected) row.remove();
     if (row && row.added) delete row.added.dataset.bgPending;
   }
+
+  // ---- blocks and mutes leave open timelines at once ----------------------
+  // The server filters every later page load, but cards already on screen
+  // would stay until a reload. Hide them when the button is pressed, bring
+  // them back if the save fails, and once it is saved also hide the cards
+  // that name the account another way (Bluesky DID vs handle, /@user vs
+  // /users/user). Other open tabs of the same account follow along.
+  const MOD_ACTIONS = new Set(['user_block_add', 'mute_remote', 'block_actor', 'block_add', 'block_domain']);
+  const MOD_KEY = 'vaak.modhide.v1:' + ACCOUNT;
+  const modHidden = new Map();
+  function modTarget(action, pairs) {
+    const kind = fieldValue(pairs, 'kind');
+    const mute = action === 'mute_remote' || kind === 'mute';
+    const raw = String(fieldValue(pairs, action === 'mute_remote' || action === 'block_actor' ? 'actor_id'
+      : action === 'block_domain' ? 'domain' : 'target') || '').trim();
+    if (!raw) return null;
+    if (/^https:\/\//i.test(raw)) return { refs: [raw], host: '', mute };
+    if (raw.includes('@')) return null; // a handle: the server resolves it
+    if (action === 'mute_remote') return null;
+    return { refs: [], host: raw.toLowerCase().replace(/^https?:\/\//, '').split('/')[0].replace(/^\.+|\.+$/g, ''), mute };
+  }
+  function modDecode(v) {
+    try { return decodeURIComponent(v); } catch (e) { return v; }
+  }
+  /** Every form an actor ref can take on a card, lowercased. */
+  function modKeys(ref) {
+    let r = String(ref || '').trim().replace(/\/+$/, '');
+    if (!r) return [];
+    r = modDecode(r).toLowerCase();
+    const out = [r];
+    let m;
+    if (r.startsWith('did:')) out.push('https://bsky.app/profile/' + r);
+    else if ((m = /^https:\/\/bsky\.app\/profile\/([^/?#]+)$/.exec(r))) out.push(m[1].replace(/^@/, ''));
+    else if ((m = /^https:\/\/bsky\.brid\.gy\/ap\/(did:[^/?#]+)$/.exec(r))) out.push(m[1], 'https://bsky.app/profile/' + m[1]);
+    else if ((m = /^https:\/\/([^/]+)\/(?:users\/|@)([^/?#]+)$/.exec(r)) && !/^\d+$/.test(m[2])) {
+      out.push('https://' + m[1] + '/users/' + m[2], 'https://' + m[1] + '/@' + m[2]);
+    }
+    return out;
+  }
+  function modHost(ref) {
+    const m = /^https:\/\/([^/?#:]+)/i.exec(String(ref || '').trim());
+    return m ? m[1].toLowerCase() : '';
+  }
+  /** The accounts a timeline card stands for: author, booster, quoted
+   *  author (their avatars, names and the card's own ⋯ menu). Mentions in
+   *  the text carry none of these, matching the server filter. */
+  function cardRefs(item) {
+    const refs = [];
+    if (item.dataset && item.dataset.rankActor) refs.push(item.dataset.rankActor);
+    item.querySelectorAll('[data-profile-hover-actor], [data-rank-actor]').forEach((el) => {
+      refs.push(el.getAttribute('data-profile-hover-actor') || el.getAttribute('data-rank-actor') || '');
+    });
+    item.querySelectorAll('details.post-action-menu input[name="actor_id"], details.post-action-menu input[name="return_actor"]').forEach((el) => refs.push(el.value));
+    return refs;
+  }
+  function onOwnProfile(keys) {
+    const v = currentView();
+    if (v !== 'remote_profile' && v !== 'profile') return false;
+    let actor = '';
+    try { actor = new URL(window.location.href).searchParams.get('actor') || ''; } catch (e) {}
+    return modKeys(actor).some((k) => keys.has(k));
+  }
+  function modHide(target, jobId, origin) {
+    const keys = new Set();
+    (target.refs || []).forEach((r) => modKeys(r).forEach((k) => keys.add(k)));
+    const host = String(target.host || '').toLowerCase();
+    if (!keys.size && !host) return null;
+    const hit = (item) => cardRefs(item).some((ref) => {
+      if (modKeys(ref).some((k) => keys.has(k))) return true;
+      if (!host) return false;
+      const h = modHost(ref);
+      return h !== '' && h !== 'bsky.app' && (h === host || h.endsWith('.' + host));
+    });
+    const hidden = modHidden.get(jobId) || [];
+    // The live column plus columns parked by soft navigation (detached DOM
+    // that comes back on Back or a Home tap).
+    // A muted account still shows on its own profile (server rule).
+    const roots = target.mute && onOwnProfile(keys) ? [] : [document];
+    if (typeof window.vaakParkedColumnRoots === 'function') {
+      try { roots.push(...window.vaakParkedColumnRoots()); } catch (e) {}
+    }
+    roots.forEach((root) => root.querySelectorAll('#timeline-items').forEach((list) => {
+      Array.from(list.children).forEach((item) => {
+        if (!(item instanceof HTMLElement) || item.hidden || !item.matches('article.tweet, [data-timeline-key]')) return;
+        // The card whose own menu was used goes too, whatever names it carries.
+        if (hit(item) || (origin && root === document && item.contains(origin))) { item.hidden = true; hidden.push(item); }
+      });
+    }));
+    if (hidden.length) modHidden.set(jobId, hidden);
+    return hit;
+  }
+  /** Held posts behind the New posts bar, live and parked. Only after a
+   *  save: a failed one cannot put them back. */
+  function modPrunePending(hit) {
+    if (typeof window.novaDropFromPendingTimeline === 'function') window.novaDropFromPendingTimeline(hit);
+    if (typeof window.vaakParkedTimelineSnaps !== 'function') return;
+    let snaps = [];
+    try { snaps = window.vaakParkedTimelineSnaps(); } catch (e) {}
+    snaps.forEach((snap) => {
+      if (!snap || !snap.pendingHtml) return;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = String(snap.pendingHtml);
+      let removed = 0;
+      Array.from(tpl.content.querySelectorAll('article.tweet')).forEach((card) => {
+        if (card.parentElement && card.parentElement.closest('article.tweet')) return; // nested quote
+        if (hit(card)) { card.remove(); removed++; }
+      });
+      if (!removed) return;
+      snap.pendingHtml = tpl.innerHTML;
+      snap.pendingCount = Math.max(0, (Number(snap.pendingCount) || 0) - removed);
+      snap.pendingSourceCount = Math.max(0, (Number(snap.pendingSourceCount) || 0) - removed);
+      if (!snap.pendingCount) { snap.pendingHtml = ''; snap.pendingSourceCount = 0; }
+    });
+  }
+  function modUndo(jobId) {
+    const items = modHidden.get(jobId);
+    modHidden.delete(jobId);
+    if (items) items.forEach((el) => { if (el.isConnected) el.hidden = false; });
+  }
+  function modSettle(jobId) {
+    const items = modHidden.get(jobId);
+    modHidden.delete(jobId);
+    if (items) items.forEach((el) => { if (el.isConnected) el.remove(); });
+  }
+  /** Saved: the server's alias list catches cards that named the account
+   *  another way. Tell the account's other tabs too. */
+  function modSaved(job, hide) {
+    if (!hide || typeof hide !== 'object') return;
+    const hit = modHide(hide, job.id);
+    if (hit) modPrunePending(hit);
+    try { localStorage.setItem(MOD_KEY, JSON.stringify({ hide, at: Date.now(), tab: TAB })); } catch (e) {}
+  }
+  window.addEventListener('storage', (ev) => {
+    if (ev.key !== MOD_KEY || !ev.newValue) return;
+    try {
+      const msg = JSON.parse(ev.newValue);
+      if (!msg || !msg.hide || Date.now() - (msg.at || 0) > 60000) return;
+      const id = 'tab-' + newId();
+      const hit = modHide(msg.hide, id);
+      modSettle(id);
+      if (hit) modPrunePending(hit);
+    } catch (e) {}
+  });
 
   // ---- queue -------------------------------------------------------------
   function enqueue(url, pairs, label, refresh) {
@@ -293,7 +451,7 @@
     // exists in the server's page, so that page is reloaded once it is saved.
     const refresh = ADD_RX.test(action) && action !== 'follow_tag' && !FEED_VIEWS.has(currentView());
     const job = enqueue(relativeUrl(url), pairs, label, refresh);
-    optimistic(form, action, job.id);
+    optimistic(form, action, job.id, pairs);
     return job.id;
   }
   window.vaakBgSave = { submit: submitForm };
@@ -382,11 +540,12 @@
     const type = res.headers.get('Content-Type') || '';
     let notice = '';
     let error = '';
+    let hide = null;
     if (type.includes('application/json')) {
       const data = await res.json().catch(() => null);
       if (!data) return retry(job, 'The answer was cut off.');
       if (data.ok === false) error = String(data.error || 'That did not work.');
-      else notice = String(data.notice || '');
+      else { notice = String(data.notice || ''); hide = data.hide || null; }
     } else {
       let html = '';
       try { html = await res.text(); } catch (e) { return retry(job, 'The answer was cut off.'); }
@@ -411,6 +570,7 @@
         }
       } catch (e) {}
     }
+    modSaved(job, hide);
     return succeed(job, notice);
   }
 
