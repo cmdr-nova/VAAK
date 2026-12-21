@@ -122,10 +122,35 @@ function vaak_bg_save_answer(string $action, ?string $notice, ?string $error): v
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
     header('X-VAAK-Bg-Answer: 1');
-    echo json_encode($error !== ''
-        ? ['ok' => false, 'error' => $error]
-        : ['ok' => true, 'notice' => $notice], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $answer = $error !== '' ? ['ok' => false, 'error' => $error] : ['ok' => true, 'notice' => $notice];
+    $hide = $GLOBALS['vaak_bg_hide'] ?? null;
+    if ($error === '' && is_array($hide)) {
+        $answer['hide'] = $hide;
+    }
+    echo json_encode($answer, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit;
+}
+
+/**
+ * A block or mute was saved: tell the browser whose posts to take off the
+ * timelines already on screen (vaak-24.js hideModerated). The server read
+ * path filters every later load; this only covers cards painted before the
+ * change. refs = the target's moderation aliases (Bluesky DID and handle
+ * forms included); host = a blocked domain.
+ */
+function vaak_bg_hide_note(string $scope, string $value, string $kind): void
+{
+    $value = rtrim(trim($value), '/');
+    if ($value === '') {
+        return;
+    }
+    $mute = $kind === 'mute';
+    if ($scope === 'domain') {
+        $GLOBALS['vaak_bg_hide'] = ['refs' => [], 'host' => strtolower($value), 'mute' => $mute];
+        return;
+    }
+    $refs = function_exists('ap_actor_moderation_aliases') ? ap_actor_moderation_aliases($value) : [$value];
+    $GLOBALS['vaak_bg_hide'] = ['refs' => array_values(array_slice($refs, 0, 16)), 'host' => '', 'mute' => $mute];
 }
 
 function vaak_bg_job_answer(string $state): never

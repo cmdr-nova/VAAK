@@ -1802,13 +1802,16 @@
   // New posts bar, and the later poll copy of this post is dropped by the
   // usual card-key check against what is on screen.
   function dropOwnFromPending(ownKeys) {
+    dropFromPending((el) => cardIsKnown(ownKeys, el));
+  }
+  function dropFromPending(test) {
     if (!pendingHtml || pendingCount <= 0) return;
     const wrap = document.createElement('div');
     wrap.innerHTML = pendingHtml;
     const cards = collectPollCards(wrap);
     let removed = 0;
     cards.forEach((el) => {
-      if (!cardIsKnown(ownKeys, el)) return;
+      if (!test(el)) return;
       el.remove();
       removed++;
     });
@@ -1879,6 +1882,12 @@
     return true;
   }
   window.novaInsertOwnPost = insertOwnPost;
+  // A block or mute (vaak-24.js): held posts behind the New posts bar from
+  // that account must not come back when the bar is tapped.
+  window.novaDropFromPendingTimeline = function (test) {
+    if (typeof test !== 'function') return;
+    try { dropFromPending(test); } catch (e) {}
+  };
 
   function loadDeferredSuggestions() {
     const slot = document.getElementById('home-suggestions-slot');

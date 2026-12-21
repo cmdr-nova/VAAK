@@ -11037,6 +11037,44 @@ function ap_block_cache_clear(): void
         ap_notification_projection_invalidate_all();
     }
     if (function_exists('ap_trends_policy_epoch_bump')) ap_trends_policy_epoch_bump(null);
+    if (function_exists('ap_server_moderation_timelines_invalidate')) {
+        ap_server_moderation_timelines_invalidate();
+    }
+}
+
+/**
+ * Server mutes and blocks hide posts on every local account's timelines, so
+ * drop what was built before the change for all of them: ranked lists, the
+ * "last good" fallbacks and painted page fragments (a personal block or mute
+ * does the same for its owner in ap_user_blocks_cache_clear /
+ * ap_mutes_cache_clear). Without this a cached page could show the blocked
+ * account for up to half a minute after the block.
+ */
+function ap_server_moderation_timelines_invalidate(): void
+{
+    if (function_exists('admin_tl_cache_clear')) {
+        admin_tl_cache_clear();
+    } elseif (function_exists('ap_timeline_ranked_epoch_bump')) {
+        ap_timeline_ranked_epoch_bump();
+    }
+    try {
+        $ids = ap_db()->query('SELECT id FROM ap_users WHERE disabled_at IS NULL')->fetchAll(PDO::FETCH_COLUMN) ?: [];
+    } catch (Throwable $e) {
+        error_log('[ap-db] server moderation timeline invalidation skipped: ' . $e->getMessage());
+        return;
+    }
+    foreach ($ids as $id) {
+        $id = (int) $id;
+        if ($id < 1) {
+            continue;
+        }
+        if (function_exists('ap_timeline_last_good_drop')) {
+            ap_timeline_last_good_drop($id);
+        }
+        if (function_exists('ap_fragment_tl_invalidate')) {
+            ap_fragment_tl_invalidate($id);
+        }
+    }
 }
 
 function ap_block_normalize_domain(string $raw): ?string

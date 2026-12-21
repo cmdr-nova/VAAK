@@ -3728,6 +3728,9 @@ $vaakAdminOnlyActions = [
                         $notice .= ' · Domain blocks are enforced locally (no per-user Block fan-out).';
                     }
                 }
+                // Background saves (ap-bg-saves.php, loaded for bg_job posts): which
+                // cards to take off the timelines already on screen.
+                if (function_exists('vaak_bg_hide_note')) vaak_bg_hide_note((string) ($result['scope'] ?? ''), $blockedValue, $kind);
                 // A person blocking or muting someone only needs the result.
                 // Domain controls keep the operator detail above.
                 if (($result['scope'] ?? '') === 'actor') {
@@ -4011,6 +4014,9 @@ $vaakAdminOnlyActions = [
                 $result = ap_mute_upsert($target, true, $vaakOwnerId);
                 if (!empty($result['ok'])) {
                     admin_tl_cache_clear();
+                    // Background saves (ap-bg-saves.php, loaded for bg_job posts): which
+                    // cards to take off the timelines already on screen.
+                    if (function_exists('vaak_bg_hide_note')) vaak_bg_hide_note('actor', (string) ($result['actor_id'] ?? $target), 'mute');
                     $notice = 'User has been muted.';
                 } else {
                     $error = $result['error'] ?? 'Mute failed.';
@@ -4234,6 +4240,9 @@ $vaakAdminOnlyActions = [
         if ($result !== null) {
             if (!empty($result['ok'])) {
                 admin_tl_cache_clear();
+                // Background saves (ap-bg-saves.php, loaded for bg_job posts): which
+                // cards to take off the timelines already on screen.
+                if (function_exists('vaak_bg_hide_note')) vaak_bg_hide_note((string) ($result['scope'] ?? ''), (string) ($result['value'] ?? ''), 'block');
                 if (($result['scope'] ?? '') === 'actor') {
                     $notice = 'User has been blocked.';
                 } else {

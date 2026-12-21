@@ -1029,6 +1029,11 @@
   window.vaakParkedColumnRoots = function () {
     return Array.from(parkedColumns.values()).map((p) => p && p.holder).filter(Boolean);
   };
+  // Held New-posts copies of parked timelines (a block or mute prunes them,
+  // vaak-24.js) so a restored Home does not bring the account back.
+  window.vaakParkedTimelineSnaps = function () {
+    return Array.from(parkedColumns.values()).map((p) => p && p.timelineSnap).filter(Boolean);
+  };
 
   function takeParkedColumn(view, filter) {
     const key = columnParkKey(view, filter);
