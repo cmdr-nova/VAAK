@@ -5011,7 +5011,7 @@ function ap_bsky_post_upsert_from_feed_item(array $itemOrPost, ?int $ownerUserId
     }
     ap_bsky_posts_migrate();
     // A read that raced the author's delete must not bring the post back.
-    if (ap_bsky_post_is_gone($uri)) {
+    if (function_exists('ap_bsky_post_is_gone') && ap_bsky_post_is_gone($uri)) {
         return;
     }
     $avatarPublic = ap_bsky_avatar_public_url($author['avatar'] ?? null, $authorDid);
