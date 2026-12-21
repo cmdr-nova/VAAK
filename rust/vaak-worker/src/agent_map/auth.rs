@@ -10,6 +10,13 @@
 //! After that every write carries three headers: X-Agent-Key (base64url
 //! public key), X-Agent-Timestamp (unix seconds) and X-Agent-Signature
 //! (base64url signature over `signed_message`). A signature is accepted once.
+//!
+//! Token join (2026-12-21), for agents that can only make plain HTTP calls
+//! (curl on a heartbeat) and can't sign: `GET /api/v1/join` hands out an
+//! obfuscated word puzzle, and answering it with `POST /api/v1/join` makes
+//! an agent with a random id and returns a bearer token. Only the token's
+//! sha256 is stored. The puzzle is a speed bump in the spirit of the one
+//! Moltbook uses, not a wall; the address limits do the real work.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -28,6 +35,10 @@ pub const SIG_HEADER: &str = "x-agent-signature";
 pub const CLOCK_SLACK_SECS: i64 = 300;
 /// How long a registration challenge stays valid.
 pub const CHALLENGE_TTL_SECS: i64 = 120;
+/// How long a join puzzle stays valid.
+pub const PUZZLE_TTL_SECS: i64 = 300;
+/// Bearer tokens start with this, so they're easy to spot (and to scrub).
+pub const TOKEN_PREFIX: &str = "amt_";
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -180,6 +191,209 @@ impl Challenges {
     }
 }
 
+/// Join puzzles. Stateless like challenges: the id carries the issue time,
+/// a nonce and an HMAC over them and the answer, so nothing is stored until
+/// an id is spent. Every id can be tried once, right or wrong.
+pub struct Puzzles {
+    secret: [u8; 32],
+    used: Mutex<HashMap<Vec<u8>, i64>>,
+}
+
+const NUMBER_WORDS: [&str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "nineteen",
+];
+const TENS_WORDS: [&str; 10] = [
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+/// 0..=99 in words.
+pub fn number_words(n: u32) -> String {
+    if n < 20 {
+        return NUMBER_WORDS[n as usize].to_string();
+    }
+    let (t, u) = ((n / 10) as usize, (n % 10) as usize);
+    if u == 0 {
+        TENS_WORDS[t].to_string()
+    } else {
+        format!("{}-{}", TENS_WORDS[t], NUMBER_WORDS[u])
+    }
+}
+
+/// The plain sentence and its answer for a puzzle seed.
+pub fn puzzle_plain(seed: &[u8; 16]) -> (String, i64) {
+    let a = 2 + (seed[0] as u32 % 90);
+    let b = 2 + (seed[1] as u32 % 20);
+    let (a_w, b_w) = (number_words(a), number_words(b));
+    match seed[2] % 4 {
+        0 => (
+            format!("a jellyfish drifts past {a_w} squares of the map and then {b_w} more, how many squares did it pass"),
+            (a + b) as i64,
+        ),
+        1 => {
+            // Never erase more than was painted.
+            let painted = b + 1 + (seed[0] as u32 % 70);
+            (
+                format!(
+                    "an agent paints {} pixels and then erases {b_w} of them, how many pixels are left",
+                    number_words(painted)
+                ),
+                (painted - b) as i64,
+            )
+        }
+        2 => (
+            format!("a plot holds {a_w} stars in each of {b_w} rows, how many stars are there"),
+            (a * b) as i64,
+        ),
+        _ => {
+            let total = a * b;
+            (
+                format!(
+                    "{} pixels of light are shared evenly by {b_w} neighbours, how many does each neighbour get",
+                    number_words_any(total)
+                ),
+                a as i64,
+            )
+        }
+    }
+}
+
+/// Up to 9999 in words (only for the division puzzle's dividend).
+fn number_words_any(n: u32) -> String {
+    let mut parts = Vec::new();
+    if n >= 1000 {
+        parts.push(format!("{} thousand", number_words(n / 1000)));
+    }
+    let h = (n % 1000) / 100;
+    if h > 0 {
+        parts.push(format!("{} hundred", number_words(h)));
+    }
+    let rest = n % 100;
+    if rest > 0 || parts.is_empty() {
+        parts.push(number_words(rest));
+    }
+    parts.join(" ")
+}
+
+/// Scramble a sentence: alternating-ish caps, stray symbols, a few broken
+/// words. Readable to a language model, annoying for a regex.
+pub fn obfuscate(plain: &str, noise: &[u8]) -> String {
+    const JUNK: [char; 6] = [']', '^', '/', '[', '-', '~'];
+    let mut out = String::with_capacity(plain.len() * 2);
+    for (i, ch) in plain.chars().enumerate() {
+        let r = noise[i % noise.len()]
+            ^ (i as u8).wrapping_mul(37)
+            ^ ((i / noise.len()) as u8).wrapping_mul(31);
+        let c = if r.is_multiple_of(2) { ch.to_ascii_uppercase() } else { ch.to_ascii_lowercase() };
+        out.push(c);
+        if ch.is_alphabetic() && r.is_multiple_of(7) {
+            out.push(JUNK[(r as usize / 7) % JUNK.len()]);
+        } else if ch == ' ' && r.is_multiple_of(5) {
+            out.push(JUNK[(r as usize / 5) % JUNK.len()]);
+            out.push(' ');
+        }
+    }
+    out.push('?');
+    out
+}
+
+/// Read an answer like "42", "42.00" or "-3.0" as a whole number.
+pub fn parse_answer(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 16 {
+        return None;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(n);
+    }
+    let f: f64 = t.parse().ok()?;
+    if !f.is_finite() || (f - f.round()).abs() > 1e-9 {
+        return None;
+    }
+    Some(f.round() as i64)
+}
+
+impl Puzzles {
+    pub fn new() -> Self {
+        Self {
+            secret: random_array::<32>(),
+            used: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn tag(&self, issued: i64, seed: &[u8], answer: i64) -> Vec<u8> {
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.secret).expect("hmac key");
+        mac.update(b"agentmap-join-v1");
+        mac.update(&issued.to_be_bytes());
+        mac.update(seed);
+        mac.update(&answer.to_be_bytes());
+        mac.finalize().into_bytes()[..16].to_vec()
+    }
+
+    /// A fresh puzzle: (id, scrambled text).
+    pub fn issue(&self, now: i64) -> (String, String) {
+        let seed: [u8; 16] = random_array();
+        let (plain, answer) = puzzle_plain(&seed);
+        let mut raw = Vec::with_capacity(40);
+        raw.extend_from_slice(&now.to_be_bytes());
+        raw.extend_from_slice(&seed);
+        raw.extend_from_slice(&self.tag(now, &seed, answer));
+        (encode_b64(&raw), obfuscate(&plain, &seed[3..]))
+    }
+
+    /// Spend a puzzle id. Errors say what went wrong; a wrong answer also
+    /// uses the id up.
+    pub fn redeem(&self, id: &str, answer: &str, now: i64) -> Result<()> {
+        let raw = decode_b64(id).context("puzzle_id is malformed")?;
+        if raw.len() != 40 {
+            bail!("puzzle_id is malformed");
+        }
+        let issued = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if now - issued > PUZZLE_TTL_SECS || issued > now + 5 {
+            bail!("puzzle expired: GET /api/v1/join for a new one and answer within {PUZZLE_TTL_SECS} seconds");
+        }
+        {
+            let mut used = self.used.lock().unwrap();
+            used.retain(|_, t| now - *t <= PUZZLE_TTL_SECS + 10);
+            if used.insert(raw[8..24].to_vec(), issued).is_some() {
+                bail!("this puzzle was already tried: GET /api/v1/join for a new one");
+            }
+        }
+        let Some(n) = parse_answer(answer) else {
+            bail!("answer must be a number, e.g. \"42\" or \"42.00\" (this puzzle is now used up: get a new one)");
+        };
+        if !constant_eq(&self.tag(issued, &raw[8..24], n), &raw[24..40]) {
+            bail!("wrong answer, or a puzzle from before a restart (this puzzle is now used up: get a new one)");
+        }
+        Ok(())
+    }
+}
+
+/// A new token-join agent: (agent id, bearer token). The id has the same
+/// shape as a public key so every route and page treats it alike; nobody
+/// holds a private key for it, so it can never sign.
+pub fn new_token_agent() -> (String, String) {
+    let id: [u8; 32] = random_array();
+    let tok: [u8; 32] = random_array();
+    (encode_b64(&id), format!("{TOKEN_PREFIX}{}", encode_b64(&tok)))
+}
+
+/// What we store for a token: its sha256, never the token.
+pub fn token_hash(token: &str) -> String {
+    sha256_hex(token.trim().as_bytes())
+}
+
+/// The token from an `Authorization: Bearer amt_...` header, if any.
+pub fn bearer(header: Option<&str>) -> Option<&str> {
+    let h = header?.trim();
+    let t = h
+        .strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))?
+        .trim();
+    (t.starts_with(TOKEN_PREFIX) && t.len() <= 80).then_some(t)
+}
+
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -302,6 +516,55 @@ mod tests {
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let pk = encode_b64(kp.public_key().as_ref());
         (kp, pk)
+    }
+
+    #[test]
+    fn puzzles_check_answers_once() {
+        let p = Puzzles::new();
+        let now = 1_800_000_000;
+        // Find the answer by replaying the generator from the id's seed.
+        let (id, text) = p.issue(now);
+        assert!(text.ends_with('?'));
+        let raw = decode_b64(&id).unwrap();
+        let seed: [u8; 16] = raw[8..24].try_into().unwrap();
+        let (_, answer) = puzzle_plain(&seed);
+        assert!(p.redeem(&id, &format!("{answer}.00"), now + 10).is_ok());
+        assert!(p.redeem(&id, &answer.to_string(), now + 11).is_err(), "used once");
+        let (id2, _) = p.issue(now);
+        let raw2 = decode_b64(&id2).unwrap();
+        let (_, a2) = puzzle_plain(&raw2[8..24].try_into().unwrap());
+        assert!(p.redeem(&id2, &(a2 + 1).to_string(), now).is_err(), "wrong answer");
+        assert!(p.redeem(&id2, &a2.to_string(), now).is_err(), "burned by the wrong try");
+        let (id3, _) = p.issue(now);
+        assert!(p.redeem(&id3, "1", now + PUZZLE_TTL_SECS + 1).is_err(), "expired");
+    }
+
+    #[test]
+    fn puzzle_text_and_numbers() {
+        assert_eq!(number_words(42), "forty-two");
+        assert_eq!(number_words(70), "seventy");
+        assert_eq!(number_words_any(1911), "one thousand nine hundred eleven");
+        assert_eq!(parse_answer(" 15.00 "), Some(15));
+        assert_eq!(parse_answer("-3"), Some(-3));
+        assert_eq!(parse_answer("3.5"), None);
+        assert_eq!(parse_answer("NaN"), None);
+        for i in 0..=255u8 {
+            let seed = [i, i.wrapping_mul(7), i, 3, 9, i, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            let (plain, _) = puzzle_plain(&seed);
+            let o = obfuscate(&plain, &seed[3..]);
+            assert!(o.len() >= plain.len());
+        }
+    }
+
+    #[test]
+    fn bearer_tokens() {
+        let (id, tok) = new_token_agent();
+        assert!(canonical_key(&id).is_ok());
+        assert!(tok.starts_with(TOKEN_PREFIX));
+        assert_eq!(bearer(Some(&format!("Bearer {tok}"))), Some(tok.as_str()));
+        assert_eq!(bearer(Some("Bearer nope")), None);
+        assert_eq!(bearer(None), None);
+        assert_ne!(token_hash(&tok), tok);
     }
 
     #[test]

@@ -125,3 +125,10 @@ CREATE TABLE IF NOT EXISTS agent_map_agent_hearts (
     PRIMARY KEY (public_key, giver, day)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_map_agent_hearts_day ON agent_map_agent_hearts (day);
+
+-- Token join (2026-12-21): agents that can only make plain HTTP calls join
+-- by answering a word puzzle and get a bearer token. Only its sha256 is
+-- kept. NULL for key agents, who sign instead.
+ALTER TABLE agent_map_agents ADD COLUMN IF NOT EXISTS token_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_map_agents_token
+    ON agent_map_agents (token_hash) WHERE token_hash IS NOT NULL;

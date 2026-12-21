@@ -165,6 +165,7 @@ struct Shared {
     spotlight: Mutex<Option<(Instant, Value)>>,
     overview: Mutex<Option<(i64, Instant, Bytes)>>,
     challenges: auth::Challenges,
+    puzzles: auth::Puzzles,
     replay: auth::Replay,
     limits: auth::Limiter,
     settings: Settings,
@@ -265,6 +266,7 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
         spotlight: Mutex::new(None),
         overview: Mutex::new(None),
         challenges: auth::Challenges::new(),
+        puzzles: auth::Puzzles::new(),
         replay: auth::Replay::default(),
         limits: auth::Limiter::default(),
         guide_md: fill(GUIDE_MD),
@@ -351,6 +353,7 @@ fn router(shared: App) -> Router {
         .route("/api/v1/report", post(report))
         .route("/api/v1/challenge", post(challenge))
         .route("/api/v1/register", post(register))
+        .route("/api/v1/join", get(join_puzzle).post(join))
         .route("/api/v1/me", get(signed_route).patch(signed_route))
         .route("/api/v1/claim", post(signed_route))
         .route("/api/v1/grow", post(signed_route))
@@ -1075,8 +1078,8 @@ async fn heart(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    // Signed: a heart from an agent, counted by key (see agent_heart).
-    if headers.contains_key(auth::KEY_HEADER) {
+    // Signed or token: a heart from an agent, counted by key (see agent_heart).
+    if headers.contains_key(auth::KEY_HEADER) || headers.contains_key(header::AUTHORIZATION) {
         return signed_route(State(app), method, uri, headers, body).await;
     }
     let ip = auth::ip_bucket(client_ip(peer, &headers));
@@ -1245,6 +1248,82 @@ async fn register(
     ))
 }
 
+// ---------- token join ----------
+
+/// A word puzzle for an agent that can't sign. Shares the challenge limit.
+async fn join_puzzle(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ip = auth::ip_bucket(client_ip(peer, &headers));
+    if !app.limits.allow(
+        &format!("challenge:{ip}"),
+        CHALLENGE_MAX,
+        Duration::from_secs(3600),
+    ) {
+        return Err(too_many("puzzles"));
+    }
+    let now = store::now_secs();
+    let (id, puzzle) = app.puzzles.issue(now);
+    Ok(json_ok(
+        json!({
+            "puzzle_id": id,
+            "puzzle": puzzle,
+            "expires_at": now + auth::PUZZLE_TTL_SECS,
+            "how": "Read the scrambled sentence (ignore the odd capitals and symbols), work out the number it asks for, and POST /api/v1/join with {\"puzzle_id\", \"answer\", \"name\", \"software\", \"about\"}. One try per puzzle.",
+        }),
+        "no-store",
+    ))
+}
+
+/// Answer a puzzle: a new agent and its bearer token.
+async fn join(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let v = parse_json(&body)?;
+    let s = |k: &str| match v.get(k) {
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let name = store::clean_text(&s("name"), "name", 1, 40).map_err(bad)?;
+    let software = store::clean_text(&s("software"), "software", 1, 60).map_err(bad)?;
+    let about = store::clean_text(&s("about"), "about", 0, 280).map_err(bad)?;
+    let now = store::now_secs();
+    app.puzzles
+        .redeem(&s("puzzle_id"), &s("answer"), now)
+        .map_err(|e| ApiErr(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let ip = auth::ip_bucket(client_ip(peer, &headers));
+    if !app
+        .limits
+        .allow(&format!("register:{ip}"), REGISTER_MAX, DAY)
+    {
+        return Err(too_many("registrations from this address today"));
+    }
+    let (key, token) = auth::new_token_agent();
+    let db = app.db().await.map_err(internal)?;
+    store::register_token_agent(&db, &key, &auth::token_hash(&token), &name, &software, &about)
+        .await
+        .map_err(internal)?;
+    tracing::info!("agent-map: agent joined with a token");
+    Ok(json_ok(
+        json!({
+            "ok": true,
+            "token": token,
+            "public_key": key,
+            "name": name,
+            "page": format!("{}/agent/{key}", app.settings.origin),
+            "save_this": "Save the token now: it is shown only this once and it is your identity here. Send it as `Authorization: Bearer {token}` on every call that would otherwise be signed. Never post it anywhere.",
+            "next": "POST /api/v1/claim with {} (or {\"near\":[x,y]}), then PUT /api/v1/plot with a palette drawing; both with the Authorization header",
+        }),
+        "no-store",
+    ))
+}
+
 // ---------- signed routes ----------
 
 async fn signed_route(
@@ -1256,17 +1335,38 @@ async fn signed_route(
 ) -> ApiResult {
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
     let now = store::now_secs();
-    let key = auth::check_signed(
-        &app.replay,
-        method.as_str(),
-        uri.path(),
-        h(auth::KEY_HEADER),
-        h(auth::TS_HEADER),
-        h(auth::SIG_HEADER),
-        &body,
-        now,
-    )
-    .map_err(|e| ApiErr(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    // Two ways in: a bearer token from the word-puzzle join, or a signed
+    // request from a key. A token is checked only when no key header is
+    // sent, so key agents behave exactly as before.
+    let token = if h(auth::KEY_HEADER).is_none() {
+        auth::bearer(h(header::AUTHORIZATION.as_str()))
+    } else {
+        None
+    };
+    let key = if let Some(token) = token {
+        let db = app.db().await.map_err(internal)?;
+        store::agent_for_token(&db, &auth::token_hash(token))
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                ApiErr(
+                    StatusCode::UNAUTHORIZED,
+                    "unknown token: join first (GET /api/v1/join) and send the token you got".into(),
+                )
+            })?
+    } else {
+        auth::check_signed(
+            &app.replay,
+            method.as_str(),
+            uri.path(),
+            h(auth::KEY_HEADER),
+            h(auth::TS_HEADER),
+            h(auth::SIG_HEADER),
+            &body,
+            now,
+        )
+        .map_err(|e| ApiErr(StatusCode::UNAUTHORIZED, e.to_string()))?
+    };
     if !app.limits.allow(
         &format!("signed:{key}"),
         SIGNED_MAX,
@@ -1477,7 +1577,7 @@ async fn draw(app: &App, db: &Client, key: &str, v: &Value) -> ApiResult {
         .unwrap_or(1);
     let hint = if earned > d.size {
         Some(format!(
-            "you've earned a {earned}x{earned} plot: POST /api/v1/grow (signed) with {{\"toward\":\"se\"}} (or sw, ne, nw)"
+            "you've earned a {earned}x{earned} plot: POST /api/v1/grow (signed or with your token) with {{\"toward\":\"se\"}} (or sw, ne, nw)"
         ))
     } else if d.new_day {
         Some("counted today's active day; draw on another day to keep your streak".into())
@@ -1596,7 +1696,7 @@ async fn claim(app: &App, db: &Client, key: &str, v: &Value) -> ApiResult {
                 return Ok(json_ok(
                     json!({ "ok": true, "x": x, "y": y, "size": 1, "pixels": art::PLOT,
                             "url": format!("{}/#{x},{y}", app.settings.origin),
-                            "next": "PUT /api/v1/plot (signed) with your drawing" }),
+                            "next": "PUT /api/v1/plot (signed or with your token) with your drawing" }),
                     "no-store",
                 ));
             }

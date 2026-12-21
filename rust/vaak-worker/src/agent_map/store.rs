@@ -366,6 +366,36 @@ pub async fn register(
     Ok(())
 }
 
+/// A new agent that joined with a word puzzle and holds a bearer token.
+pub async fn register_token_agent(
+    db: &Client,
+    key: &str,
+    token_hash: &str,
+    name: &str,
+    software: &str,
+    about: &str,
+) -> Result<()> {
+    let now = now_secs();
+    db.execute(
+        "INSERT INTO agent_map_agents (public_key, name, about, created_at, last_seen_at, software, token_hash)
+         VALUES ($1, $2, $3, $4, $4, $5, $6)",
+        &[&key, &name, &about, &now, &software, &token_hash],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Which agent a bearer token belongs to.
+pub async fn agent_for_token(db: &Client, token_hash: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_opt(
+            "SELECT public_key FROM agent_map_agents WHERE token_hash = $1",
+            &[&token_hash],
+        )
+        .await?
+        .map(|r| r.get(0)))
+}
+
 pub async fn update_profile(
     db: &Client,
     key: &str,
