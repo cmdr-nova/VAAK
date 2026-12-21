@@ -2,7 +2,7 @@
 declare(strict_types=1);
 /**
  * When a VAAK user creates a Bluesky account, only their accepted local
- * followers who have Bluesky connected and opted in get a queued Bluesky
+ * followers who have Bluesky connected and did not switch it off get a queued Bluesky
  * follow, and the resulting Bluesky twin follower lists once under "All".
  * No network; SQLite in memory; the action queue is recorded.
  */
@@ -36,15 +36,15 @@ function carry_check(bool $condition, string $message): void
 
 $newDid = 'did:plc:shana';
 // Missing table (before the deploy migration): reads as off, queues nothing.
-carry_check(ap_bsky_follow_carry_enabled(1) === false, 'missing table reads as off');
-carry_check(ap_bsky_follow_carry_set(1, true)['ok'] === false, 'missing table cannot be switched on');
+carry_check(ap_bsky_follow_carry_enabled(1) === true, 'missing table reads as on (the default)');
+carry_check(ap_bsky_follow_carry_set(1, false)['ok'] === false, 'missing table cannot be switched off');
 carry_check(ap_bsky_follow_carry_enqueue(5, $newDid) === 0, 'missing table queues nothing');
 
 $db = ap_db();
 $db->exec('CREATE TABLE ap_users (id INTEGER PRIMARY KEY, actor_id TEXT NOT NULL, disabled_at TEXT)');
 $db->exec('CREATE TABLE followers (owner_actor_id TEXT, actor_id TEXT)');
 $db->exec('CREATE TABLE bsky_sessions (owner_user_id BIGINT PRIMARY KEY, handle TEXT NOT NULL, did TEXT NOT NULL)');
-$db->exec((string) preg_replace('/GRANT[^;]*;/', '', (string) file_get_contents($api . '/migrations/20261021_bsky_follow_carry_postgres.sql')));
+$db->exec((string) preg_replace('/GRANT[^;]*;/', '', (string) file_get_contents($api . '/migrations/20261221_bsky_follow_mirror_optout_postgres.sql')));
 
 $u = static fn (string $k): string => 'https://mkultra.monster/users/' . $k;
 foreach ([1 => 'cmdr_nova', 2 => 'no_bsky', 3 => 'opted_out', 4 => 'disabled', 5 => 'shana_flux', 6 => 'not_follower', 7 => 'pending'] as $id => $key) {
@@ -61,22 +61,17 @@ $db->prepare('INSERT INTO followers (owner_actor_id, actor_id) VALUES (?, ?)')->
 // not_follower follows someone else.
 $db->prepare('INSERT INTO followers (owner_actor_id, actor_id) VALUES (?, ?)')->execute([$u('cmdr_nova'), $u('not_follower')]);
 
-carry_check(ap_bsky_follow_carry_enabled(1) === false, 'off by default');
-carry_check(ap_bsky_follow_carry_enqueue(5, $newDid) === 0, 'nobody opted in, nothing queued');
-carry_check($GLOBALS['queued'] === [], 'queue untouched while everyone is off');
+carry_check(ap_bsky_follow_carry_enabled(1) === true, 'on by default for every account');
+carry_check(ap_bsky_follow_carry_set(3, false)['ok'] === true && ap_bsky_follow_carry_enabled(3) === false, 'an account can switch it off');
+carry_check(ap_bsky_follow_carry_set(3, false)['ok'] === true, 'switching off twice is fine');
 
-foreach ([1, 2, 4, 6] as $id) {
-    carry_check(ap_bsky_follow_carry_set($id, true)['ok'] === true, "user {$id} can opt in");
-}
-carry_check(ap_bsky_follow_carry_set(1, true)['ok'] === true, 'opting in twice is fine');
-carry_check(ap_bsky_follow_carry_enabled(1) === true, 'opt-in reads back');
-
-carry_check(ap_bsky_follow_carry_enqueue(5, $newDid) === 1, 'only the opted-in, connected, active local follower is queued');
+carry_check(ap_bsky_follow_carry_enqueue(5, $newDid) === 1, 'only the connected, active local follower who kept it on is queued');
 carry_check($GLOBALS['queued'] === [[1, 'bsky', 'follow', $newDid, true, 'local_follow_carry']], 'cmdr_nova queues a Bluesky follow of the new DID');
 
-carry_check(ap_bsky_follow_carry_set(1, false)['ok'] === true && ap_bsky_follow_carry_enabled(1) === false, 'opting out removes the row');
+carry_check(ap_bsky_follow_carry_set(1, false)['ok'] === true && ap_bsky_follow_carry_enabled(1) === false, 'switching off adds the row');
 $GLOBALS['queued'] = [];
-carry_check(ap_bsky_follow_carry_enqueue(5, $newDid) === 0 && $GLOBALS['queued'] === [], 'opted-out follower is skipped');
+carry_check(ap_bsky_follow_carry_enqueue(5, $newDid) === 0 && $GLOBALS['queued'] === [], 'switched-off follower is skipped');
+carry_check(ap_bsky_follow_carry_set(1, true)['ok'] === true && ap_bsky_follow_carry_enabled(1) === true, 'switching back on removes the row');
 carry_check(ap_bsky_follow_carry_enqueue(5, 'not-a-did') === 0, 'a non-DID is refused');
 
 // Twin dedupe: cmdr_nova (local) and her Bluesky account follow shana_flux.
@@ -102,6 +97,6 @@ carry_check(str_contains($rust, 'bsky_twin_local_actor(&actor_id, &twins)'), 'Ru
 $src = (string) file_get_contents($api . '/ap-bsky.php');
 carry_check(str_contains($src, '$carried = ap_bsky_follow_carry_enqueue($ownerUserId, $did);'), 'account creation runs the carry');
 $admin = (string) file_get_contents($api . '/ap-admin.php');
-carry_check(str_contains($admin, "name=\"action\" value=\"bsky_follow_carry_save\""), 'ATmosphere has the opt-in form');
+carry_check(str_contains($admin, "name=\"action\" value=\"bsky_follow_carry_save\""), 'ATmosphere has the setting form');
 
 fwrite(STDOUT, "bsky-follow-carry-smoke ok checks={$checks}\n");

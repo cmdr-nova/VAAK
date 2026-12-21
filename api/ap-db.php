@@ -6706,6 +6706,7 @@ function ap_following_upsert(
     if (function_exists('ap_db_owner_user_id_for_actor')) {
         ap_timeline_cache_invalidate_owner(ap_db_owner_user_id_for_actor($owner));
     }
+    ap_following_bsky_mirror($owner, $actorId);
 }
 
 function ap_following_remove(string $actorId, ?string $ownerActorId = null): void
@@ -6719,6 +6720,25 @@ function ap_following_remove(string $actorId, ?string $ownerActorId = null): voi
     ap_follow_lists_reset_memo($owner);
     if (function_exists('ap_db_owner_user_id_for_actor')) {
         ap_timeline_cache_invalidate_owner(ap_db_owner_user_id_for_actor($owner));
+    }
+    ap_following_bsky_mirror($owner, $actorId);
+}
+
+/**
+ * After a VAAK follow of a local account changes, mirror it to the follower's
+ * Bluesky account unless they switched that off (ap_bsky_follow_mirror_reconcile).
+ * Remote targets return at once, so inbox Accepts pay nothing.
+ */
+function ap_following_bsky_mirror(string $ownerActorId, string $targetActorId): void
+{
+    if (strtolower((string) (parse_url($targetActorId, PHP_URL_HOST) ?: '')) !== 'mkultra.monster') {
+        return;
+    }
+    // ap-bsky.php is loaded by every web and worker entry point that changes
+    // follows; where it is not, the action queue worker's periodic pass
+    // catches up.
+    if (function_exists('ap_bsky_follow_mirror_after_local_change')) {
+        ap_bsky_follow_mirror_after_local_change($ownerActorId, $targetActorId);
     }
 }
 
