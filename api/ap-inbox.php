@@ -5594,7 +5594,12 @@ function ap_outbound_identity(): array
  *
  * @return array{ok:bool,error?:string,already?:bool,follow_id?:string}
  */
-function ap_follow_remote_actor(string $actorId, bool $respectRateLimit = true, ?string $stableFollowId = null): array
+/**
+ * @param bool $resend Send the Follow again even when a following row exists
+ *   (repair for follows the remote server never counted). No rate-limit row
+ *   is added: followed_at stays as it was.
+ */
+function ap_follow_remote_actor(string $actorId, bool $respectRateLimit = true, ?string $stableFollowId = null, bool $resend = false): array
 {
     $rawInput = trim($actorId);
     $resolved = ap_resolve_actor_ref($rawInput);
@@ -5650,7 +5655,7 @@ function ap_follow_remote_actor(string $actorId, bool $respectRateLimit = true, 
             }
         }
     }
-    foreach (ap_following_list($localId) as $row) {
+    foreach ($resend ? [] : ap_following_list($localId) as $row) {
         $have = rtrim((string) ($row['actor_id'] ?? ''), '/');
         if ($have !== '' && isset($wantAliases[$have])) {
             return ['ok' => true, 'already' => true, 'follow_id' => null];

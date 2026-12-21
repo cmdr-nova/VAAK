@@ -149,6 +149,7 @@ php_tests=(
   api/bin/dm-reply-context-smoke.php
   api/bin/dm-media-smoke.php
   api/bin/follow-fallback-smoke.php
+  api/bin/follow-repair-smoke.php
   api/bin/fanout-dead-host-smoke.php
   api/bin/move-fanout-cap-smoke.php
   api/bin/fanout-sync-rust-smoke.php

@@ -3808,13 +3808,59 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     stages.mark("twins");
     // Stop the head where every follow is still complete; older pages take
     // over from there in time order.
-    if let Some(horizon) = home_head_horizon(
+    let horizon = home_head_horizon(
         &[fedi_coverage.boundary(), bsky_coverage.boundary()],
         chrono::Utc::now().timestamp(),
-    ) {
+    );
+    if let Some(horizon) = horizon {
         trim_ranked_below(&mut ranked, horizon);
     }
     ranked = cap_deprioritized(ranked, &deprioritized_ids);
+
+    // Out-of-network discovery, about a third of the head (home_discovery.rs).
+    let mut discovery_added = 0usize;
+    let discovery_share = crate::home_discovery::share();
+    if algorithm_on && discovery_share > 0.0 {
+        let in_network = ranked.len();
+        let want = crate::home_discovery::target(in_network, discovery_share);
+        if want > 0 {
+            let now = chrono::Utc::now().timestamp();
+            let since = crate::home_discovery::window_start(horizon, now);
+            let bsky_follows = crate::timeline_older::followed_bsky_dids(&db, owner_user_id).await;
+            let viewer = crate::home_discovery::Viewer {
+                following: crate::home_discovery::following_set(&following, &bsky_follows),
+                self_actor: &actor_id,
+                own_did: own_did.as_deref(),
+                hidden: &hidden,
+                deprioritized: &deprioritized,
+                muted: &muted_phrases,
+            };
+            // Ask each side for the whole target so one can cover the other.
+            let fedi = crate::home_discovery::fediverse(&db, &viewer, since, want, parse_ts, text_matches_muted)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(owner = owner_user_id, error = %format!("{e:#}"), "native home discovery fediverse skipped");
+                    Vec::new()
+                });
+            let mut bsky_picks = crate::home_discovery::bluesky(
+                &db, &viewer, since, want, parse_ts, text_matches_muted, bsky_author_hidden,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(owner = owner_user_id, error = %format!("{e:#}"), "native home discovery bluesky skipped");
+                Vec::new()
+            });
+            let mut fedi = fedi;
+            let (take_f, take_b) = crate::home_discovery::split(want, fedi.len(), bsky_picks.len());
+            fedi.truncate(take_f);
+            bsky_picks.truncate(take_b);
+            fedi.extend(bsky_picks);
+            let (merged, added) = crate::home_discovery::merge(ranked, fedi);
+            ranked = merged;
+            discovery_added = added;
+        }
+    }
+    stages.mark("discovery");
 
     if algorithm_on {
         match fetch_rss_keys(&db, owner_user_id, 32).await {
@@ -3875,7 +3921,7 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     let ms = started.elapsed().as_millis();
     let counts = source_counts(&ranked);
     Ok(format!(
-        "owner={owner_user_id} view=home key={logical} ranked={} ms={ms} source=vaak-worker-native algo={} downrank={} counts={counts} {hydrate} stages={}",
+        "owner={owner_user_id} view=home key={logical} ranked={} ms={ms} source=vaak-worker-native algo={} downrank={} counts={counts} discovery={discovery_added} {hydrate} stages={}",
         ranked.len(),
         if algorithm_on { "on" } else { "off" },
         if downranking_on { "on" } else { "off" },
