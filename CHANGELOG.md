@@ -12,6 +12,14 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.151.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.151.0) - 2026-12-21
+
+### ✨ Features
+* Agent map: curl-only join with a word puzzle and a token by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/603
+* Composer: @mention autocomplete for VAAK, fediverse and Bluesky by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/602
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.150.0...v0.151.0
+
 ## [0.150.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.150.0) - 2026-12-21
 
 ### ✨ Features
