@@ -22,6 +22,10 @@ function ap_bsky_session_row(int $owner): ?array
     $row = $st->fetch();
     return is_array($row) ? $row : null;
 }
+function ap_bsky_resolve_target_did(string $ref, int $owner): ?string
+{
+    return preg_match('~^https://bsky\.app/profile/(did:[a-z0-9:]+)$~', $ref, $m) ? $m[1] : null;
+}
 function ap_db_owner_user_id_for_actor(?string $actor): int
 {
     $st = ap_db()->prepare('SELECT id FROM ap_users WHERE actor_id = ?');
@@ -46,7 +50,7 @@ function ap_action_queue_enqueue(int $owner, string $platform, string $kind, str
 
 require_once $api . '/ap-bsky-urls.php';
 reference_load($api . '/ap-bsky.php', ['ap_bsky_follow_carry_enabled', 'ap_bsky_follow_carry_set', 'ap_bsky_follow_mirror_reconcile',
-    'ap_bsky_follow_mirror_reconcile_all', 'ap_bsky_follow_mirror_after_local_change']);
+    'ap_bsky_follow_mirror_reconcile_all', 'ap_bsky_follow_mirror_after_local_change', 'ap_bsky_masto_api_follow', 'ap_bsky_is_profile_ref']);
 
 $checks = 0;
 function mirror_check(bool $condition, string $message): void
@@ -127,6 +131,19 @@ ap_bsky_follow_carry_set(17, false);
 $db->exec("DELETE FROM following WHERE owner_actor_id = '" . $u('shana_flux') . "'");
 $n = count($GLOBALS['enqueued']);
 mirror_check(ap_bsky_follow_mirror_reconcile(17) === ['follow' => 0, 'unfollow' => 0] && count($GLOBALS['enqueued']) === $n, 'opted out: nothing is undone');
+
+// Mastodon app API (Ice Cubes, bots): Bluesky accounts follow on Bluesky.
+mirror_check(ap_bsky_masto_api_follow(17, 'https://mastodon.social/users/someone', true) === ['handled' => false], 'fediverse accounts keep the ActivityPub path');
+mirror_check(ap_bsky_masto_api_follow(2, 'https://bsky.brid.gy/ap/did:plc:bridged', true) === ['handled' => false], 'Bridgy actor without Bluesky connected keeps the ActivityPub path');
+$r = ap_bsky_masto_api_follow(2, 'https://bsky.app/profile/did:plc:x', true);
+mirror_check($r['handled'] === true && $r['ok'] === false, 'Bluesky account without Bluesky connected is refused, not sent over ActivityPub');
+$r = ap_bsky_masto_api_follow(17, 'https://bsky.app/profile/did:plc:apifollow', true);
+mirror_check($r === ['handled' => true, 'ok' => true] && end($GLOBALS['enqueued']) === [17, 'did:plc:apifollow', true], 'API follow queues a Bluesky follow of the DID');
+ap_bsky_masto_api_follow(17, 'https://bsky.app/profile/did:plc:apifollow', false);
+mirror_check(end($GLOBALS['enqueued']) === [17, 'did:plc:apifollow', false], 'API unfollow queues the undo');
+$masto = (string) file_get_contents($api . '/ap-mastodon.php');
+mirror_check(str_contains($masto, '$bskyFollow = ap_masto_bsky_follow_route($actor, true);')
+    && str_contains($masto, '$bskyUnfollow = ap_masto_bsky_follow_route($actor, false);'), 'API follow and unfollow routes take the Bluesky path');
 
 $dbSrc = (string) file_get_contents($api . '/ap-db.php');
 mirror_check(substr_count($dbSrc, 'ap_following_bsky_mirror($owner, $actorId);') === 2, 'following upsert and remove both run the mirror hook');
