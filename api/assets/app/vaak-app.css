@@ -3738,3 +3738,60 @@
   .ask-item-meta { flex-direction: column; align-items: flex-end; gap: .2rem; }
   .ask-item-actions .meta { flex-basis: 100%; }
 }
+
+    /* Composer @mention suggestions (vaak-26.js). Fixed so the clipped
+       reply pop-out can't cut the list off; JS places it at the caret. */
+    .mention-suggest {
+      position: fixed; z-index: 1200; box-sizing: border-box;
+      overflow-y: auto; overscroll-behavior: contain;
+      padding: .3rem; border: 1px solid var(--border); border-radius: 12px;
+      background: #0c0c0c; box-shadow: 0 12px 32px rgba(0,0,0,.5);
+    }
+    .mention-suggest[hidden] { display: none !important; }
+    .mention-suggest__opt {
+      display: flex; align-items: center; gap: .6rem;
+      padding: .45rem .5rem; border-radius: 9px; cursor: pointer;
+      min-height: 44px; box-sizing: border-box;
+    }
+    .mention-suggest__opt:hover, .mention-suggest__opt.is-active { background: var(--primary-dim); }
+    .mention-suggest__av, .mention-chip__av {
+      flex: 0 0 auto; border-radius: 50%; object-fit: cover; background: var(--panel-2);
+    }
+    .mention-suggest__av { width: 32px; height: 32px; }
+    .mention-suggest__text { flex: 1 1 auto; min-width: 0; }
+    .mention-suggest__name, .mention-suggest__handle {
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .mention-suggest__name { color: var(--text); font-size: .9rem; font-weight: 600; }
+    .mention-suggest__handle { color: var(--muted); font-size: .78rem; }
+    .mention-suggest__meta {
+      flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; gap: .15rem;
+    }
+    .mention-net, .mention-suggest__follow { font-size: .68rem; line-height: 1.2; white-space: nowrap; }
+    .mention-net { color: var(--muted); }
+    .mention-net--bsky { color: #5aa9ff; }
+    .mention-net--fedi { color: #b99cff; }
+    .mention-net--local { color: var(--primary); }
+    .mention-suggest__follow { color: var(--primary); }
+    .mention-chips {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .35rem;
+      margin: .35rem 0 .1rem; font-size: .78rem;
+    }
+    .mention-chips__label { color: var(--muted); }
+    .mention-chip {
+      display: inline-flex; align-items: center; gap: .3rem; max-width: 100%;
+      padding: .15rem .5rem .15rem .2rem; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    }
+    .mention-chip__av { width: 18px; height: 18px; }
+    .mention-chip__name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 12rem; }
+    .mention-chip__net { color: var(--muted); }
+    .mention-chip--bsky .mention-chip__net { color: #5aa9ff; }
+    .mention-chip--fedi .mention-chip__net { color: #b99cff; }
+    .mention-chip--local .mention-chip__net { color: var(--primary); }
+    .compose-textarea-wrap .mention-chips { flex: 0 0 auto; }
+    .mention-av-letter {
+      display: inline-flex; align-items: center; justify-content: center;
+      color: var(--primary); font-weight: 700; font-size: .8rem; background: var(--primary-dim);
+    }
+    .mention-chip__av.mention-av-letter { font-size: .62rem; }

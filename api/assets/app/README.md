@@ -13,6 +13,10 @@ changed file is fetched once and everything else comes from the browser cache.
   `.media-model-card` links for Google's `<model-viewer>` (self-hosted at
   `api/assets/model-viewer-4.4.0.min.js`), loading files through
   `/vaak/?model_file=` (`api/ap-model-proxy.php`).
+- `vaak-26.js` (composer @mention suggestions) is new code too: typing
+  `@ali` asks `/vaak/?ajax=mention_suggest` (`api/ap-mention-suggest.php`)
+  and lists VAAK, fediverse and Bluesky accounts; picking one writes the
+  handle and adds a "Mentioning" chip under the text box.
 - Edit the code here, not in `ap-admin.php`. Files load in the same order the
   inline blocks ran (`vaak-01.js` ... `vaak-23.js`), as classic scripts, so
   globals shared between them still work.
