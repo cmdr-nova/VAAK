@@ -75,3 +75,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_statuses_rtrim_note
 -- ap_masto_resolve_bare_username(): WHERE lower(username) = ?
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_lower_username
     ON remote_actors (lower(username));
+-- Composer @mention suggestions (ap-mention-suggest.php) match strangers by
+-- username prefix: lower(username) LIKE 'abc%'. Under a non-C collation only
+-- a text_pattern_ops index can answer that.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_username_prefix
+    ON remote_actors (lower(username) text_pattern_ops);

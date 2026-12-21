@@ -1031,6 +1031,32 @@ if (
 // so a monolith click or decay on the grid shows up without waiting for the
 // five-minute phyrian-sync job. The bridge's own TTL (60s) throttles grid
 // calls; this never claims a daily check-in or writes to the grid.
+// Composer @mention suggestions (vaak-26.js). Read-only, signed-in only;
+// see api/ap-mention-suggest.php for the sources and their order.
+if (
+    ($_SERVER['REQUEST_METHOD'] ?? '') === 'GET'
+    && isset($_GET['ajax'])
+    && (string) $_GET['ajax'] === 'mention_suggest'
+) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    header('X-Content-Type-Options: nosniff');
+    if ($vaakOwnerId < 1 || !empty($GLOBALS['vaak_guest_profile'])) {
+        http_response_code(401);
+        echo json_encode(['ok' => false, 'error' => 'login_required']);
+        exit;
+    }
+    if (function_exists('ap_auth_session_write_close')) {
+        ap_auth_session_write_close();
+    } elseif (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
+    require_once __DIR__ . '/ap-mention-suggest.php';
+    $mentionRows = ap_mention_suggest((int) $vaakOwnerId, (string) $vaakActorId, (string) ($_GET['q'] ?? ''));
+    echo json_encode(['ok' => true, 'accounts' => $mentionRows], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 if (
     ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
     && isset($_GET['ajax'])
@@ -40771,6 +40797,8 @@ $showComposeFab = empty($GLOBALS['vaak_guest_profile'])
 <script src="<?= h(admin_static_asset_url('app/vaak-24.js')) ?>"></script>
 <!-- 3D model viewer for .glb attachments: window.vaakModelViewer -->
 <script src="<?= h(admin_static_asset_url('app/vaak-25.js')) ?>"></script>
+<!-- Composer @mention suggestions: window.vaakMentionSuggest -->
+<script src="<?= h(admin_static_asset_url('app/vaak-26.js')) ?>"></script>
 <script>
 // Desktop: the body never scrolls above the phone breakpoint (.feed is the
 // scroller), so a wheel over the empty page margins did nothing. Forward it

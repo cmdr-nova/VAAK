@@ -803,6 +803,13 @@ function vaak_migrate_cpu_index_specs(): array
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_lower_username ON remote_actors (lower(username))',
             'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_actors_lower_username',
         ],
+        // Composer @mention suggestions: lower(username) LIKE 'abc%' needs
+        // text_pattern_ops under a non-C collation (ap-mention-suggest.php).
+        'idx_remote_actors_username_prefix' => [
+            'table' => 'remote_actors',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_username_prefix ON remote_actors (lower(username) text_pattern_ops)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_actors_username_prefix',
+        ],
         'idx_events_local_timeline_created' => [
             'table' => 'events',
             'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_local_timeline_created ON events (created_at DESC, id DESC) WHERE action_taken IN ('log', 'local_observe') AND actor_id LIKE 'https://mkultra.monster/users/%'",

@@ -34,6 +34,7 @@ fi
 
 php_tests=(
   api/bin/blog-service-smoke.php
+  api/bin/mention-suggest-smoke.php
   api/bin/oauth-granular-scopes-smoke.php
   api/bin/masto-api-gaps-smoke.php
   api/bin/masto-request-budget-smoke.php
