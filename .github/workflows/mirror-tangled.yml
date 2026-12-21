@@ -41,9 +41,28 @@ jobs:
           printf '%s\n' "$KEY" > ~/.ssh/tangled
           chmod 600 ~/.ssh/tangled
           host="${REMOTE#*@}"; host="${host%%:*}"
-          ssh-keyscan -t ed25519,rsa "$host" >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tangled -o IdentitiesOnly=yes"
+          # Tangled's SSH is sometimes slow to answer. ssh-keyscan's default
+          # 5 s timeout then returns nothing and set -e ended the job with no
+          # message (run #3, 2026-12-21). Retry with a longer timeout and say why.
+          retry() {
+            local what="$1"; shift
+            for n in 1 2 3 4; do
+              if "$@"; then return 0; fi
+              echo "::warning::$what failed (try $n of 4)"
+              [ "$n" -lt 4 ] && sleep $((n * 15))
+            done
+            echo "::error::$what failed 4 times"
+            return 1
+          }
+          scan() {
+            local out
+            out=$(ssh-keyscan -T 20 -t ed25519,rsa "$host" 2>/dev/null) || true
+            [ -n "$out" ] || return 1
+            printf '%s\n' "$out" >> ~/.ssh/known_hosts
+          }
+          retry "ssh-keyscan $host" scan
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tangled -o IdentitiesOnly=yes -o ConnectTimeout=30"
           # No --force: if Tangled has commits GitHub lacks, fail loudly instead
           # of overwriting them.
-          git push "$REMOTE" HEAD:refs/heads/main
-          git push "$REMOTE" --tags
+          retry "push main" git push "$REMOTE" HEAD:refs/heads/main
+          retry "push tags" git push "$REMOTE" --tags
