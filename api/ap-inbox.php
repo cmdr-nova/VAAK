@@ -9439,14 +9439,39 @@ function ap_update_local_status(
         admin_tl_cache_clear();
     }
 
-    // Edits are ActivityPub-only. Bluesky records are immutable, so never send
-    // an edit through the Bridgy bridge or any Bluesky crosspost path.
+    // Never send an edit through the Bridgy bridge. The post's own Bluesky
+    // mirror gets the edit below, inside Bluesky's edit rules.
     $fan = ap_deliver_public_activity($update, [], true);
     $delivered = $fan['delivered'];
     ap_metrics_record('Update', $actor, $noteId, null, strlen($contentHtml), 'compose_edit', $content);
     ap_log("update_status note=$noteId local_id=$localId delivered=$delivered queued={$fan['queued']} bridgy=" . ($fan['bridgy'] ? '1' : '0'));
 
-    return ['ok' => true, 'local_id' => $localId, 'delivered' => $delivered, 'queued' => $fan['queued']];
+    // Bluesky post editing (Dec 2026): one edit, within 5 minutes, text and
+    // alt text only. Outside that window the edit stays Fediverse-only.
+    $bskyEdit = null;
+    try {
+        if (!function_exists('ap_bsky_edit_mirror')) {
+            require_once __DIR__ . '/ap-bsky.php';
+        }
+        $bskyOwnerId = function_exists('ap_db_owner_user_id_for_actor')
+            ? ap_db_owner_user_id_for_actor($actor) : 0;
+        if ($bskyOwnerId > 0 && function_exists('ap_bsky_edit_mirror')) {
+            $bskyEdit = ap_bsky_edit_mirror($bskyOwnerId, $noteId, $content, $spoilerText, $mediaRows);
+            ap_log('bsky_edit note=' . $noteId
+                . (!empty($bskyEdit['ok']) && empty($bskyEdit['skipped']) ? ' sent' : '')
+                . (!empty($bskyEdit['error']) ? ' err=' . str_replace(' ', '_', (string) $bskyEdit['error']) : ''));
+        }
+    } catch (Throwable $e) {
+        ap_log('bsky_edit note=' . $noteId . ' exception=' . $e->getMessage());
+    }
+
+    return [
+        'ok' => true,
+        'local_id' => $localId,
+        'delivered' => $delivered,
+        'queued' => $fan['queued'],
+        'bluesky_edited' => is_array($bskyEdit) && !empty($bskyEdit['ok']) && empty($bskyEdit['skipped']),
+    ];
 }
 
 /**
