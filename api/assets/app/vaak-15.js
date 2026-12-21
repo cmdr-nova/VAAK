@@ -1021,6 +1021,14 @@
       || /^https:\/\/(?:www\.)?bsky\.app\/profile\/[^/\s]+\/post\/[^/?#\s]+\/?(?:[?#].*)?$/i.test(u);
   }
 
+  // Lowercased Bluesky handle(s) linked to the signed-in account (boot s15[6]).
+  // Same list as admin_reply_self_bsky_handles() in ap-admin.php.
+  function vaakOwnBskyHandles() {
+    const raw = VAAK_BOOT.s15[6];
+    if (!Array.isArray(raw)) return [];
+    return raw.map((h) => String(h || '').trim().replace(/^@+/, '').toLowerCase()).filter(Boolean);
+  }
+
   function applyReplyQuoteChrome(opts) {
     opts = opts || {};
     if (typeof window.__apResetComposeChrome === 'function') {
@@ -1082,6 +1090,8 @@
         key = bskyAlias[1].toLowerCase();
         p = '@' + key;
       }
+      // Your own Bluesky handle is you too (a parent that tagged it).
+      if (vaakOwnBskyHandles().indexOf(key) !== -1) return;
       if (!key || mentionSeen[key]) return;
       mentionSeen[key] = true;
       mentionParts.push(p);
