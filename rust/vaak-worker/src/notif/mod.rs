@@ -38,6 +38,8 @@ pub async fn compute_unread(db: &Client, owner_user_id: i64, scan: i64) -> Resul
     let subscriptions = hidden::load_post_subscriptions(db, owner_user_id).await?;
 
     let mut ids: Vec<String> = Vec::new();
+    // Light notification shapes for the Bluesky sender / twin filter below.
+    let mut sender_items: Vec<serde_json::Value> = Vec::new();
     let mut mention_kept = 0_i64;
     let mut mention_skipped = 0_i64;
     let mut follow_kept = 0_i64;
@@ -167,7 +169,6 @@ pub async fn compute_unread(db: &Client, owner_user_id: i64, scan: i64) -> Resul
                 continue;
             }
         };
-        let _ = kind;
 
         let target = mention_target_object_id(&object_id);
         if is_local_vaak_note(&target) && missing_local.contains(&target) {
@@ -184,7 +185,16 @@ pub async fn compute_unread(db: &Client, owner_user_id: i64, scan: i64) -> Resul
         }
 
         // Snowflake type 5 = mention/fav/boost/quote/update row in mentions table.
-        ids.push(snowflake_id(created.as_deref(), id, 5));
+        let nid = snowflake_id(created.as_deref(), id, 5);
+        sender_items.push(serde_json::json!({
+            "id": nid,
+            "type": kind,
+            "activity_id": activity_id,
+            "actor_id": actor_id,
+            "object_id": object_id,
+            "row": { "id": id },
+        }));
+        ids.push(nid);
         mention_kept += 1;
     }
 
@@ -262,8 +272,32 @@ pub async fn compute_unread(db: &Client, owner_user_id: i64, scan: i64) -> Resul
             continue;
         }
         // Snowflake type 6 = follow event.
-        ids.push(snowflake_id(created.as_deref(), id, 6));
+        let nid = snowflake_id(created.as_deref(), id, 6);
+        sender_items.push(serde_json::json!({
+            "id": nid,
+            "type": "follow",
+            "actor_id": actor_id,
+        }));
+        ids.push(nid);
         follow_kept += 1;
+    }
+
+    // The Notifications list drops Wafrn/Bridgy twin mentions and senders
+    // blocked or muted on Bluesky (hidden::drop_bsky_hidden_notifications).
+    // The badge must drop the same rows: opening Notifications marks read up
+    // to the newest row the list shows, so a newer row the list hides stayed
+    // unread forever and the badge came back on every other page.
+    let before = sender_items.len();
+    if let Err(err) = hidden::drop_bsky_hidden_notifications(db, owner_user_id, &mut sender_items).await {
+        tracing::warn!(error = %err, "notification badge bluesky hide check skipped");
+    } else if sender_items.len() != before {
+        let kept: std::collections::HashSet<&str> = sender_items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        let dropped = ids.iter().filter(|nid| !kept.contains(nid.as_str())).count() as i64;
+        hidden_skipped += dropped;
+        ids.retain(|nid| kept.contains(nid.as_str()));
     }
 
     // Newest-first by snowflake length then lexicographic (matches PHP).

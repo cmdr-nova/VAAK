@@ -10109,6 +10109,7 @@ function ap_masto_notifications_unread_state(int $scan = 80, bool $bypassCache =
     $ownerActorId = rtrim((string) $ownerActorId, '/');
 
     $ids = [];
+    $senderItems = [];
     try {
         // Mentions / favs / boosts / quotes / bites / updates — light rows (no entity hydrate).
         // Column list must match the real mentions schema (there is no object_type).
@@ -10174,10 +10175,23 @@ function ap_masto_notifications_unread_state(int $scan = 80, bool $bypassCache =
                 && ap_notification_mention_row_muted($ownerUserId, $row, $statusTexts)) {
                 continue;
             }
-            $ids[] = ap_masto_notification_id_for_mention(
+            $mentionNid = ap_masto_notification_id_for_mention(
                 (int) ($row['id'] ?? 0),
                 isset($row['created_at']) ? (string) $row['created_at'] : null
             );
+            $mentionKind = function_exists('ap_masto_mention_notif_type')
+                ? (string) (ap_masto_mention_notif_type($row) ?? 'mention')
+                : 'mention';
+            $senderItems[] = [
+                'id' => $mentionNid,
+                'type' => $mentionKind,
+                'kind' => in_array($mentionKind, ['mention', 'quote', 'status'], true) ? 'mention' : $mentionKind,
+                'activity_id' => (string) ($row['activity_id'] ?? ''),
+                'actor_id' => (string) ($row['actor_id'] ?? ''),
+                'object_id' => (string) ($row['object_id'] ?? ''),
+                'row' => ['id' => (int) ($row['id'] ?? 0)],
+            ];
+            $ids[] = $mentionNid;
         }
     } catch (Throwable $e) {
         // fall through
@@ -10230,13 +10244,39 @@ function ap_masto_notifications_unread_state(int $scan = 80, bool $bypassCache =
                 && ap_row_is_hidden($fa, null, $ownerUserId)) {
                 continue;
             }
-            $ids[] = ap_masto_notification_id_for_follow_event(
+            $followNid = ap_masto_notification_id_for_follow_event(
                 (int) ($row['id'] ?? 0),
                 isset($row['created_at']) ? (string) $row['created_at'] : null
             );
+            $senderItems[] = ['id' => $followNid, 'type' => 'follow', 'actor_id' => $fa];
+            $ids[] = $followNid;
         }
     } catch (Throwable $e) {
         // fall through
+    }
+
+    // The Notifications list drops Wafrn/Bridgy twin mentions and senders
+    // blocked or muted on Bluesky. Drop the same rows here: opening
+    // Notifications marks read up to the newest row the list shows, so a
+    // newer row the list hides stayed unread and the badge kept coming back.
+    if ($senderItems !== [] && function_exists('ap_notifications_drop_bsky_hidden_senders')) {
+        try {
+            $keptSenders = ap_notifications_drop_bsky_hidden_senders($senderItems, $ownerUserId);
+            if (count($keptSenders) !== count($senderItems)) {
+                $keptIds = [];
+                foreach ($keptSenders as $keptItem) {
+                    if (is_array($keptItem)) {
+                        $keptIds[(string) ($keptItem['id'] ?? '')] = true;
+                    }
+                }
+                $ids = array_values(array_filter(
+                    $ids,
+                    static fn ($nid): bool => isset($keptIds[(string) $nid])
+                ));
+            }
+        } catch (Throwable $e) {
+            // keep the unfiltered count
+        }
     }
 
     // Newest-first by snowflake string length then lexicographic compare.
