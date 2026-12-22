@@ -3881,3 +3881,21 @@
 :root[data-hide-counts="all"] .action-count,
 :root[data-hide-counts="own"] :is(article, .feed-item):has([data-own-eng]) .action-count,
 :root[data-hide-counts="own"] [data-own-eng] .action-count { display: none !important; }
+/* High contrast (Settings > Profile). Still dark: VAAK has no light theme.
+   Comes after the accents so it wins over their backgrounds. */
+:root[data-contrast="high"] {
+  --bg: #000;
+  --bg-glow: #000;
+  --panel: #000;
+  --panel-2: #111;
+  --border: #707070;
+  --text: #fff;
+  --muted: #cfcfcf;
+  --danger: #ff8a8a;
+  --primary-dim: color-mix(in srgb, var(--primary) 28%, transparent);
+  --shadow: none;
+  --app-background: #000;
+}
+:root[data-contrast="high"] :is(.feed-body, .body, .bio, .notification-post) a { text-decoration: underline; text-underline-offset: .15em; }
+:root[data-contrast="high"] :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
+:root[data-contrast="high"] :is(input, select, textarea) { border-color: #9a9a9a; }
