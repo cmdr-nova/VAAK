@@ -33,6 +33,9 @@ pub(crate) struct RawProfileFacts {
     pub(crate) media_preview_by_url: std::collections::HashMap<String,String>,
  // admin_linkify_body_html's own mention discovery, read during admission.
  pub(crate) body_mentions: Option<body::DiscoveredBody>,
+ // Signed-in Bluesky-import cards: the cached PostView (uri/cid/counts) whose
+ // owner facts sit in card.bsky. None for guests and ordinary notes.
+ pub(crate) bsky_import_post: Option<Value>,
 }
 /// Cache/source-resolved quote options, corresponding to the actual raw
 /// painter's admin_quote_opts_from_status / admin_quote_opts_from_bsky / stub.
@@ -216,7 +219,9 @@ fn render_core(n:&Value,f:&RawProfileFacts)->Result<String>{
  if media_html.is_empty()&&poll.is_empty()&&!plain.is_empty(){if let Some(link)=&f.link_card{inner.push_str(&card::link_preview(link)?);}}
  html.push_str(&card::cw_gate(&spoiler,sensitive,&inner,facts.auto_unblur_sensitive));
  if imported{
-  html.push_str("<div class=\"tweet-actions\">");let uri=string(obj,"blueskyUri").trim();if !uri.is_empty(){html.push_str(&format!("<a class=\"btn btn-ghost\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open on Bluesky</a>",esc(&bsky_open(uri))));}html.push_str("</div>");
+  html.push_str("<div class=\"tweet-actions\">");let uri=string(obj,"blueskyUri").trim();
+  if let (false,Some(post))=(f.guest,f.bsky_import_post.as_ref()){html.push_str(&crate::library::bsky::import_actions(post,facts)?);}
+  else if !uri.is_empty(){html.push_str(&format!("<a class=\"btn btn-ghost\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open on Bluesky</a>",esc(&bsky_open(uri))));}html.push_str("</div>");
  }else if own_note{
   let own=facts.own.as_ref().ok_or_else(||anyhow::anyhow!("raw own action facts absent"))?;
   html.push_str(&own::render_direct(note,actor,facts,own,"")?);
@@ -275,7 +280,7 @@ pub(crate) fn prewarm_static_regexes(){
  let quote=RawQuoteFacts{acct:"@luna.example".into(),text:"Quoted line".into(),url:"at://did:plc:abc/app.bsky.feed.post/xyz".into(),media:vec![json!({"url":"https://cdn.example/original/clip.mp4","mediaType":"video/mp4","preview_url":"https://cdn.example/thumb.jpg"})],card:None,mentions:Vec::new(),spoiler:String::new(),sensitive:false,is_rss:false,article_url:String::new(),open_label:"Open original".into(),open_external:true};
  let quote_html=render_quote(&quote,&card).unwrap_or_default();
  let raw=json!({"id":"https://mkultra.monster/users/fixture/notes/prewarm","published":"2026-10-01T00:00:00Z","visibility":"public","content":"<p>prewarm</p>","in_reply_to":"https://mkultra.monster/users/fixture/notes/parent","raw_create_json":serde_json::to_string(&json!({"object":{"vaakOrigin":"bluesky","summary":"<p>cw</p>","blueskyUri":"https://bsky.app/profile/name.example/post/abc","attachment":[{"type":"Video","mediaType":"video/mp4","url":"https://cdn.example/original/clip.mp4"}],"oneOf":[{"name":"Yes"},{"name":"No"}]}})).unwrap_or_default()});
- let profile=RawProfileFacts{card,actor_key:"fixture".into(),actor:"https://mkultra.monster/users/fixture".into(),display_name:"Fixture".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:Some(json!({"edited_at":"2026-10-02T00:00:00Z","spoiler_text":"","sensitive":false,"visibility":"public","content_text":"prewarm"})),status_id:String::new(),own_note:false,guest:true,quote_html,link_card:None,media_preview_by_url:Default::default(),body_mentions:None};
+ let profile=RawProfileFacts{card,actor_key:"fixture".into(),actor:"https://mkultra.monster/users/fixture".into(),display_name:"Fixture".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:Some(json!({"edited_at":"2026-10-02T00:00:00Z","spoiler_text":"","sensitive":false,"visibility":"public","content_text":"prewarm"})),status_id:String::new(),own_note:false,guest:true,quote_html,link_card:None,media_preview_by_url:Default::default(),body_mentions:None,bsky_import_post:None};
  let _=render_core(&raw,&profile);
 }
 
@@ -324,9 +329,22 @@ mod tests{
  }
  /// The production fallback: backfilled bodies carry handles PHP discovers
  /// itself. Admitted discovery paints them; absent or stale discovery bails.
+ /// Signed-in Bluesky imports (Luna's Bluesky-native posts) get the full
+ /// Bluesky action row, not just "Open on Bluesky"; guests keep the link.
+ #[test]
+ fn signed_in_bsky_import_gets_bluesky_actions(){
+  let raw=json!({"id":"https://mkultra.monster/users/luna_naloc/notes/steam","published":"2026-12-22T08:00:00Z","visibility":"public","content":"<p>cozy</p>","raw_create_json":serde_json::to_string(&json!({"object":{"vaakOrigin":"bluesky","blueskyUri":"at://did:plc:abc/app.bsky.feed.post/xyz","blueskyCid":"bafycid"}})).unwrap()});
+  let mut card=presentation_facts();
+  card.bsky=Some(crate::library::bsky::BskyFacts{enabled:true,bookmark_status_id:"bsky:1".into(),bookmark_object_id:"https://bsky.app/profile/did:plc:abc/post/xyz".into(),like_record:"at://did:plc:me/app.bsky.feed.like/1".into(),..Default::default()});
+  let post=json!({"uri":"at://did:plc:abc/app.bsky.feed.post/xyz","cid":"bafycid","likeCount":3,"repostCount":1,"quoteCount":0});
+  let profile=RawProfileFacts{card,actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:None,status_id:String::new(),own_note:false,guest:false,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None,bsky_import_post:Some(post)};
+  let html=render_core(&raw,&profile).unwrap();
+  for needle in ["data-bsky-action=\"repost\"","data-bsky-action=\"like\"","data-bsky-action=\"bookmark\"","reply_to=https%3A%2F%2Fbsky.app%2Fprofile%2Fdid%3Aplc%3Aabc%2Fpost%2Fxyz","quote_object=","data-cid=\"bafycid\"","ph-fill ph-heart","Open on Bluesky</a>"]{assert!(html.contains(needle),"{needle}: {html}");}
+  assert!(!html.contains("btn btn-ghost"),"{html}");
+ }
  #[test]
  fn raw_media_keeps_3d_models(){
-  let profile=RawProfileFacts{card:presentation_facts(),actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:None,status_id:String::new(),own_note:false,guest:true,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None};
+  let profile=RawProfileFacts{card:presentation_facts(),actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:None,status_id:String::new(),own_note:false,guest:true,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None,bsky_import_post:None};
   let obj=json!({"attachment":[{"type":"Document","mediaType":"model/gltf-binary","url":"https://media.example/m.glb"},{"type":"Document","mediaType":"application/pdf","url":"https://media.example/a.pdf"}]});
   let media=raw_media(&obj,&profile);
   assert_eq!(media.len(),1);
@@ -337,7 +355,7 @@ mod tests{
   let text="hi @alice.bsky.social, @user@host.example and @nobody (a@b.com)";
   let raw=json!({"id":"https://mkultra.monster/users/luna_naloc/notes/mirrored","published":"2026-10-01T00:00:00Z","visibility":"public","content":"<p>x</p>","raw_create_json":serde_json::to_string(&json!({"object":{"vaakOrigin":"bluesky","blueskyUri":"at://did:plc:abc/app.bsky.feed.post/xyz"}})).unwrap()});
   let mut card=presentation_facts();card.owner_id=0;card.csrf.clear();card.owner_actor.clear();
-  let mut profile=RawProfileFacts{card,actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:Some(json!({"spoiler_text":"","sensitive":false,"visibility":"public","content_text":text})),status_id:String::new(),own_note:false,guest:true,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None};
+  let mut profile=RawProfileFacts{card,actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:Some(json!({"spoiler_text":"","sensitive":false,"visibility":"public","content_text":text})),status_id:String::new(),own_note:false,guest:true,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None,bsky_import_post:None};
   assert!(render_core(&raw,&profile).unwrap_err().to_string().starts_with("PHP fallback:"));
   let stale=body::discover_mentions("other @nobody","","__guest__","",&mut ColdCache).await.unwrap();profile.body_mentions=Some(stale);
   assert!(render_core(&raw,&profile).unwrap_err().to_string().starts_with("PHP fallback:"));
@@ -379,7 +397,7 @@ mod tests{
   assert!(text_at<media_at,"quoted media belongs inside the quote card below the quoted text");
   let attachments=(1..=4).map(|n|json!({"type":"Image","mediaType":"image/jpeg","url":format!("https://cdn.test/{n}.jpg")})).collect::<Vec<_>>();
   let raw=json!({"id":"https://mkultra.monster/users/luna_naloc/notes/mirrored","published":"2026-10-01T00:00:00Z","visibility":"public","content":"<p>Mirrored post with a quote</p>","in_reply_to":"https://mkultra.monster/users/luna_naloc/notes/parent","raw_create_json":serde_json::to_string(&json!({"object":{"vaakOrigin":"bluesky","blueskyUri":"at://did:plc:abc/app.bsky.feed.post/xyz","attachment":attachments,"oneOf":[{"name":"Yes"},{"name":"No"}]}})).unwrap()});
-  let profile=RawProfileFacts{card,actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:Some(json!({"edited_at":"2026-10-02T00:00:00Z","spoiler_text":"","sensitive":false,"visibility":"public","content_text":"Mirrored post with a quote"})),status_id:String::new(),own_note:false,guest:true,quote_html,link_card:None,media_preview_by_url:Default::default(),body_mentions:None};
+  let profile=RawProfileFacts{card,actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:Some(json!({"edited_at":"2026-10-02T00:00:00Z","spoiler_text":"","sensitive":false,"visibility":"public","content_text":"Mirrored post with a quote"})),status_id:String::new(),own_note:false,guest:true,quote_html,link_card:None,media_preview_by_url:Default::default(),body_mentions:None,bsky_import_post:None};
   let _warmup=render_core(&raw,&profile).unwrap();
   let compiles_before=crate::library::static_regex_compiles();
   // The statics are process-wide but the counter is per thread: a parallel
@@ -445,7 +463,7 @@ mod tests{
    let optional=|key:&str|f.get(key).filter(|v|v.is_object()).cloned();
    let mut facts=RawProfileFacts{card:CardFacts{
     bsky:None,owner_id:card::integer(f,"owner_id"),owner_actor:string(f,"owner_actor").into(),return_view:string(f,"return_view").into(),auto_unblur_sensitive:card::boolean(f,"auto_unblur_sensitive"),resolved_avatar:string(f,"resolved_avatar").into(),csrf:string(f,"csrf").into(),favourited:card::boolean(f,"favourited"),bookmarked:card::boolean(f,"bookmarked"),boosted:card::boolean(f,"boosted"),own,current_action_counts:None,rss_row:None,rss_quote_row:None,rss_quoted:false,emoji_by_actor:emoji,reply_mentions:vec![],moderation,poll_row:optional("poll_row"),ask_row:optional("ask_row"),now:chrono::DateTime::from_timestamp(card::integer(f,"rendered_at"),0).unwrap(),lazy_media:card::boolean(f,"lazy_media")},
-    actor_key:string(f,"actor_key").into(),actor:string(f,"actor").into(),display_name:string(f,"display_name").into(),note_dom_id:string(f,"note_dom_id").into(),masto_row:optional("masto_row"),status_id:string(f,"status_id").into(),own_note:card::boolean(f,"own_note"),guest:card::boolean(f,"guest"),quote_html:string(f,"quote_html").into(),link_card:optional("link_card"),media_preview_by_url:map("media_preview_by_url"),body_mentions:None};
+    actor_key:string(f,"actor_key").into(),actor:string(f,"actor").into(),display_name:string(f,"display_name").into(),note_dom_id:string(f,"note_dom_id").into(),masto_row:optional("masto_row"),status_id:string(f,"status_id").into(),own_note:card::boolean(f,"own_note"),guest:card::boolean(f,"guest"),quote_html:string(f,"quote_html").into(),link_card:optional("link_card"),media_preview_by_url:map("media_preview_by_url"),body_mentions:None,bsky_import_post:None};
    // Prepared quote chrome must be produced by the native quote path in a
    // later integrated replay. A PHP expected subtree is never fed to Rust.
    assert!(facts.quote_html.is_empty(),"quote cases need integrated native quote facts, not expected HTML injection");
