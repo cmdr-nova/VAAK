@@ -996,6 +996,38 @@ if (
     exit;
 }
 
+// Composer: warm the first link's preview while the post is written, so the
+// card is stored when it's sent (FEP-8967, api/ap-link-attach.php).
+if (
+    ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+    && isset($_GET['ajax'])
+    && (string) $_GET['ajax'] === 'link_preview_warm'
+) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    if (!ap_auth_csrf_ok((string) ($_POST['csrf'] ?? ''))) {
+        http_response_code(403);
+        echo json_encode(['ok' => false]);
+        exit;
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
+    require_once __DIR__ . '/ap-link-preview.php';
+    $warmUrl = ap_link_preview_extract_url((string) ($_POST['text'] ?? ''));
+    $queued = false;
+    $warmCount = $warmUrl !== null && function_exists('ap_redis_rate_count')
+        ? ap_redis_rate_count('link-preview-warm:' . (int) $vaakOwnerId, 900)
+        : null;
+    // At most 60 composer warms per account in 15 minutes.
+    if ($warmUrl !== null && $vaakOwnerId > 0 && ($warmCount === null || $warmCount <= 60)) {
+        ap_link_preview_warm_async($warmUrl);
+        $queued = true;
+    }
+    echo json_encode(['ok' => true, 'queued' => $queued]);
+    exit;
+}
+
 if (
     ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
     && isset($_GET['ajax'])
@@ -37860,7 +37892,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                   }
                   // A local quote is still an authored post, not a repost.
                   // The renderer reads the quote object from raw_create_json.
-                  if (!empty($obj['attachment']) || !empty($item['media_urls']) && $item['media_urls'] !== '[]') $rpTabItems['media'][] = $item;
+                  if (ap_extract_media_urls($obj) !== [] || !empty($item['media_urls']) && $item['media_urls'] !== '[]') $rpTabItems['media'][] = $item;
               }
               // Same twin dedupe as Your Posts: skip Bluesky rows that already
               // have a local outbox note (fediverseId / crosspost map / mirror).
