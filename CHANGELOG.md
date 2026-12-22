@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.157.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.157.0) - 2026-12-22
+
+### ✨ Features
+* Emoji name repair: refresh stale names, skip Bluesky by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/624
+### 🐛 Fixes
+* Name quoted Mastodon authors instead of their server by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/625
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.156.0...v0.157.0
+
 ## [0.156.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.156.0) - 2026-12-22
 
 ### ✨ Features
