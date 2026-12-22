@@ -17,6 +17,33 @@
   try {
     document.cookie = 'vaak_tz=' + String(new Date().getTimezoneOffset()) + '; path=/vaak; max-age=31536000; SameSite=Lax; Secure';
   } catch (e) {}
+  // On this day rail card: fetched once per page when the rail is showing.
+  // "Hide for today" is remembered per browser until the date changes.
+  function vaakLoadOnThisDay() {
+    var slot = document.getElementById('otd-rail');
+    var rail = slot && slot.closest('.rail-right');
+    if (!slot || !rail || getComputedStyle(rail).display === 'none' || slot.dataset.loaded === '1') return;
+    slot.dataset.loaded = '1';
+    var today = new Date();
+    var dayKey = today.getFullYear() + '-' + (today.getMonth() + 1) + '-' + today.getDate();
+    try { if (localStorage.getItem('vaak.otd.hidden') === dayKey) return; } catch (e) {}
+    fetch('/vaak/?view=on_this_day&card=1', { credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } })
+      .then(function (r) { return r.ok ? r.text() : ''; })
+      .then(function (html) {
+        if (!html || !slot.isConnected) return;
+        slot.innerHTML = html;
+        slot.hidden = false;
+      })
+      .catch(function () {});
+    slot.addEventListener('click', function (e) {
+      if (!e.target.closest('[data-otd-hide]')) return;
+      try { localStorage.setItem('vaak.otd.hidden', dayKey); } catch (err) {}
+      slot.hidden = true;
+      slot.innerHTML = '';
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', vaakLoadOnThisDay);
+  else vaakLoadOnThisDay();
   // CSRF: inject into every POST form (capture) + expose for hand-built FormData
   window.VAAK_CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
   window.VAAK_USERNAME = VAAK_BOOT.s03[0];
@@ -52,7 +79,7 @@
     // and account surfaces must leave the pretty profile route; otherwise a
     // soft-nav updates the content but a hard refresh re-enters remote_profile.
     const timelineViews = new Set(['home', 'local', 'feed']);
-    const appViews = new Set(['home', 'local', 'feed', 'mentions', 'asks', 'dms', 'favourites', 'bookmarks', 'followers', 'following', 'tags', 'collections', 'lists', 'profile', 'blog', 'rss', 'phyrian', 'queue', 'drafts', 'search', 'status', 'wrapped']);
+    const appViews = new Set(['home', 'local', 'feed', 'mentions', 'asks', 'dms', 'favourites', 'bookmarks', 'followers', 'following', 'tags', 'collections', 'lists', 'profile', 'blog', 'rss', 'phyrian', 'queue', 'drafts', 'search', 'status', 'wrapped', 'on_this_day']);
     const nextView = u.searchParams.get('view') || '';
     if (window.vaakIsPrettyProfilePath(original.pathname) && appViews.has(nextView)) {
       u.pathname = '/vaak/';
