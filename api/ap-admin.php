@@ -552,6 +552,17 @@ if ($view === 'import_export' && isset($_GET['export'])) {
     ap_ie_handle_export(preg_replace('/[^a-z_]/', '', (string) $_GET['export']) ?: '');
 }
 
+// On this day rail card, fetched after the page loads (vaak-03.js). Empty
+// body when there is nothing from this date.
+if ($view === 'on_this_day' && (string) ($_GET['card'] ?? '') === '1') {
+    require_once __DIR__ . '/ap-onthisday.php';
+    $otdCard = ap_onthisday_native((int) $vaakOwnerId, ap_wrapped_tz_offset($_COOKIE['vaak_tz'] ?? null), 'card');
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    http_response_code($otdCard === null ? 503 : 200);
+    exit($otdCard ?? '');
+}
+
 // Download a VAAK blog post as Jekyll-compatible Markdown with front matter.
 if ($view === 'blog' && strtolower((string) ($_GET['format'] ?? '')) === 'jekyll') {
     $slug = trim((string) ($_GET['post'] ?? ''));
@@ -16147,6 +16158,7 @@ function view_title(string $view): string
         'rss' => 'RSS',
         'phyrian' => 'Phyrian Strains',
         'wrapped' => 'Wrapped',
+        'on_this_day' => 'On this day',
         'compose' => 'Compose',
         'profile' => 'Profile',
         'ask' => 'Ask',
@@ -31573,7 +31585,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       $discussUnreadNav = function_exists('ap_discuss_unread_topic_count') ? ap_discuss_unread_topic_count($vaakOwnerId) : 0;
       $noticesUnreadNav = isset($noticesUnreadNav) ? (int) $noticesUnreadNav : 0;
       $navLibraryOpen = false;
-      $navYouOpen = ($view === 'rss' || $view === 'profile' || $view === 'blog' || $view === 'queue' || $view === 'drafts' || $view === 'wrapped');
+      $navYouOpen = ($view === 'rss' || $view === 'profile' || $view === 'blog' || $view === 'queue' || $view === 'drafts' || $view === 'wrapped' || $view === 'on_this_day');
       $navGamingOpen = ($view === 'phyrian');
       $navAdminOpen = false;
       $reportsOpenCount = function_exists('ap_reports_open_count') ? ap_reports_open_count() : 0;
@@ -31644,6 +31656,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
             <?php endif; ?>
           </a>
           <a class="<?= $view === 'wrapped' ? 'active' : '' ?>" href="/vaak/?view=wrapped"><span class="ico"><i class="ph ph-gift" aria-hidden="true"></i></span><span class="label">Wrapped</span></a>
+          <a class="<?= $view === 'on_this_day' ? 'active' : '' ?>" href="/vaak/?view=on_this_day"><span class="ico"><i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i></span><span class="label">On this day</span></a>
           <a class="<?= $view === 'mod_lists' ? 'active' : '' ?>" href="/vaak/?view=mod_lists"><span class="ico">⛨</span><span class="label">Mod Lists</span></a>
           <?php if (function_exists('ap_bsky_tab_enabled') && ap_bsky_tab_enabled()): ?>
           <a class="<?= $view === 'atmosphere' ? 'active' : '' ?>" href="/vaak/?view=atmosphere"><span class="ico"><i class="ph ph-butterfly" aria-hidden="true"></i></span><span class="label">ATmosphere</span></a>
@@ -31733,6 +31746,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
          data-stale="0">
 <?= $vaakTrendsDisplay['enabled'] ? admin_trends_loading_html() : '' ?>
     </div>
+    <div id="otd-rail" hidden></div>
 
   </aside>
   <?php endif; ?>
@@ -39850,6 +39864,17 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           <?php endif; ?>
           <?php endif; /* hub */ ?>
         </section>
+
+      <?php elseif ($view === 'on_this_day'): ?>
+        <?php
+          require_once __DIR__ . '/ap-onthisday.php';
+          $otdHtml = ap_onthisday_native((int) $vaakOwnerId, ap_wrapped_tz_offset($_COOKIE['vaak_tz'] ?? null), 'page');
+        ?>
+        <?php if (is_string($otdHtml)): ?>
+          <?= $otdHtml /* painted and escaped by rust/vaak-worker/src/onthisday.rs */ ?>
+        <?php else: ?>
+          <div class="empty">On this day couldn't load right now. Try again in a minute.</div>
+        <?php endif; ?>
 
       <?php elseif ($view === 'wrapped'): ?>
         <?php
