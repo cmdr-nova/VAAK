@@ -102,6 +102,7 @@ mod wrapped;
 mod onthisday;
 mod nowplaying;
 mod translate;
+mod tag_fold;
 mod nostr;
 mod ml_ranker;
 mod integrations;

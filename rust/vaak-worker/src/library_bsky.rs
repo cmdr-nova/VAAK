@@ -298,7 +298,7 @@ pub(crate) fn render(item:&Value,facts:&CardFacts)->Result<String>{
         };
         html.push_str(&format!("<div class=\"meta\" style=\"margin:.35rem 0 .5rem\">↩ reply to {}</div>",if url=="https://bsky.app/"{esc(&text)}else{format!("<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{}</a>",esc(&url),esc(&text))}));
     }
-    let text=super::card::php_trim(s(record,"text"));if !text.is_empty(){html.push_str(&format!("<div class=\"body feed-body\">{}</div>",linked_body(post,view)?));}
+    let text=super::card::php_trim(s(record,"text"));if !text.is_empty(){html.push_str(&format!("<div class=\"body feed-body\">{}</div>",crate::tag_fold::fold(&linked_body(post,view)?)));}
     if let Some(quote)=quote_html{html.push_str(&quote);}
     let (media,card)=legacy_media(post)?;let media_html=super::card::media_row(&media,facts.lazy_media);
     if !media_html.is_empty(){html.push_str(&if sensitive(post){super::card::cw_gate("",true,&media_html,facts.auto_unblur_sensitive)}else{media_html});}
