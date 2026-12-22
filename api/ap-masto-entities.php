@@ -13248,6 +13248,10 @@ function ap_masto_search_remember_actor(string $actorId, ?string $handle): ?stri
             'icon_source_url' => $icon,
             'image_source_url' => $image,
         ]);
+        // The name's custom emoji ride on the same document.
+        if (function_exists('ap_remote_emoji_ingest_actor_doc')) {
+            ap_remote_emoji_ingest_actor_doc($resolved, $doc);
+        }
     }
     return $resolved;
 }

@@ -1467,6 +1467,10 @@ function ap_remote_media_ensure(string $actorId, string $kind = 'avatar', bool $
             'icon_source_url' => $iconSrc,
             'image_source_url' => $imageSrc,
         ]);
+        // Same document, so the display name's custom emoji too.
+        if (function_exists('ap_remote_emoji_ingest_actor_doc')) {
+            ap_remote_emoji_ingest_actor_doc($actorId, $doc);
+        }
     } else {
         // The actor document did not come back this time (timeout, rate
         // limit, a host that refuses this fetch). The warmer just ran

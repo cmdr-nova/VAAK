@@ -18,6 +18,15 @@ declare(strict_types=1);
  *   php api/bin/remote-emoji-backfill.php --days=7 --dry-run
  *   php api/bin/remote-emoji-backfill.php --days=7
  *   php api/bin/remote-emoji-backfill.php --host=transfem.social
+ *
+ * --names repairs display names instead: remote_actors names with
+ * :shortcodes: their host's cache lacks. Each host's catalog is refetched
+ * once, then the actor documents themselves (their Emoji tags name exactly
+ * the emoji in the name; Mastodon's catalog leaves out unlisted ones), at
+ * most --actors-per-host per host.
+ *
+ *   php api/bin/remote-emoji-backfill.php --names --dry-run
+ *   php api/bin/remote-emoji-backfill.php --names
  */
 
 if (PHP_SAPI !== 'cli') {
@@ -30,9 +39,19 @@ $limit = 20000;
 $notesPerHost = 3;
 $onlyHost = null;
 $dryRun = false;
+$names = false;
+$actorsPerHost = 40;
 foreach (array_slice($argv, 1) as $arg) {
     if ($arg === '--dry-run') {
         $dryRun = true;
+        continue;
+    }
+    if ($arg === '--names') {
+        $names = true;
+        continue;
+    }
+    if (preg_match('/^--actors-per-host=(\d+)$/', $arg, $m)) {
+        $actorsPerHost = max(1, min(500, (int) $m[1]));
         continue;
     }
     if (preg_match('/^--days=(\d+)$/', $arg, $m)) {
@@ -51,7 +70,7 @@ foreach (array_slice($argv, 1) as $arg) {
         $onlyHost = strtolower($m[1]);
         continue;
     }
-    fwrite(STDERR, "Usage: remote-emoji-backfill.php [--days=7] [--limit=20000] [--notes-per-host=3] [--host=example.social] [--dry-run]\n");
+    fwrite(STDERR, "Usage: remote-emoji-backfill.php [--days=7] [--limit=20000] [--notes-per-host=3] [--host=example.social] [--names [--actors-per-host=40]] [--dry-run]\n");
     exit(1);
 }
 
@@ -67,6 +86,113 @@ if (!defined('AP_INBOX_LIB_ONLY')) {
 }
 require_once dirname(__DIR__) . '/ap-db.php';
 require_once dirname(__DIR__) . '/ap-inbox.php';
+
+if ($names) {
+    remote_emoji_backfill_names($onlyHost, $actorsPerHost, $limit, $dryRun);
+    exit(0);
+}
+
+/**
+ * Display-name repair (--names): see the header.
+ */
+function remote_emoji_backfill_names(?string $onlyHost, int $actorsPerHost, int $limit, bool $dryRun): void
+{
+    $st = ap_db()->query(
+        "SELECT actor_id, display_name FROM remote_actors
+          WHERE display_name LIKE '%:%:%'
+          ORDER BY updated_at DESC
+          LIMIT " . $limit
+    );
+    /** @var array<string, array<string, list<string>>> $byHost host => actor => codes */
+    $byHost = [];
+    $scanned = 0;
+    while ($row = $st->fetch()) {
+        $scanned++;
+        $actorId = rtrim((string) $row['actor_id'], '/');
+        $host = strtolower((string) (parse_url($actorId, PHP_URL_HOST) ?: ''));
+        if ($host === '' || $host === 'mkultra.monster' || ($onlyHost !== null && $host !== $onlyHost)) {
+            continue;
+        }
+        $codes = ap_emoji_shortcodes_in((string) $row['display_name']);
+        if ($codes !== []) {
+            $byHost[$host][$actorId] = array_values(array_unique(array_merge($byHost[$host][$actorId] ?? [], $codes)));
+        }
+    }
+    $missingBefore = 0;
+    $resolved = 0;
+    $actorsFetched = 0;
+    $stillMissing = [];
+    foreach ($byHost as $host => $actors) {
+        $map = ap_remote_emoji_map_for_host($host, true);
+        $want = [];
+        foreach ($actors as $actorId => $codes) {
+            $gap = array_values(array_filter($codes, static fn ($c) => !isset($map[$c])));
+            if ($gap !== []) {
+                $want[$actorId] = $gap;
+            }
+        }
+        if ($want === []) {
+            continue;
+        }
+        $before = count(array_unique(array_merge(...array_values($want))));
+        $missingBefore += $before;
+        if (!$dryRun) {
+            try {
+                ap_remote_emoji_ensure_host($host, true, true);
+            } catch (Throwable $e) {
+                fwrite(STDERR, "  {$host}: catalog failed: {$e->getMessage()}\n");
+            }
+            $map = ap_remote_emoji_map_for_host($host, true);
+            $fetched = 0;
+            foreach ($want as $actorId => $gap) {
+                if (array_filter($gap, static fn ($c) => !isset($map[$c])) === []) {
+                    continue;
+                }
+                if ($fetched >= $actorsPerHost) {
+                    break;
+                }
+                $fetched++;
+                try {
+                    $doc = ap_fetch_as2_object($actorId);
+                    if (is_array($doc)) {
+                        ap_remote_emoji_ingest_actor_doc($actorId, $doc);
+                        $map = ap_remote_emoji_map_for_host($host, true);
+                    }
+                } catch (Throwable $e) {
+                    fwrite(STDERR, "  {$actorId}: fetch failed: {$e->getMessage()}\n");
+                }
+            }
+            $actorsFetched += $fetched;
+        }
+        $left = [];
+        foreach ($want as $gap) {
+            foreach ($gap as $c) {
+                if (!isset($map[$c])) {
+                    $left[$c] = true;
+                }
+            }
+        }
+        if (!$dryRun) {
+            $resolved += $before - count($left);
+        }
+        if ($left !== []) {
+            $stillMissing[$host] = array_keys($left);
+        }
+    }
+    fwrite(STDOUT, sprintf(
+        "remote-emoji-backfill names dry_run=%d scanned=%d hosts=%d missing=%d resolved=%d actors_fetched=%d\n",
+        $dryRun ? 1 : 0,
+        $scanned,
+        count($byHost),
+        $missingBefore,
+        $resolved,
+        $actorsFetched
+    ));
+    foreach (array_slice($stillMissing, 0, 25, true) as $host => $codes) {
+        fwrite(STDOUT, '  ' . $host . ': ' . implode(' ', array_map(static fn ($c) => ':' . $c . ':', array_slice($codes, 0, 12)))
+            . (count($codes) > 12 ? ' (+' . (count($codes) - 12) . ')' : '') . "\n");
+    }
+}
 
 $cutoff = gmdate('Y-m-d\TH:i:s\Z', time() - $days * 86400);
 $st = ap_db()->prepare(
