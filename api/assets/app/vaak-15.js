@@ -2209,9 +2209,12 @@
     }
     if (visibilityWrap) visibilityWrap.style.display = '';
     // Per-post reply/quote controls go back to the account default.
-    document.querySelectorAll('.compose-policy-row').forEach((row) => {
-      row.style.display = '';
-      row.querySelectorAll('select').forEach((sel) => { sel.value = ''; });
+    ['compose-reply-policy', 'compose-quote-policy'].forEach((id) => {
+      const sel = document.getElementById(id);
+      if (!sel) return;
+      sel.value = '';
+      const row = sel.closest ? sel.closest('.compose-policy-row') : null;
+      if (row) row.style.display = '';
     });
     // Quote mode lives in the hidden quote_object field and the quote card.
     // Drop both before the poll sync below, which reads that field.
