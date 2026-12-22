@@ -5,6 +5,7 @@
  */
 declare(strict_types=1);
 
+require_once dirname(__DIR__) . '/ap-link-preview.php';
 require_once dirname(__DIR__) . '/ap-link-attach.php';
 
 $n = 0;

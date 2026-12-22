@@ -11,8 +11,6 @@
 
 declare(strict_types=1);
 
-require_once __DIR__ . '/ap-link-preview.php';
-
 /**
  * The FEP-8967 Link attachment for the first link in a post, or null when
  * there is no link or no usable stored card (then a fetch is queued).
@@ -23,6 +21,14 @@ function ap_note_link_preview_attachment(string $contentHtml): ?array
 {
     if (getenv('VAAK_FEP8967_SEND') === '0') {
         return null;
+    }
+    if (!function_exists('ap_link_preview_cache_get')) {
+        // ap-link-preview.php pulls in ap-db.php. A caller that declared its
+        // own ap_db() (declaration-only smokes) has no card store: send none.
+        if (function_exists('ap_db') && !in_array(realpath(__DIR__ . '/ap-db.php'), get_included_files(), true)) {
+            return null;
+        }
+        require_once __DIR__ . '/ap-link-preview.php';
     }
     $url = ap_link_preview_extract_url($contentHtml);
     if ($url === null) {
