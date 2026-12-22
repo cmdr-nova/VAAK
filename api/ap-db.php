@@ -20182,7 +20182,9 @@ function ap_remote_actor_ensure(string $actorId, bool $allowFetch = true): ?arra
         && !empty($row['display_name'])
         && str_contains((string) $row['display_name'], ':')
     ) {
-        ap_remote_emoji_ensure_for_display($actorId, (string) $row['display_name']);
+        // $allowFetch is already true here: let it fetch the actor's own
+        // Emoji tags when the host catalog lacks a name's emoji.
+        ap_remote_emoji_ensure_for_display($actorId, (string) $row['display_name'], true);
     }
     $memo[$actorId] = $row;
     return $row;
