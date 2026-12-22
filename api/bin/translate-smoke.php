@@ -16,12 +16,13 @@ $check = static function (bool $ok, string $why) use (&$n): void {
     $n++;
 };
 
-putenv('VAAK_TRANSLATE');
-$check(!ap_translate_enabled(), 'off by default');
+putenv('VAAK_TRANSLATE=0');
+$check(!ap_translate_enabled(), 'VAAK_TRANSLATE=0 turns it off');
 $check(ap_translate_text(1, 'hola', 'en') === ['ok' => false, 'reason' => 'off'], 'off answers off');
 
-putenv('VAAK_TRANSLATE=1');
-$check(ap_translate_enabled(), 'on with VAAK_TRANSLATE=1');
+putenv('VAAK_TRANSLATE');
+$check(ap_translate_enabled(), 'on by default (each account brings its own AI settings)');
+$check(ap_translate_user_endpoint(0) === null, 'no account, no endpoint');
 $check((ap_translate_text(0, 'hola', 'en')['reason'] ?? '') === 'off', 'no owner, no translation');
 $check((ap_translate_text(1, '   ', 'en')['reason'] ?? '') === 'too_long', 'empty text refused');
 $check((ap_translate_text(1, str_repeat('a', 4001), 'en')['reason'] ?? '') === 'too_long', 'over 4000 characters refused');

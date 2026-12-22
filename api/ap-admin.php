@@ -31589,7 +31589,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
   </script>
   <link rel="stylesheet" href="<?= h(admin_static_asset_url('app/vaak-app.css')) ?>">
 </head>
-<body class="<?= !empty($GLOBALS['vaak_guest_profile']) ? 'vaak-guest-profile ' : '' ?><?= $view === 'dms' ? ('dm-fullscreen' . (!empty($_GET['peer']) ? ' dm-peer-open' : '')) : ($view === 'blog' ? 'blog-fullscreen' : '') ?>"<?= !empty($vaakIsAdmin) ? ' data-vaak-admin="1"' : '' ?><?= (getenv('VAAK_TRANSLATE') === '1' && empty($GLOBALS['vaak_guest_profile'])) ? ' data-vaak-translate="1"' : '' ?>>
+<body class="<?= !empty($GLOBALS['vaak_guest_profile']) ? 'vaak-guest-profile ' : '' ?><?= $view === 'dms' ? ('dm-fullscreen' . (!empty($_GET['peer']) ? ' dm-peer-open' : '')) : ($view === 'blog' ? 'blog-fullscreen' : '') ?>"<?= !empty($vaakIsAdmin) ? ' data-vaak-admin="1"' : '' ?><?= (getenv('VAAK_TRANSLATE') !== '0' && empty($GLOBALS['vaak_guest_profile']) && function_exists('ap_auth_user_has_xai_key') && ap_auth_user_has_xai_key($vaakUser)) ? ' data-vaak-translate="1"' : '' ?>>
 <div id="vaak-loading-indicator" class="vaak-loading-indicator" role="status" aria-live="polite" aria-hidden="true">
   <span class="vaak-spinner" aria-hidden="true"></span><span data-vaak-loading-label>Loading…</span>
 </div>
@@ -35600,7 +35600,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           }
         ?>
         <div class="meta" style="margin-bottom:.75rem">
-          Your OpenAI-compatible API key for image descriptions (Chat Completions vision).
+          Your OpenAI-compatible API key for image descriptions and Translate (Chat Completions; a local model like Shana works too).
           Stored encrypted <b>on your account only</b> — never shown again after save, never shared with other users.
           Status: <b><?= $aiConfigured ? 'configured' : 'not configured' ?></b>
           <?php if (!$aiConfigured): ?>
