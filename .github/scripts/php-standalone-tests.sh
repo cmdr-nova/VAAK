@@ -134,6 +134,7 @@ php_tests=(
   api/bin/reply-preview-smoke.php
   api/bin/remote-emoji-smoke.php
   api/bin/emoji-reactions-smoke.php
+  api/bin/post-policy-smoke.php
   api/bin/csp-smoke.php
   api/bin/reddit-json-feed-smoke.php
   api/bin/moltbook-feed-smoke.php

@@ -7695,7 +7695,11 @@ function ap_handle_quote_request(array $activity): ?string
     // Respect the account-level quote audience before minting an authorization.
     // Compatible clients also receive this policy in the Note interactionPolicy;
     // this check protects the server when a remote instance sends a request anyway.
-    $quotePolicy = (string) (ap_profile_get($ownerKey)['quote_policy'] ?? 'anyone');
+    require_once __DIR__ . '/ap-post-policy.php';
+    $postPolicy = ap_post_policy_for_note($quotedId);
+    $quotePolicy = $postPolicy !== null
+        ? $postPolicy['quote']
+        : (string) (ap_profile_get($ownerKey)['quote_policy'] ?? 'anyone');
     if ($quotePolicy === 'nobody') {
         ap_quote_request_reject($activity, $ownerActor, $actorId);
         ap_log('quote_request_policy_denied nobody actor=' . ap_short($actorId));
@@ -8624,6 +8628,11 @@ function ap_publish_status_text(
         }
     }
 
+    require_once __DIR__ . '/ap-post-policy.php';
+    $postPolicyPending = ap_post_policy_pending();
+    $postPolicyAccount = $postPolicyPending !== null && function_exists('ap_profile_get')
+        ? ap_profile_get((string) (basename(rtrim($actor, '/')) ?: 'cmdr_nova'))
+        : [];
     $noteType = $pollNorm !== null ? 'Question' : 'Note';
     $note = [
         'id' => $noteId,
@@ -8635,10 +8644,16 @@ function ap_publish_status_text(
         'cc' => $cc,
         'url' => $noteId,
         'sensitive' => $isSensitive,
-        'interactionPolicy' => function_exists('ap_note_interaction_policy_for_actor')
-            ? ap_note_interaction_policy_for_actor((string) (basename(rtrim($actor, '/')) ?: 'cmdr_nova'))
-            : ap_note_interaction_policy_public(),
+        'interactionPolicy' => $postPolicyPending !== null
+            ? ap_post_policy_interaction_doc($postPolicyAccount, $postPolicyPending)
+            : (function_exists('ap_note_interaction_policy_for_actor')
+                ? ap_note_interaction_policy_for_actor((string) (basename(rtrim($actor, '/')) ?: 'cmdr_nova'))
+                : ap_note_interaction_policy_public()),
     ];
+    if ($postPolicyPending !== null) {
+        // Per-post reply/quote choice from the composer or the Mastodon API.
+        ap_post_policy_save($noteId, $actor, $postPolicyPending, $postPolicyAccount);
+    }
     // Wafrn associates an answer with its Ask through an AskQuestion tag on
     // the Note. inReplyTo alone is rendered as an ordinary standalone reply.
     // Keep the representation as metadata (rather than prepending it to the

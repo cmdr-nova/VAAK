@@ -67,6 +67,7 @@ $check(
         '20261220_nostr_outbox_postgres.sql',
         '20261221_bsky_follow_mirror_optout_postgres.sql',
         '20261222_favourite_reactions_postgres.sql',
+        '20261222_post_interaction_policies_postgres.sql',
     ],
     'deploy runner picks up the clans migration and the quote-target table'
 );

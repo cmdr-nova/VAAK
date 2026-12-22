@@ -2176,17 +2176,27 @@ $vaakAdminOnlyActions = [
                 define('AP_INBOX_LIB_ONLY', true);
             }
             require_once __DIR__ . '/ap-inbox.php';
-            $result = ap_local_post_reply(
-                $content,
-                $inReplyTo,
-                $toActor !== '' ? $toActor : null,
-                $spoiler,
-                $sensitive,
-                $quoteObject !== '' ? $quoteObject : null,
-                $poll !== null ? [] : $mediaIds,
-                $visibility,
-                $poll
-            );
+            // Per-post "who can reply / quote" ('' = the account setting).
+            require_once __DIR__ . '/ap-post-policy.php';
+            ap_post_policy_pending_set([
+                'reply' => $_POST['reply_policy'] ?? null,
+                'quote' => $_POST['quote_policy'] ?? null,
+            ]);
+            try {
+                $result = ap_local_post_reply(
+                    $content,
+                    $inReplyTo,
+                    $toActor !== '' ? $toActor : null,
+                    $spoiler,
+                    $sensitive,
+                    $quoteObject !== '' ? $quoteObject : null,
+                    $poll !== null ? [] : $mediaIds,
+                    $visibility,
+                    $poll
+                );
+            } finally {
+                ap_post_policy_pending_set(null);
+            }
             if (!empty($result['ok'])) {
                 if ($fromDraftId > 0) {
                     ap_draft_delete($fromDraftId);
@@ -14602,6 +14612,37 @@ function admin_render_compose_panel(bool $inline = false): void
           <option value="private"<?= $composeVis === 'private' ? ' selected' : '' ?><?= $privateReplyDisabled ? ' disabled' : '' ?>>Followers-only<?= $privateReplyDisabled ? ' (own posts only)' : '' ?></option>
         </select>
       </label>
+      <?php if (!$composeIsEdit):
+          // Per-post reply/quote controls (api/ap-post-policy.php). The first
+          // option keeps the account setting from Settings > Profile.
+          $composePolicyAccount = function_exists('ap_profile_get') ? ap_profile_get(vaak_actor_key()) : [];
+          $composePolicyNames = ['anyone' => 'Anyone', 'followers' => 'Followers', 'nobody' => 'Only me'];
+          $composePolicyDefault = static function (string $key) use ($composePolicyAccount, $composePolicyNames): string {
+              $v = (string) ($composePolicyAccount[$key] ?? 'anyone');
+              return $composePolicyNames[$v] ?? 'Anyone';
+          };
+      ?>
+      <div class="compose-policy-row">
+        <label class="meta compose-policy">
+          Who can reply
+          <select name="reply_policy" id="compose-reply-policy">
+            <option value="">Default (<?= h($composePolicyDefault('reply_policy')) ?>)</option>
+            <option value="anyone">Anyone</option>
+            <option value="followers">Followers</option>
+            <option value="nobody">Only me</option>
+          </select>
+        </label>
+        <label class="meta compose-policy">
+          Who can quote
+          <select name="quote_policy" id="compose-quote-policy">
+            <option value="">Default (<?= h($composePolicyDefault('quote_policy')) ?>)</option>
+            <option value="anyone">Anyone</option>
+            <option value="followers">Followers</option>
+            <option value="nobody">Only me</option>
+          </select>
+        </label>
+      </div>
+      <?php endif; ?>
       <label class="composer-check">
         <input type="checkbox" name="sensitive" value="1"<?= $prefillEditSensitive ? ' checked' : '' ?>>
         <span>Mark as sensitive (auto-on when CW is set)</span>

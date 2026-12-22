@@ -3868,3 +3868,8 @@
 .react-picker-item:hover, .react-picker-item:focus-visible { background: rgba(255,255,255,.1); outline: none; }
 .notif-reaction-emoji { height: 1.25em; width: auto; vertical-align: -.3em; }
 @media (max-width: 420px) { .react-picker-item { width: 2.1rem; height: 2.1rem; font-size: 1.2rem; } }
+
+/* Per-post reply/quote controls in the composer (api/ap-post-policy.php). */
+.compose-policy-row { display: flex; flex-wrap: wrap; gap: .5rem .9rem; margin: .1rem 0 .4rem; }
+.compose-policy { display: flex; flex-direction: column; gap: .3rem; flex: 1 1 10rem; min-width: 0; }
+.compose-policy select { max-width: 100%; }

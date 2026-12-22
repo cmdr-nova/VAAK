@@ -890,6 +890,9 @@ function ap_bsky_crosspost_save(string $noteId, string $bskyUri, ?string $bskyCi
                owner_user_id = COALESCE(excluded.owner_user_id, bsky_crossposts.owner_user_id)'
         );
         $st->execute([$noteId, $bskyUri, $cid, $ownerUserId, $now]);
+        if ($existing === null) {
+            ap_bsky_apply_post_policy($noteId, $bskyUri, $ownerUserId);
+        }
         return [
             'note_id' => $noteId,
             'bsky_uri' => $bskyUri,
@@ -899,6 +902,50 @@ function ap_bsky_crosspost_save(string $noteId, string $bskyUri, ?string $bskyCi
     } catch (Throwable $e) {
         error_log('[ap-bsky] crosspost_save: ' . $e->getMessage());
         return null;
+    }
+}
+
+/**
+ * A crossposted note with its own "who can reply / quote" choice
+ * (api/ap-post-policy.php) gets the matching Bluesky threadgate and postgate,
+ * written under the post's own record key as Bluesky requires. Best effort:
+ * a failure leaves the Bluesky copy open and is logged.
+ */
+function ap_bsky_apply_post_policy(string $noteId, string $bskyUri, ?int $ownerUserId): void
+{
+    try {
+        require_once __DIR__ . '/ap-post-policy.php';
+        $policy = ap_post_policy_for_note($noteId);
+        if ($policy === null || ($policy['reply'] === 'anyone' && $policy['quote'] === 'anyone')) {
+            return;
+        }
+        if (!preg_match('#^at://(did:[^/]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:~-]+)$#', $bskyUri, $m)) {
+            return;
+        }
+        $owner = (int) ($ownerUserId ?? 0);
+        if ($owner < 1 && function_exists('ap_db_owner_user_id_for_actor')) {
+            $owner = ap_db_owner_user_id_for_actor((string) preg_replace('#/notes/.*$#', '', $noteId));
+        }
+        $session = $owner > 0 ? ap_bsky_session_row($owner) : null;
+        if ($session === null || (string) ($session['did'] ?? '') !== $m[1]) {
+            return;
+        }
+        $st = ap_db()->prepare('SELECT in_reply_to FROM outbox_notes WHERE id = ? LIMIT 1');
+        $st->execute([$noteId]);
+        $isReply = trim((string) ($st->fetchColumn() ?: '')) !== '';
+        foreach (ap_post_policy_bsky_records($bskyUri, $policy, $isReply) as $rec) {
+            $res = ap_bsky_account_xrpc($owner, 'com.atproto.repo.putRecord', 'POST', null, [
+                'repo' => $m[1],
+                'collection' => $rec['collection'],
+                'rkey' => $m[2],
+                'record' => $rec['record'],
+            ]);
+            if (empty($res['ok'])) {
+                error_log('[ap-bsky] ' . $rec['collection'] . ' failed: ' . (string) ($res['error'] ?? ''));
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] post policy gates: ' . $e->getMessage());
     }
 }
 

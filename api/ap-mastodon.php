@@ -3118,17 +3118,27 @@ function ap_masto_api(string $method, string $path): void
         $visibility = function_exists('ap_normalize_visibility')
             ? ap_normalize_visibility($visibility)
             : (in_array($visibility, ['public', 'unlisted', 'private', 'local'], true) ? $visibility : 'public');
-        $res = ap_publish_status_text(
-            $status,
-            $inReplyTo,
-            null,
-            $mediaIds,
-            $spoiler,
-            $sensitive,
-            $quoteObjectId,
-            $poll,
-            $visibility
-        );
+        // Mastodon 4.5 quote_approval_policy (public | followers | nobody).
+        // Clients send "public" by default, so only a narrower choice
+        // overrides the account setting.
+        require_once __DIR__ . '/ap-post-policy.php';
+        $quoteApproval = ap_post_policy_normalize($in['quote_approval_policy'] ?? null);
+        ap_post_policy_pending_set(['quote' => $quoteApproval !== 'anyone' ? $quoteApproval : null]);
+        try {
+            $res = ap_publish_status_text(
+                $status,
+                $inReplyTo,
+                null,
+                $mediaIds,
+                $spoiler,
+                $sensitive,
+                $quoteObjectId,
+                $poll,
+                $visibility
+            );
+        } finally {
+            ap_post_policy_pending_set(null);
+        }
         if (empty($res['ok'])) {
             ap_masto_json(['error' => $res['error'] ?? 'Could not post'], 422);
         }
