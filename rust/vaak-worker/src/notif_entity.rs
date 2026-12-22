@@ -56,6 +56,10 @@ pub struct NotifInput {
     pub media_urls: String,
     pub spoiler: String,
     pub sensitive: bool,
+    /// Emoji reaction (`:shortcode:` or a Unicode emoji), else empty.
+    pub reaction: String,
+    /// Picture of a custom `:shortcode:` reaction, else empty.
+    pub reaction_url: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1248,6 +1252,9 @@ fn one_notification(item: &NotifInput, facts: &PageFacts, owner: &OwnerView) -> 
     if zap_sats > 0 {
         entity["vaak_zap_sats"] = json!(zap_sats);
     }
+    if item.type_name == "favourite" && !item.reaction.is_empty() {
+        entity["vaak_emoji_reaction"] = json!({"name": item.reaction, "url": item.reaction_url});
+    }
     Some(entity)
 }
 
@@ -2169,6 +2176,8 @@ mod tests {
             media_urls: String::new(),
             spoiler: String::new(),
             sensitive: false,
+            reaction: String::new(),
+            reaction_url: String::new(),
         }
     }
 
@@ -2414,6 +2423,8 @@ mod tests {
             media_urls: json_string(item, "media_urls"),
             spoiler: json_string(item, "spoiler"),
             sensitive: item.get("sensitive").and_then(Value::as_bool).unwrap_or(false),
+            reaction: String::new(),
+            reaction_url: String::new(),
         }
     }
 

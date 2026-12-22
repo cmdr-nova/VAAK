@@ -59,7 +59,13 @@ function ap_action_queue_enqueue(
             $sameConfirmed = $old['confirmed_state'] !== null
                 && (int) $old['confirmed_state'] === (int) $desired
                 && in_array($oldStatus, ['succeeded', 'pending'], true);
-            if ($sameDesiredInFlight || ($sameConfirmed && (int) $old['desired_state'] === (int) $desired)) {
+            // A like that changes its reaction emoji is new work, not a repeat.
+            $emojiChanged = false;
+            if ($platform === 'fedi' && $kind === 'like' && $desired) {
+                $oldPayload = json_decode((string) ($old['payload_json'] ?? '{}'), true) ?: [];
+                $emojiChanged = (string) ($oldPayload['emoji'] ?? '') !== (string) ($payload['emoji'] ?? '');
+            }
+            if (!$emojiChanged && ($sameDesiredInFlight || ($sameConfirmed && (int) $old['desired_state'] === (int) $desired))) {
                 $db->commit();
                 return ['ok' => true, 'id' => (int) $old['id'], 'revision' => (int) $old['revision'],
                     'status' => (string) $old['status'], 'coalesced' => true,
@@ -337,18 +343,34 @@ function ap_action_queue_execute(array $row, array $payload, array $receipt): ar
                 $actor = (string) ($payload['target_actor'] ?? '');
                 if (!preg_match('/^\d+$/', $sid)) return ['ok' => false, 'error' => 'Invalid Fediverse status reference.'];
                 if ($want) {
+                    require_once __DIR__ . '/ap-reactions.php';
+                    // '' is a plain like; an emoji makes it a reaction.
+                    $emoji = ap_reaction_emoji_normalize($payload['emoji'] ?? null) ?? '';
+                    $prev = ap_masto_favourite_row($sid, $owner);
+                    $prevLike = is_array($prev) ? (string) ($prev['like_activity_id'] ?? '') : '';
+                    $prevEmoji = ap_masto_favourite_emoji($owner, $sid);
                     $likeId = null;
                     if ($actor !== '' && $obj !== '' && !ap_action_queue_is_own_object($obj)) {
                         $localActor = rtrim(ap_local_actor_id(), '/');
+                        // Changing the emoji takes the old reaction back first,
+                        // as Misskey and Akkoma allow one reaction per post.
+                        if ($prevLike !== '' && $prevEmoji !== $emoji) {
+                            $undo = ap_cmdr_send_undo_like($prevLike, $obj, $actor,
+                                $localActor . '/undos/queue-react-' . (int) $row['id'] . '-' . (int) $row['revision']);
+                            if (empty($undo['ok'])) return ['ok' => false, 'error' => (string) ($undo['error'] ?? 'Fediverse reaction change failed.')];
+                        }
                         $stableLikeId = $localActor . '/likes/queue-' . (int) $row['id'] . '-' . (int) $row['revision'];
-                        $sent = ap_cmdr_send_like($obj, $actor, $stableLikeId);
+                        $sent = ap_cmdr_send_like($obj, $actor, $stableLikeId, $emoji !== '' ? $emoji : null);
                         if (empty($sent['ok'])) return ['ok' => false, 'error' => (string) ($sent['error'] ?? 'Fediverse like delivery failed.')];
                         $likeId = $sent['like_id'] ?? null;
                     }
                     ap_masto_favourite_add($sid, $obj, $actor !== '' ? $actor : null, is_string($likeId) ? $likeId : null, $owner);
-                    return ['ok' => true, 'receipt' => ['like_activity_id' => (string) ($likeId ?? ''), 'object_id' => $obj, 'target_actor' => $actor]];
+                    ap_masto_favourite_set_emoji($owner, $sid, $obj, $emoji);
+                    return ['ok' => true, 'receipt' => ['like_activity_id' => (string) ($likeId ?? ''), 'object_id' => $obj, 'target_actor' => $actor, 'emoji' => $emoji]];
                 }
                 $prev = ap_masto_favourite_remove($sid, $owner, $obj !== '' ? $obj : null);
+                require_once __DIR__ . '/ap-reactions.php';
+                ap_masto_favourite_set_emoji($owner, $sid, $obj, '');
                 $likeId = (string) ($prev['like_activity_id'] ?? $receipt['like_activity_id'] ?? '');
                 if ($likeId !== '' && $obj !== '' && $actor !== '') {
                     $localActor = rtrim(ap_local_actor_id(), '/');

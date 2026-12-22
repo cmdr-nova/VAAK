@@ -88,6 +88,32 @@ fn zaps_stack_apart_from_likes_and_sum_their_sats() {
 }
 
 #[test]
+fn reactions_stack_by_emoji_and_show_it() {
+    let note = "https://mkultra.monster/users/you/notes/abc";
+    let react = |id: &str, who: &str, name: &str, url: &str| {
+        let mut row = fav(id, who, &format!("https://m.test/users/{who}"), note);
+        row["vaak_emoji_reaction"] = json!({"name": name, "url": url});
+        row
+    };
+    let rows = vec![
+        react("40", "a", "🔥", ""),
+        fav("41", "b", "https://m.test/users/b", note),
+        react("42", "c", "🔥", ""),
+        react("43", "d", ":blobcat:", "https://m.test/emoji/blobcat.png"),
+        react("44", "e", "<b>", "javascript:alert(1)"),
+    ];
+    let grouped = group_notification_rows(&rows);
+    assert_eq!(grouped.len(), 4, "🔥, plain likes, :blobcat: and the odd one stack apart");
+    assert!(paint_grouped_card(&grouped[0], "").contains("2 people reacted 🔥 to your post"));
+    assert!(paint_grouped_card(&grouped[1], "").contains("liked your post"));
+    let custom = paint_notif_card(&rows[3], "");
+    assert!(custom.contains("reacted <img class=\"custom-emoji notif-reaction-emoji\" src=\"https://m.test/emoji/blobcat.png\" alt=\":blobcat:\""));
+    let odd = paint_notif_card(&rows[4], "");
+    assert!(odd.contains("reacted &lt;b&gt; to your"), "names are escaped");
+    assert!(!odd.contains("javascript:"), "only https pictures");
+}
+
+#[test]
 fn does_not_group_mentions() {
     let rows = vec![json!({
         "id": "1",

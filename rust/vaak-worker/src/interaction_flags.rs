@@ -375,6 +375,31 @@ fn apply_one_with_twins(
     }
 }
 
+/// The account's own reaction emoji on a liked post (`masto_favourites.emoji`)
+/// as `vaak_my_reaction`; a plain like or no like clears it.
+fn stamp_reaction(st: &mut Value, react: &std::collections::HashMap<String, String>, twins: &Twins) {
+    let mut emoji = String::new();
+    if st.get("favourited").and_then(Value::as_bool) == Some(true) && !react.is_empty() {
+        let mut sids = HashSet::new();
+        let mut oids = HashSet::new();
+        collect_keys(st, &mut sids, &mut oids);
+        expand_twins(twins, &mut sids, &mut oids);
+        if let Some(found) = sids.iter().chain(oids.iter()).find_map(|k| react.get(k)) {
+            emoji = found.clone();
+        }
+    }
+    if let Some(map) = st.as_object_mut() {
+        if emoji.is_empty() {
+            map.remove("vaak_my_reaction");
+        } else {
+            map.insert("vaak_my_reaction".into(), json!(emoji));
+        }
+    }
+    if let Some(inner) = st.get_mut("reblog").filter(|v| v.is_object()) {
+        stamp_reaction(inner, react, twins);
+    }
+}
+
 async fn load_viewer_did(db: &Client, owner: i64) -> Option<String> {
     if owner < 1 {
         return None;
@@ -399,12 +424,13 @@ async fn load_hits(
     owner: i64,
     status_ids: &[String],
     object_ids: &[String],
-) -> Result<(HashSet<String>, HashSet<String>, HashSet<String>)> {
+) -> Result<Hits> {
     let mut fav = HashSet::new();
     let mut bm = HashSet::new();
     let mut rb = HashSet::new();
+    let mut react = std::collections::HashMap::new();
     if owner < 1 {
-        return Ok((fav, bm, rb));
+        return Ok((fav, bm, rb, react));
     }
 
     let fav_status = async {
@@ -455,9 +481,28 @@ async fn load_hits(
             &[&owner, &object_ids],
         ).await.context("select masto_reblogs by object_id")
     };
-    let (fav_status, bm_status, rb_status, fav_object, bm_object, rb_object) = tokio::try_join!(
-        fav_status, bm_status, rb_status, fav_object, bm_object, rb_object,
+    // Own emoji reactions (masto_favourite_reactions). Missing table or a
+    // failed read shows plain hearts, never an error.
+    let reactions = async {
+        if status_ids.is_empty() && object_ids.is_empty() { return Ok::<_, anyhow::Error>(Vec::new()); }
+        Ok(db.query(
+            "SELECT status_id, object_id, emoji FROM masto_favourite_reactions
+             WHERE owner_user_id = $1::bigint AND (status_id = ANY($2) OR object_id = ANY($3))",
+            &[&owner, &status_ids, &object_ids],
+        ).await.unwrap_or_default())
+    };
+    let (fav_status, bm_status, rb_status, fav_object, bm_object, rb_object, reactions) = tokio::try_join!(
+        fav_status, bm_status, rb_status, fav_object, bm_object, rb_object, reactions,
     )?;
+    for row in reactions {
+        let emoji: String = row.get(2);
+        let sid: String = row.get(0);
+        let oid: String = row.get(1);
+        remember_reaction(&mut react, &sid, Some(emoji.clone()));
+        if !oid.is_empty() {
+            remember_reaction(&mut react, &oid, Some(emoji));
+        }
+    }
     for row in fav_status {
         let sid: String = row.get(0);
         push_key(&mut fav, &sid);
@@ -483,7 +528,18 @@ async fn load_hits(
         if let Some(oid) = oid { push_key(&mut rb, &oid); }
     }
 
-    Ok((fav, bm, rb))
+    Ok((fav, bm, rb, react))
+}
+
+type Hits = (HashSet<String>, HashSet<String>, HashSet<String>, std::collections::HashMap<String, String>);
+
+fn remember_reaction(react: &mut std::collections::HashMap<String, String>, raw: &str, emoji: Option<String>) {
+    let Some(emoji) = emoji.filter(|e| !e.is_empty()) else { return };
+    let mut keys = HashSet::new();
+    push_key(&mut keys, raw);
+    for key in keys {
+        react.insert(key, emoji.clone());
+    }
 }
 
 /// Overlay this owner's fav/boost/bookmark state onto Mastodon-shaped statuses.
@@ -506,25 +562,26 @@ pub async fn apply_to_statuses(db: &Client, owner_user_id: i64, statuses: &mut [
                 }
             }
             if status_ids.is_empty() && object_ids.is_empty() {
-                Ok::<_, anyhow::Error>((HashSet::new(), HashSet::new(), HashSet::new(), Twins::new()))
+                Ok::<_, anyhow::Error>((HashSet::new(), HashSet::new(), HashSet::new(), Default::default(), Twins::new()))
             } else {
                 let twins = load_twins(db, &object_ids).await;
                 expand_twins(&twins, &mut status_ids, &mut object_ids);
                 let sid_list: Vec<String> = status_ids.into_iter().collect();
                 let oid_list: Vec<String> = object_ids.into_iter().collect();
-                let (fav, bm, rb) = load_hits(db, owner_user_id, &sid_list, &oid_list).await?;
-                Ok((fav, bm, rb, twins))
+                let (fav, bm, rb, react) = load_hits(db, owner_user_id, &sid_list, &oid_list).await?;
+                Ok((fav, bm, rb, react, twins))
             }
         } else {
-            Ok::<_, anyhow::Error>((HashSet::new(), HashSet::new(), HashSet::new(), Twins::new()))
+            Ok::<_, anyhow::Error>((HashSet::new(), HashSet::new(), HashSet::new(), Default::default(), Twins::new()))
         }
     };
     let (viewer_did, hits) = tokio::join!(viewer_did_fut, hits_fut);
-    let (fav, bm, rb, twins) = hits?;
+    let (fav, bm, rb, react, twins) = hits?;
     let did = viewer_did.as_deref();
     for st in statuses.iter_mut() {
         if st.is_object() {
             apply_one_with_twins(st, &fav, &bm, &rb, did, &twins);
+            stamp_reaction(st, &react, &twins);
         }
     }
     // Every painter that gets viewer flags also gets the same engagement
@@ -781,5 +838,17 @@ mod tests {
         );
         assert_eq!(cleared["favourited"], json!(false));
         assert!(cleared.get("vaak_bsky_like_record").is_none());
+    }
+
+    #[test]
+    fn own_reaction_is_stamped_only_on_liked_posts() {
+        let mut react = std::collections::HashMap::new();
+        react.insert("https://m.test/notes/1".to_string(), "🔥".to_string());
+        let mut liked = json!({"id": "5", "uri": "https://m.test/notes/1", "favourited": true});
+        stamp_reaction(&mut liked, &react, &Twins::new());
+        assert_eq!(liked["vaak_my_reaction"], json!("🔥"));
+        let mut unliked = json!({"id": "5", "uri": "https://m.test/notes/1", "favourited": false, "vaak_my_reaction": "🔥"});
+        stamp_reaction(&mut unliked, &react, &Twins::new());
+        assert!(unliked.get("vaak_my_reaction").is_none());
     }
 }

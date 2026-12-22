@@ -3244,11 +3244,20 @@ fn paint_lean_timeline_actions(status: &Value, from: &str, viewer_actor: &str) -
                 if fav { " on" } else { "" },
                 if fav_n > 0 { " has-count" } else { "" }
             );
-            let fav_icon = if fav {
-                "<i class=\"ph-fill ph-heart\" aria-hidden=\"true\"></i>"
+            // An emoji reaction shows the emoji where the filled heart goes.
+            let my_reaction = if fav {
+                crate::notif::reaction_emoji(status.get("vaak_my_reaction").and_then(Value::as_str).unwrap_or(""))
             } else {
-                "<i class=\"ph ph-heart\" aria-hidden=\"true\"></i>"
+                String::new()
             };
+            let fav_icon = if !my_reaction.is_empty() && !my_reaction.starts_with(':') {
+                format!("<span class=\"react-emoji\" aria-hidden=\"true\">{}</span>", esc(&my_reaction))
+            } else if fav {
+                "<i class=\"ph-fill ph-heart\" aria-hidden=\"true\"></i>".to_string()
+            } else {
+                "<i class=\"ph ph-heart\" aria-hidden=\"true\"></i>".to_string()
+            };
+            let fav_cls = if my_reaction.is_empty() { fav_cls } else { format!("{fav_cls} reacted") };
             actions.push_str(&interaction_form(
                 &action_base,
                 if fav {
@@ -3261,9 +3270,9 @@ fn paint_lean_timeline_actions(status: &Value, from: &str, viewer_actor: &str) -
                 interaction_uri,
                 actor_ref,
                 &fav_cls,
-                if fav { "Unlike" } else { "Like" },
-                if fav { "Unlike" } else { "Like" },
-                fav_icon,
+                if my_reaction.is_empty() { if fav { "Unlike" } else { "Like" } } else { "Remove reaction" },
+                if my_reaction.is_empty() { if fav { "Unlike" } else { "Like" } } else { "Remove reaction" },
+                &fav_icon,
                 &action_count_html(fav_n),
                 &format!(" {eng_attr}=\"1\" data-eng-count=\"{fav_n}\""),
             ));

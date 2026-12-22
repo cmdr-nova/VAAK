@@ -136,6 +136,7 @@ function vaak_migrate_deploy_sql_files(string $apiRoot): array
         '20261215_dm_peer_requests_postgres.sql',
         '20261220_nostr_outbox_postgres.sql',
         '20261221_bsky_follow_mirror_optout_postgres.sql',
+        '20261222_favourite_reactions_postgres.sql',
     ];
     $files = [];
     $migrations = $root . DIRECTORY_SEPARATOR . 'migrations' . DIRECTORY_SEPARATOR;
