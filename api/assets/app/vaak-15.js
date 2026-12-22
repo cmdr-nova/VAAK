@@ -734,17 +734,10 @@
       try { liveForm.setAttribute('action', window.vaakComposeActionUrl()); } catch (e) {}
       ensureComposeAsLine(liveForm);
     }
-    const transitionToken = ++composeModalTransitionToken;
+    ++composeModalTransitionToken;
     modal.hidden = false;
     modal.inert = false;
     modal.setAttribute('aria-hidden', 'false');
-    if (!modal.classList.contains('open')) {
-      requestAnimationFrame(() => {
-        if (transitionToken === composeModalTransitionToken && !modal.hidden) {
-          modal.classList.add('open');
-        }
-      });
-    }
     const restoreScroll = () => {
       try { window.scrollTo(0, savedWindowY); } catch (e) {}
       if (feedEl) feedEl.scrollTop = savedFeedTop;
@@ -752,13 +745,22 @@
     restoreScroll();
     if (typeof window.vaakSyncComposeNostr === 'function') window.vaakSyncComposeNostr();
     const ta = document.getElementById('compose-content');
+    // Size the text box before the slide starts: measuring it mid-animation
+    // forced a layout on the first frame and made the pop-out hitch.
+    if (ta) {
+      clampComposeTextarea();
+      autoGrowComposeTextarea();
+      vaakUpdateComposeCharCount();
+    }
+    if (!modal.classList.contains('open')) {
+      // Commit the closed state (the shell may have just left display:none),
+      // then flip to open in the same frame so the fade always runs from 0.
+      void modal.offsetWidth;
+      modal.classList.add('open');
+    }
     if (ta) {
       requestAnimationFrame(() => {
         if (typeof window.vaakSyncComposeNostr === 'function') window.vaakSyncComposeNostr();
-        restoreScroll();
-        clampComposeTextarea();
-        autoGrowComposeTextarea();
-        vaakUpdateComposeCharCount();
         if (!opts.skipFocus) {
           try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
         }
@@ -1488,21 +1490,40 @@
       ep.hidden = true;
       if (et) et.setAttribute('aria-expanded', 'false');
     }
-    if (!skipDraftOnClose && composeHasDraftableContent()) {
-      const saved = await saveComposeDraft({ silent: false });
-      // Never wipe the composer after a failed draft — mobile users lose videos that way.
-      if (saved && saved.ok) {
-        try { localStorage.removeItem(COMPOSE_LS_KEY); } catch (e) {}
-      } else if (!(saved && saved.skipped)) {
-        return;
-      }
-    }
+    // Fade out at once and save the draft alongside, instead of holding the
+    // pop-out on screen for the whole save round trip.
+    const draftSave = (!skipDraftOnClose && composeHasDraftableContent())
+      ? saveComposeDraft({ silent: false })
+      : null;
     skipDraftOnClose = false;
     const transitionToken = ++composeModalTransitionToken;
     modal.classList.remove('open');
     modal.setAttribute('aria-hidden', 'true');
     modal.inert = true;
-    const finishClose = () => {
+    let fadeDone = false;
+    const finishClose = async () => {
+      if (fadeDone) return;
+      fadeDone = true;
+      if (draftSave) {
+        const saved = await draftSave;
+        if (transitionToken !== composeModalTransitionToken || modal.classList.contains('open')) {
+          // Opened again before the save came back: the draft id the save just
+          // wrote belongs to the closed draft, not to whatever is open now.
+          if (saved && saved.ok) {
+            if (draftIdField) draftIdField.value = '';
+            if (draftMediaField) draftMediaField.value = '';
+          }
+          return;
+        }
+        if (saved && saved.ok) {
+          try { localStorage.removeItem(COMPOSE_LS_KEY); } catch (e) {}
+        } else if (!(saved && saved.skipped)) {
+          // Never wipe the composer after a failed draft (mobile users lose
+          // videos that way): bring it back with the text still in it.
+          openModal({ skipBackup: true });
+          return;
+        }
+      }
       if (transitionToken !== composeModalTransitionToken || modal.classList.contains('open')) return;
       if (typeof window.__apResetComposeChrome === 'function') {
         try { window.__apResetComposeChrome(); } catch (e) {}

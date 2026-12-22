@@ -1677,13 +1677,15 @@
     .compose-modal {
       position: fixed; inset: 0; z-index: 90;
       display: flex; align-items: flex-end; justify-content: center;
-      padding: 1rem; background: rgba(0,0,0,.55); backdrop-filter: blur(4px);
+      /* No backdrop-filter: re-blurring the whole timeline on every frame of
+         the fade was what made the pop-out stutter in and out. */
+      padding: 1rem; background: rgba(0,0,0,.62);
       opacity: 0; visibility: hidden; pointer-events: none;
-      transition: opacity .18s ease, visibility 0s linear .18s;
+      transition: opacity .14s ease-in, visibility 0s linear .14s;
     }
     .compose-modal.open {
       opacity: 1; visibility: visible; pointer-events: auto;
-      transition: opacity .18s ease, visibility 0s;
+      transition: opacity .16s ease-out, visibility 0s;
     }
     .compose-modal__panel {
       width: min(560px, 100%);
@@ -1694,14 +1696,17 @@
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 16px 16px 12px 12px;
-      box-shadow: 0 20px 60px rgba(0,0,0,.45);
+      box-shadow: 0 16px 40px rgba(0,0,0,.4);
       padding: 1rem 1.1rem 1.15rem;
       margin-bottom: .5rem;
       box-sizing: border-box;
-      transform: translateY(14px) scale(.985);
-      transition: transform .2s cubic-bezier(.2,.75,.25,1);
+      transform: translateY(10px);
+      transition: transform .16s cubic-bezier(.2,.75,.25,1);
     }
-    .compose-modal.open .compose-modal__panel { transform: translateY(0) scale(1); }
+    /* Own compositor layer for the pop-out slide, so the timeline under it
+       isn't repainted each frame. Not on the inline feed composer. */
+    .compose-modal__panel:not(.compose-inline-panel) { will-change: transform; }
+    .compose-modal.open .compose-modal__panel { transform: translateY(0); }
     .compose-modal__panel > .composer {
       flex: 1 1 auto;
       min-height: 0;
@@ -1802,8 +1807,8 @@
        box takes all the spare room instead of sitting at ~4 lines. */
     .compose-modal__panel:not(.compose-inline-panel) {
       width: min(600px, 100%);
-      height: min(90dvh, 760px);
-      max-height: min(90dvh, 760px);
+      height: min(84dvh, 640px);
+      max-height: min(84dvh, 640px);
     }
     .compose-modal__panel:not(.compose-inline-panel) #compose-media-hint:empty { display: none; }
     .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions > div:last-child { margin-left: auto; }
