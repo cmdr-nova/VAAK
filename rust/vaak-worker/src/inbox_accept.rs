@@ -427,7 +427,7 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
     }
     // Cutover F3/F5 shadow: what Rust expects the drain's router to return.
     let predicted = if !mismatch && crate::inbox_route_shadow::enabled() {
-        crate::inbox_route_shadow::predict(&db, body, uri.path()).await
+        crate::inbox_route_shadow::predict(&db, body, uri.path(), &key_id).await
     } else {
         None
     };

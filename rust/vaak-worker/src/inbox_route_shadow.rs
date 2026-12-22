@@ -158,10 +158,22 @@ async fn query(db: &Client, ids: &[String]) -> anyhow::Result<&'static str> {
     Ok(outcome(events, mentions))
 }
 
+/// Whether any Create row of this object exists (`ap_metrics_record` then
+/// backfills it instead of inserting, which stays PHP's job).
+async fn create_row_exists(db: &Client, doc: &Value) -> anyhow::Result<bool> {
+    let Some(oid) = doc.get("object").and_then(as_id) else { return Ok(true) };
+    let oid = oid.trim_end_matches('/').to_string();
+    let slash = format!("{oid}/");
+    let row = db
+        .query_one("SELECT EXISTS (SELECT 1 FROM events WHERE type = 'Create' AND (object_id = $1 OR object_id = $2))", &[&oid, &slash])
+        .await?;
+    Ok(row.get(0))
+}
+
 /// The predicted router result for this body, or None when it is neither a
 /// Delete/Tombstone nor a like or boost of a local note, or the lookup fails
 /// or is slow. `path` is the inbox path (a personal inbox picks the owner).
-pub(crate) async fn predict(db: &Client, body: &[u8], path: &str) -> Option<String> {
+pub(crate) async fn predict(db: &Client, body: &[u8], path: &str, key_id: &str) -> Option<String> {
     let doc: Value = serde_json::from_slice(body).ok()?;
     if let Some(r) = crate::inbox_route_response::classify(&doc) {
         return match tokio::time::timeout(PREDICT_TIMEOUT, crate::inbox_route_response::predict(db, &r)).await {
@@ -174,7 +186,23 @@ pub(crate) async fn predict(db: &Client, body: &[u8], path: &str) -> Option<Stri
         };
     }
     if let Some(r) = crate::inbox_route_create::predict_stored(&doc) {
-        return Some(r);
+        if !r.starts_with("log {") {
+            return Some(r);
+        }
+        // Switch step 0: would the Create write switch take it?
+        let verdict = match crate::inbox_route_create::gate(&doc, key_id) {
+            Err(why) => why,
+            Ok(()) => match tokio::time::timeout(PREDICT_TIMEOUT, create_row_exists(db, &doc)).await {
+                Ok(Ok(false)) => "ok",
+                Ok(Ok(true)) => "existing_row",
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "inbox route shadow create row lookup failed");
+                    "lookup"
+                }
+                Err(_) => "lookup",
+            },
+        };
+        return Some(crate::inbox_route_create::with_gate(&r, verdict));
     }
     if let Some(target) = follow_target(&doc) {
         // None from the lookup: no active local account (PHP falls through).

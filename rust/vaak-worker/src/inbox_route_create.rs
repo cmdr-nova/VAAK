@@ -29,6 +29,11 @@
 //! differ on is left alone: a `Link` attachment (it adds to the summary), a
 //! `url` array (PHP scores renditions), a 3D model, an unusual URL, or no
 //! usable URL at all (PHP then fetches the post). The fan-out is a later slice.
+//!
+//! Switch step 0 ([`gate`]): which `log` Creates the first write switch
+//! would take. Only shadowed: the prediction carries `"e": "ok"` or the
+//! reason Rust would hand the delivery to PHP, and the drain counts both
+//! against what PHP stored.
 
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -184,6 +189,46 @@ pub(crate) fn predict_stored(doc: &Value) -> Option<String> {
         },
         _ => result.to_string(),
     })
+}
+
+/// Switch step 0: whether the first Create write switch would take this
+/// delivery, or why it would leave it to PHP. Only for a `log` prediction
+/// with row fields (public Note, plain text or media). What each rule keeps
+/// on PHP: `relayed` (PHP refetches from the origin), `object_host` (the
+/// Note lives on another host), `bridge` (Bridgy copies feed the link
+/// dedupe index), `emoji` (custom emoji ingest), `local_ref` (any mention
+/// of this server, a wider net than `touches_local`).
+pub(crate) fn gate(doc: &Value, key_id: &str) -> Result<(), &'static str> {
+    use crate::inbox_accept::host_of;
+    let actor = doc.get("actor").and_then(as_id).ok_or("no_actor")?;
+    let actor_host = host_of(&actor).ok_or("no_actor")?;
+    if host_of(key_id).as_deref() != Some(actor_host.as_str()) {
+        return Err("relayed");
+    }
+    let object = doc.get("object").and_then(as_id).ok_or("object_host")?;
+    if host_of(&object).as_deref() != Some(actor_host.as_str()) {
+        return Err("object_host");
+    }
+    if actor_host == "brid.gy" || actor_host.ends_with(".brid.gy") {
+        return Err("bridge");
+    }
+    if let Some(Value::Object(obj)) = doc.get("object") {
+        if tags(obj).iter().any(|t| t.get("type").and_then(Value::as_str) == Some("Emoji")) {
+            return Err("emoji");
+        }
+    }
+    if serde_json::to_string(doc).unwrap_or_default().to_ascii_lowercase().contains("mkultra.monster") {
+        return Err("local_ref");
+    }
+    Ok(())
+}
+
+/// The stored prediction with the gate verdict added (`"e"`).
+pub(crate) fn with_gate(stored: &str, verdict: &str) -> String {
+    let Some(json) = stored.strip_prefix("log ") else { return stored.to_string() };
+    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(json) else { return stored.to_string() };
+    fields.insert("e".to_string(), Value::String(verdict.to_string()));
+    format!("log {}", Value::Object(fields))
 }
 
 /// First 16 hex chars of sha256, as PHP `substr(hash('sha256', $s), 0, 16)`.
@@ -514,6 +559,37 @@ mod tests {
         // An audio file with no media hint is not media, but it is the only one: PHP fetches.
         let note = json!({"type": "Note", "content": "x", "attachment": [{"type": "Audio", "url": "https://r.test/a.mp3"}]});
         assert_eq!(row_fields(&create(note, json!([PUB]), json!([]))), None);
+    }
+
+    #[test]
+    fn gate_rules() {
+        let doc = |actor: &str, object: Value| json!({"type": "Create", "actor": actor, "object": object, "to": [PUB]});
+        let note = |id: &str| json!({"id": id, "type": "Note", "content": "<p>hi</p>"});
+        let key = "https://a.example/users/x#main-key";
+        assert_eq!(gate(&doc("https://a.example/users/x", note("https://a.example/n/1")), key), Ok(()));
+        assert_eq!(gate(&doc("https://a.example/users/x", note("https://a.example/n/1")), "https://relay.example/actor#k"), Err("relayed"));
+        assert_eq!(gate(&doc("https://a.example/users/x", note("https://b.example/n/1")), key), Err("object_host"));
+        assert_eq!(
+            gate(&doc("https://bsky.brid.gy/r/x", note("https://bsky.brid.gy/n/1")), "https://bsky.brid.gy/r/x#key"),
+            Err("bridge")
+        );
+        let mut emoji = note("https://a.example/n/1");
+        emoji["tag"] = json!([{"type": "Emoji", "name": ":blob:"}]);
+        assert_eq!(gate(&doc("https://a.example/users/x", emoji), key), Err("emoji"));
+        let mut link = note("https://a.example/n/1");
+        link["content"] = json!("<p>see https://MKULTRA.monster/blog</p>");
+        assert_eq!(gate(&doc("https://a.example/users/x", link), key), Err("local_ref"));
+        assert_eq!(gate(&json!({"type": "Create", "object": note("https://a.example/n/1")}), key), Err("no_actor"));
+    }
+
+    #[test]
+    fn with_gate_adds_the_verdict() {
+        let s = with_gate(r#"log {"s":"ab","m":null}"#, "ok");
+        let v: Value = serde_json::from_str(s.strip_prefix("log ").unwrap()).unwrap();
+        assert_eq!(v["e"], "ok");
+        assert_eq!(v["s"], "ab");
+        assert_eq!(with_gate("local_observe", "ok"), "local_observe");
+        assert_eq!(with_gate("log", "ok"), "log");
     }
 
     #[test]
