@@ -3899,3 +3899,10 @@
 :root[data-contrast="high"] :is(.feed-body, .body, .bio, .notification-post) a { text-decoration: underline; text-underline-offset: .15em; }
 :root[data-contrast="high"] :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
 :root[data-contrast="high"] :is(input, select, textarea) { border-color: #9a9a9a; }
+/* A trailing wall of hashtags folds into one line (rust tag_fold.rs). */
+.tag-fold { margin: .35rem 0 0; white-space: normal; }
+.tag-fold__summary { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; list-style: none; font-size: .82rem; color: var(--muted); padding: .1rem .55rem; border: 1px solid var(--border); border-radius: 999px; }
+.tag-fold__summary::-webkit-details-marker { display: none; }
+.tag-fold__summary::before { content: "#"; font-weight: 700; color: var(--primary); }
+.tag-fold[open] .tag-fold__summary { margin-bottom: .35rem; }
+.tag-fold__tags, .tag-fold__tags p { margin: 0; }

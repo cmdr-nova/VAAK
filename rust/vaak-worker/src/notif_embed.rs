@@ -4402,11 +4402,13 @@ pub fn paint_lean_embed_from(
         body_inner.push_str(&ask_answer_html(&answer, from));
     } else if content_looks_like_html(content_trim) {
         let prepared = emoji_text_nodes(&prepare_feed_body_html(content_trim, from), &body_emoji);
+        let prepared = crate::tag_fold::fold(&prepared);
         body_inner.push_str(&format!(
             "<div class=\"body feed-body feed-body--html\">{prepared}</div>"
         ));
     } else if !plain.is_empty() {
         let linked = emoji_text_nodes(&linkify_text_segment(&esc(&plain), from), &body_emoji);
+        let linked = crate::tag_fold::fold(&linked);
         body_inner.push_str(&format!(
             "<div class=\"body feed-body\" style=\"white-space:pre-wrap\">{linked}</div>"
         ));

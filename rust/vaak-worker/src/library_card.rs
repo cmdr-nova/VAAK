@@ -392,7 +392,7 @@ pub(crate) fn feed_quote_embed(status: &Value, facts: &CardFacts, silent: bool) 
     let has_media = status.get("media_attachments").and_then(Value::as_array).is_some_and(|m| !m.is_empty());
     let text = if quote_placeholder_hidden(&scrubbed, has_media) { "" } else { php_trim(&scrubbed) };
     let mut body = String::new();
-    if !text.is_empty() { body.push_str(&format!("<div class=\"body feed-body\" style=\"white-space:pre-wrap\">{}</div>", body_text(&text, view, status.get("mentions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]), &facts.owner_actor)?)); }
+    if !text.is_empty() { body.push_str(&format!("<div class=\"body feed-body\" style=\"white-space:pre-wrap\">{}</div>", crate::tag_fold::fold(&body_text(&text, view, status.get("mentions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]), &facts.owner_actor)?))); }
     let media = status.get("media_attachments").and_then(Value::as_array).cloned().unwrap_or_default();
     if !media.is_empty() {
         let normalized = media.iter().filter(|item| item.is_object()).map(|item| {
@@ -835,7 +835,7 @@ fn render_core_mode(status:&Value,facts:&CardFacts,direct:Option<&crate::direct_
         question["answer"] = Value::String(String::new());
         body.push_str(&ask_html(&question)?);
     }
-    if !text.is_empty() { body.push_str(&format!("<div class=\"body feed-body\" style=\"white-space:pre-wrap\">{}</div>", linked_body_html(&text,st,facts)?)); }
+    if !text.is_empty() { body.push_str(&format!("<div class=\"body feed-body\" style=\"white-space:pre-wrap\">{}</div>", crate::tag_fold::fold(&linked_body_html(&text,st,facts)?))); }
     let media = st.get("media_attachments").and_then(Value::as_array).cloned().unwrap_or_default();
     let paint_media = st.get("quote").and_then(|quote| quote.get("quoted_status")).filter(|quoted| quoted.is_object())
         .map(|quoted| crate::quote_media::outer_attachments_for_quote(st, quoted)).unwrap_or_else(|| media.clone());

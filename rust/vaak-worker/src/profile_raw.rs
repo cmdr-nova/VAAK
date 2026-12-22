@@ -205,6 +205,7 @@ fn render_core(n:&Value,f:&RawProfileFacts)->Result<String>{
    let found=f.body_mentions.as_ref().filter(|found|found.source()==plain).ok_or_else(||anyhow::anyhow!("PHP fallback: raw body mention discovery absent"))?;
    card::linked_discovered_presentation(found,&status,view,&emoji)?
   }else{card::linked_body_presentation(&plain,&status,view,&facts.owner_actor,&emoji)?};
+  let linked=crate::tag_fold::fold(&linked);
   inner.push_str(&format!("<div class=\"body feed-body\" style=\"white-space:pre-wrap\">{linked}</div>"));
  }
  let media=raw_media(obj,f);
