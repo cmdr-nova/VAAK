@@ -2233,7 +2233,20 @@ fn materialize_outbox(
 /// This keeps quote-boosts from degrading to a bare `quote_object` URL while
 /// remaining cache/DB-only and bounded to the current page.
 pub(crate) async fn hydrate_local_quote_targets(db: &Client, statuses: &mut [Value]) -> Result<()> {
-    hydrate_quote_targets_flat(db, statuses).await?;
+    hydrate_quote_targets(db, statuses, false).await
+}
+
+/// Background-rebuild variant: quoted Fediverse authors still unnamed in
+/// `remote_actors` (Mastodon `/ap/users/<snowflake>` with no row, or a
+/// placeholder username) get the same bounded signed fetch as timeline
+/// authors, so the card shows the real name and avatar instead of the bare
+/// host. Request paths keep the cache-only `hydrate_local_quote_targets`.
+async fn hydrate_quote_targets_resolving(db: &Client, statuses: &mut [Value]) -> Result<()> {
+    hydrate_quote_targets(db, statuses, true).await
+}
+
+async fn hydrate_quote_targets(db: &Client, statuses: &mut [Value], resolve_labels: bool) -> Result<()> {
+    hydrate_quote_targets_flat(db, statuses, resolve_labels).await?;
     // A boosted quote keeps its quote on the inner reblog. Without this pass
     // a boost of a quote post never left the "Quoted post @quoted" stub,
     // even after the quoted post or its author was cached.
@@ -2248,14 +2261,14 @@ pub(crate) async fn hydrate_local_quote_targets(db: &Client, statuses: &mut [Val
     if inners.is_empty() {
         return Ok(());
     }
-    let result = hydrate_quote_targets_flat(db, &mut inners).await;
+    let result = hydrate_quote_targets_flat(db, &mut inners, resolve_labels).await;
     for (i, inner) in slots.into_iter().zip(inners) {
         statuses[i]["reblog"] = inner;
     }
     result
 }
 
-async fn hydrate_quote_targets_flat(db: &Client, statuses: &mut [Value]) -> Result<()> {
+async fn hydrate_quote_targets_flat(db: &Client, statuses: &mut [Value], resolve_labels: bool) -> Result<()> {
     let mut targets = Vec::new();
     for st in statuses.iter() {
         if let Some(uri) = st.get("quote").and_then(|q| q.get("quoted_status"))
@@ -2363,6 +2376,11 @@ async fn hydrate_quote_targets_flat(db: &Client, statuses: &mut [Value]) -> Resu
     let fed_actors = fetch_actors_map(db, &fed_actor_ids)
         .await
         .unwrap_or_default();
+    let fed_actors = if resolve_labels {
+        resolve_missing_actor_labels(db, &fed_actor_ids, fed_actors).await
+    } else {
+        fed_actors
+    };
     for (target, event) in fed_quotes {
         if by_target.contains_key(&target) {
             continue;
@@ -5764,7 +5782,7 @@ pub async fn warm_view(
             break;
         }
     }
-    let _ = hydrate_local_quote_targets(&db, &mut statuses).await;
+    let _ = hydrate_quote_targets_resolving(&db, &mut statuses).await;
     crate::nostr::share::attach_quotes(&db, &mut statuses).await;
     crate::nostr::moderation::filter_statuses(&db, owner_user_id, &mut statuses).await;
     crate::recommendations::filter_statuses(&db, owner_user_id, &mut statuses).await?;
