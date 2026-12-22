@@ -3875,6 +3875,17 @@ function ap_masto_event_needs_model_backfill(array $row): bool
     return !preg_match('/\.(glb|gltf)(?:["?#]|$)/i', $media);
 }
 
+/**
+ * Post URLs that never serve an ActivityPub document: the Bluesky app's
+ * pages (a Bluesky parent is read from the AppView, ap-bsky.php) and Nostr
+ * gateways (njump.me).
+ */
+function ap_masto_url_has_no_as2(string $url): bool
+{
+    $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+    return in_array($host, ['bsky.app', 'www.bsky.app', 'njump.me'], true);
+}
+
 function ap_masto_ensure_remote_note_event(string $objectUrl): ?array
 {
     $objectUrl = rtrim(trim($objectUrl), '/');
@@ -3933,6 +3944,13 @@ function ap_masto_ensure_remote_note_event(string $objectUrl): ?array
     // Announce/Like stubs are not enough — fetch the real Note when missing.
     if ($isNoteRow && !$needsReplyBackfill && !$needsPeerTubeMediaBackfill && !$needsContentBackfill) {
         return $existing;
+    }
+
+    // bsky.app and njump.me post pages are HTML for people, never an AS2
+    // document: fetching one only burned ~1 s per try (twice per Ice Cubes
+    // thread open). Answer from what is stored.
+    if (ap_masto_url_has_no_as2($objectUrl)) {
+        return $isNoteRow ? $existing : null;
     }
 
     if (!function_exists('ap_fetch_as2_object')) {
