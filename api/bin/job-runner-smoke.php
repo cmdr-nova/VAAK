@@ -54,7 +54,7 @@ check(!ap_jobs_args_ok($reg['link-preview-warm'], ['https://a', 'https://b']), '
 putenv('VAAK_JOB_SCHEDULE');
 check(ap_jobs_schedule_enabled($reg) === [], 'no schedule on by default');
 $scheduled = array_keys(array_filter($reg, 'ap_jobs_is_scheduled'));
-check(count($scheduled) === 11, 'eleven scheduled types: ' . count($scheduled));
+check(count($scheduled) === 12, 'twelve scheduled types: ' . count($scheduled));
 foreach ($scheduled as $type) {
     $def = $reg[$type];
     check($def['queue'] === 'scheduler' && (int) $def['max_running'] === 1 && (int) $def['attempts'] === 1, "{$type} scheduler shape");
