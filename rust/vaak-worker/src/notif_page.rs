@@ -417,6 +417,8 @@ struct Cand {
     media_urls: String,
     spoiler: String,
     sensitive: bool,
+    /// The emoji of an emoji reaction (`EmojiReact` row), else empty.
+    reaction: String,
 }
 
 struct SourceCursor {
@@ -726,6 +728,54 @@ async fn mark_bsky_hidden_candidates(db: &Client, owner: i64, cands: &mut [Cand]
     }
 }
 
+/// Custom `:shortcode:` reactions take their picture from the reactor's
+/// server (remote_custom_emojis, filled when the reaction arrived).
+async fn reaction_pictures(db: &Client, inputs: &mut [crate::notif_entity::NotifInput]) {
+    let mut hosts: Vec<String> = Vec::new();
+    let mut codes: Vec<String> = Vec::new();
+    for item in inputs.iter() {
+        let Some(code) = item.reaction.strip_prefix(':').and_then(|c| c.strip_suffix(':')) else { continue };
+        let Some(host) = reqwest::Url::parse(&item.actor_id).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else { continue };
+        hosts.push(host);
+        codes.push(code.to_string());
+    }
+    if hosts.is_empty() {
+        return;
+    }
+    let rows = match db
+        .query(
+            "SELECT e.host, e.shortcode, COALESCE(NULLIF(e.static_url, ''), e.url)
+               FROM remote_custom_emojis e
+               JOIN unnest($1::text[], $2::text[]) AS w(host, shortcode)
+                 ON e.host = w.host AND e.shortcode = w.shortcode",
+            &[&hosts, &codes],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::debug!(error = %err, "reaction pictures skipped");
+            return;
+        }
+    };
+    let mut found = std::collections::HashMap::new();
+    for row in rows {
+        let host: String = row.get(0);
+        let code: String = row.get(1);
+        let url: Option<String> = row.get(2);
+        if let Some(url) = url.filter(|u| u.starts_with("https://")) {
+            found.insert((host, code), url);
+        }
+    }
+    for item in inputs.iter_mut() {
+        let Some(code) = item.reaction.strip_prefix(':').and_then(|c| c.strip_suffix(':')) else { continue };
+        let Some(host) = reqwest::Url::parse(&item.actor_id).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else { continue };
+        if let Some(url) = found.get(&(host, code.to_string())) {
+            item.reaction_url = url.clone();
+        }
+    }
+}
+
 async fn load_follow_batch(db: &Client, actor: &str, before: Option<i64>) -> Result<Vec<tokio_postgres::Row>> {
     let slash = format!("{actor}/");
     let sql = if before.is_some() {
@@ -937,6 +987,11 @@ pub async fn load_notification_page(
                     let snow = notif::snowflake_id(Some(&created), id, 5);
                     let actor_trim = actor_id.trim_end_matches('/').to_string();
                     let bsky = is_bluesky(&activity_id, &actor_trim, &object_id);
+                    let reaction = if type_name == "favourite" && activity_type.eq_ignore_ascii_case("emojireact") {
+                        notif::reaction_emoji(&content)
+                    } else {
+                        String::new()
+                    };
                     cands.push(Cand {
                         id: snow,
                         sort,
@@ -956,6 +1011,7 @@ pub async fn load_notification_page(
                         media_urls,
                         spoiler: row_spoiler,
                         sensitive: row_sensitive,
+                        reaction,
                     });
                 }
                 if oldest != i64::MAX {
@@ -1022,6 +1078,7 @@ pub async fn load_notification_page(
                         media_urls: String::new(),
                         spoiler: String::new(),
                         sensitive: false,
+                        reaction: String::new(),
                     });
                 }
                 if oldest != i64::MAX {
@@ -1084,6 +1141,7 @@ pub async fn load_notification_page(
                         media_urls: String::new(),
                         spoiler: String::new(),
                         sensitive: false,
+                        reaction: String::new(),
                     });
                 }
                 sources[2].before = Some(last_local);
@@ -1120,7 +1178,7 @@ pub async fn load_notification_page(
             chosen.push(cand);
         }
     }
-    let inputs: Vec<crate::notif_entity::NotifInput> = chosen.iter().map(|cand| crate::notif_entity::NotifInput {
+    let mut inputs: Vec<crate::notif_entity::NotifInput> = chosen.iter().map(|cand| crate::notif_entity::NotifInput {
         id: cand.id.clone(),
         kind: cand.kind,
         db_id: cand.db_id,
@@ -1137,7 +1195,10 @@ pub async fn load_notification_page(
         media_urls: cand.media_urls.clone(),
         spoiler: cand.spoiler.clone(),
         sensitive: cand.sensitive,
+        reaction: cand.reaction.clone(),
+        reaction_url: String::new(),
     }).collect();
+    reaction_pictures(db, &mut inputs).await;
     let owner_view = crate::notif_entity::OwnerView {
         user_id: owner.user_id,
         actor_id: owner.actor_id.clone(),

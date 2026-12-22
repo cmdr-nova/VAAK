@@ -515,6 +515,25 @@ pub(crate) fn zap_sats(object_id: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// The emoji an `EmojiReact` row stores as its content (PHP
+/// ap_reaction_from_activity): one Unicode emoji or a `:shortcode:`, else "".
+pub(crate) fn reaction_emoji(content: &str) -> String {
+    static CODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let s = content.trim();
+    if s.is_empty() || s.len() > 66 {
+        return String::new();
+    }
+    if CODE.get_or_init(|| regex::Regex::new(r"^:[A-Za-z0-9_+\-]{1,64}:$").unwrap()).is_match(s) {
+        return s.to_string();
+    }
+    // Unicode emoji: at most a few scalars, none of them ASCII text or space.
+    let plain = s.len() <= 48
+        && s.chars().count() <= 12
+        && s.chars().all(|c| !c.is_whitespace() && !c.is_control() && (!c.is_ascii() || matches!(c, '#' | '*' | '0'..='9')))
+        && s.chars().any(|c| !c.is_ascii());
+    if plain { s.to_string() } else { String::new() }
+}
+
 pub(crate) fn mention_notif_type(
     activity_type: &str,
     obj_type: &str,
@@ -985,5 +1004,17 @@ mod tests {
         assert!(crate::hidden::status_hidden(nested.get("status").unwrap(), &hidden));
         hidden.muted_phrases.clear();
         assert!(!crate::hidden::status_hidden(nested.get("status").unwrap(), &hidden));
+    }
+
+    #[test]
+    fn reaction_emoji_takes_emoji_and_shortcodes_only() {
+        assert_eq!(super::reaction_emoji(" 🔥 "), "🔥");
+        assert_eq!(super::reaction_emoji("👍🏽"), "👍🏽");
+        assert_eq!(super::reaction_emoji("👩‍💻"), "👩‍💻");
+        assert_eq!(super::reaction_emoji(":blob_cat:"), ":blob_cat:");
+        assert_eq!(super::reaction_emoji("nice post"), "");
+        assert_eq!(super::reaction_emoji("<p>hi</p>"), "");
+        assert_eq!(super::reaction_emoji("🔥 lol"), "");
+        assert_eq!(super::reaction_emoji(""), "");
     }
 }

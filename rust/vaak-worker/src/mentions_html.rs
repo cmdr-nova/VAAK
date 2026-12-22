@@ -139,6 +139,39 @@ fn zap_sats_of(n: &Value) -> i64 {
     n.get("vaak_zap_sats").and_then(Value::as_i64).filter(|s| *s > 0).unwrap_or(0)
 }
 
+/// The emoji of an emoji-reaction notification (`vaak_emoji_reaction`):
+/// its name (a Unicode emoji or `:shortcode:`) and picture URL ("" for none).
+fn reaction_of(n: &Value) -> Option<(String, String)> {
+    if n.get("type").and_then(Value::as_str) != Some("favourite") {
+        return None;
+    }
+    let r = n.get("vaak_emoji_reaction")?;
+    let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return None;
+    }
+    let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+    let url = if url.starts_with("https://") { url } else { "" };
+    Some((name.to_string(), url.to_string()))
+}
+
+/// The reaction emoji as HTML: a custom emoji's picture, else the text.
+fn reaction_html(name: &str, url: &str) -> String {
+    if url.is_empty() {
+        return esc(name);
+    }
+    format!(
+        "<img class=\"custom-emoji notif-reaction-emoji\" src=\"{u}\" alt=\"{n}\" title=\"{n}\" loading=\"lazy\" decoding=\"async\">",
+        u = esc(url),
+        n = esc(name)
+    )
+}
+
+/// "reacted 🔥 to your post", as HTML.
+fn reaction_label_html(name: &str, url: &str, noun: &str) -> String {
+    format!("reacted {} to your {}", reaction_html(name, url), esc(noun))
+}
+
 /// "1 sat", "21 sats", "2,100 sats" (PHP `admin_zap_sats_label`).
 fn sats_label(sats: i64) -> String {
     let digits = sats.to_string();
@@ -194,7 +227,10 @@ fn notification_group_key(row: &Value) -> Option<String> {
     if status_key.is_empty() {
         return None;
     }
-    // Zaps stack apart from plain likes of the same post.
+    // Zaps, and each reaction emoji, stack apart from plain likes of the same post.
+    if let Some((name, _)) = reaction_of(row) {
+        return Some(format!("react:{name}:{status_key}"));
+    }
     let kind = if zap_sats_of(row) > 0 { "zap" } else { n_type };
     Some(format!("{kind}:{status_key}"))
 }
@@ -375,12 +411,14 @@ fn paint_grouped_card(g: &GroupedNotif, viewer_actor: &str) -> String {
         .and_then(|st| st.get("uri").and_then(Value::as_str).or_else(|| st.get("url").and_then(Value::as_str)))
         .unwrap_or("");
     let noun = liked_subject_noun(status_uri);
-    let label = if g.zap_sats > 0 {
-        format!("zapped your post · {}", sats_label(g.zap_sats))
+    let label = if let Some((name, url)) = reaction_of(&g.row) {
+        reaction_label_html(&name, &url, noun)
+    } else if g.zap_sats > 0 {
+        esc(&format!("zapped your post · {}", sats_label(g.zap_sats)))
     } else if n_type == "reblog" {
-        format!("boosted your {noun}")
+        esc(&format!("boosted your {noun}"))
     } else {
-        format!("liked your {noun}")
+        esc(&format!("liked your {noun}"))
     };
     let created = g.row.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
     let when = relative_time(created);
@@ -417,7 +455,7 @@ fn paint_grouped_card(g: &GroupedNotif, viewer_actor: &str) -> String {
          <div class=\"meta\">{when}</div></div></div>{body}</article>",
         stack = stack,
         count = g.count,
-        label = esc(&label),
+        label = label,
         when = esc(&when),
         body = body
     )
@@ -757,7 +795,13 @@ fn paint_notif_card_follows(n: &Value, viewer_actor: &str, following: &HashSet<S
         .unwrap_or("")
         .trim_end_matches('/');
     let zap_sats = zap_sats_of(n);
-    let label = if zap_sats > 0 { format!("⚡ zapped your post · {}", sats_label(zap_sats)) } else { type_label(n_type, status_uri) };
+    let label = if let Some((name, url)) = reaction_of(n) {
+        reaction_label_html(&name, &url, liked_subject_noun(status_uri))
+    } else if zap_sats > 0 {
+        esc(&format!("⚡ zapped your post · {}", sats_label(zap_sats)))
+    } else {
+        esc(&type_label(n_type, status_uri))
+    };
 
     let profile_href = if actor_ref.starts_with("https://") {
         format!(
@@ -946,7 +990,7 @@ fn paint_notif_card_follows(n: &Value, viewer_actor: &str, following: &HashSet<S
         av = av_block,
         who = who,
         when = when_html,
-        label = esc(&label),
+        label = label,
         body = body
     )
 }
@@ -1120,8 +1164,12 @@ fn resolved_group_key(n: &Value, facts: &GroupingFacts) -> Option<String> {
     if !matches!(kind, "favourite" | "reblog") { return None; }
     let uri = status_uri_of(n);
     if uri.is_empty() { return None; }
+    let status = facts.statuses.get(&uri).unwrap_or(&uri);
+    if let Some((name, _)) = reaction_of(n) {
+        return Some(format!("react:{name}:{status}"));
+    }
     let kind = if zap_sats_of(n) > 0 { "zap" } else { kind };
-    Some(format!("{kind}:{}", facts.statuses.get(&uri).unwrap_or(&uri)))
+    Some(format!("{kind}:{status}"))
 }
 fn unique_fact(map: &mut std::collections::HashMap<String, String>, key: String, value: String) -> Result<()> {
     if let Some(old) = map.insert(key, value.clone()) { anyhow::ensure!(old == value, "ambiguous notification grouping fact"); }

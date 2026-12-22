@@ -1825,6 +1825,12 @@ $vaakAdminOnlyActions = [
                     }
                     $objectId = preg_replace('/#announce-\d+$/', '', $objectId) ?? $objectId;
                 }
+                // Emoji reaction (fediverse only): a like that carries an emoji.
+                $reaction = '';
+                if ($action === 'favourite_status' && isset($_POST['reaction'])) {
+                    require_once __DIR__ . '/ap-reactions.php';
+                    $reaction = ap_reaction_emoji_normalize($_POST['reaction']) ?? '';
+                }
                 if ($wantJson) {
                     $desired = in_array($action, ['favourite_status', 'bookmark_status'], true);
                     $kind = in_array($action, ['favourite_status', 'unfavourite_status'], true)
@@ -1847,9 +1853,17 @@ $vaakAdminOnlyActions = [
                             'object_id' => $targetKey,
                         ]);
                     } else {
-                    $queue = ap_action_queue_enqueue($vaakOwnerId, 'fedi', $kind === 'favourite' ? 'like' : 'bookmark', $targetKey, $desired, [
+                    $fediPayload = [
                         'status_id' => $statusId, 'object_id' => $targetKey, 'target_actor' => $targetActor,
-                    ]);
+                    ];
+                    if ($kind === 'favourite' && $desired) {
+                        $fediPayload['emoji'] = $reaction;
+                    }
+                    $queue = ap_action_queue_enqueue($vaakOwnerId, 'fedi', $kind === 'favourite' ? 'like' : 'bookmark', $targetKey, $desired, $fediPayload);
+                    }
+                    if (is_array($bskyRef) && !empty($bskyRef['uri'])) {
+                        // Bluesky has no reactions: it stays a plain like there.
+                        $reaction = '';
                     }
                     if (!empty($queue['ok'])) {
                         // Apply local favourites/bookmarks immediately so the UI and
@@ -1906,8 +1920,9 @@ $vaakAdminOnlyActions = [
                             'twin_keys' => $twinKeys,
                             'folder_ids' => $folderIds,
                             'open_folder_picker' => $kind === 'bookmark' && $desired,
+                            'reaction' => $kind === 'favourite' && $desired ? $reaction : '',
                             'notice' => '',
-                        ], JSON_UNESCAPED_SLASHES);
+                        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
                         exit;
                     }
                     header('Content-Type: application/json; charset=utf-8');
@@ -1920,10 +1935,13 @@ $vaakAdminOnlyActions = [
                     $likeId = null;
                     $isOurs = $resolved['is_ours'] ?? vaak_is_own_url($objectId);
                     if (!$isOurs && $objectId !== '' && str_starts_with($targetActor, 'https://')) {
-                        $fan = ap_cmdr_send_like($objectId, $targetActor);
+                        $fan = ap_cmdr_send_like($objectId, $targetActor, null, $reaction !== '' ? $reaction : null);
                         $likeId = $fan['like_id'] ?? null;
                     }
                     ap_masto_favourite_add($statusId, $objectId !== '' ? $objectId : $statusId, $targetActor !== '' ? $targetActor : null, is_string($likeId) ? $likeId : null);
+                    if (function_exists('ap_masto_favourite_set_emoji')) {
+                        ap_masto_favourite_set_emoji($vaakOwnerId, $statusId, $objectId, $reaction);
+                    }
                     $interactOk = true;
                     $interactActive = true;
                     $notice = 'Favourited.';

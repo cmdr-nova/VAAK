@@ -86,8 +86,12 @@ pub(crate) fn plan(doc: &Value) -> std::result::Result<Interaction, &'static str
     if !matches!(doc.get("object"), Some(Value::String(_))) {
         return Err("embedded");
     }
-    // ap_activity_text_summary keeps `content` as the event text.
-    if doc.get("content").is_some_and(|c| !c.is_null()) {
+    // An emoji reaction (`content`, or Misskey's `_misskey_reaction`) is
+    // stored by PHP as an EmojiReact notification with the emoji.
+    if ["content", "_misskey_reaction"]
+        .iter()
+        .any(|k| doc.get(*k).is_some_and(|c| !c.is_null()))
+    {
         return Err("content");
     }
     if it.actor.trim_end_matches('/').starts_with("https://mkultra.monster/") {
@@ -435,6 +439,7 @@ mod tests {
     #[test]
     fn other_shapes_stay_php() {
         assert_eq!(plan(&like(json!({"content": ":blobcat:"}))).unwrap_err(), "content");
+        assert_eq!(plan(&like(json!({"_misskey_reaction": "🔥"}))).unwrap_err(), "content");
         assert_eq!(plan(&like(json!({"object": {"id": "https://mkultra.monster/users/cmdr_nova/notes/abc"}}))).unwrap_err(), "embedded");
         assert_eq!(plan(&like(json!({"actor": "https://mkultra.monster/users/luna"}))).unwrap_err(), "local_actor");
         assert_eq!(plan(&like(json!({"type": "Announce", "object": {"object": "https://mkultra.monster/users/cmdr_nova/notes/abc"}}))).unwrap_err(), "not_like");
