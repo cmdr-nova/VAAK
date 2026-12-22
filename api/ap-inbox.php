@@ -6624,9 +6624,6 @@ function ap_local_observe(array $activity): void
                         // A missing picture leaves the :shortcode: as text.
                     }
                 }
-            } elseif ($type === 'EmojiReact') {
-                // An EmojiReact without an emoji we can show counts as a like.
-                $storeActivityType = 'Like';
             }
         }
 
