@@ -2275,3 +2275,74 @@ window.apAdminToast = function (msg, isErr) {
     }
   });
 })();
+
+// Translate a post with Shana: a "Translate" item joins each post's ⋯ menu
+// when the server has translation on (body[data-vaak-translate]). The
+// translation is shown under the post's text, as text only.
+(() => {
+  if (!document.body || document.body.dataset.vaakTranslate !== '1') return;
+  const target = () => {
+    const lang = (navigator.language || 'en').split('-')[0].toLowerCase();
+    return /^[a-z]{2,3}$/.test(lang) ? lang : 'en';
+  };
+  const bodyOf = (menu) => {
+    const post = menu.closest('article, .feed-item, .notification');
+    if (!post) return null;
+    return post.querySelector('.feed-body, .body');
+  };
+  document.addEventListener('toggle', (ev) => {
+    const menu = ev.target;
+    if (!(menu instanceof HTMLDetailsElement) || !menu.classList.contains('post-action-menu') || !menu.open) return;
+    const box = menu.querySelector('.post-action-menu__body');
+    if (!box || box.querySelector('.js-vaak-translate')) return;
+    const body = bodyOf(menu);
+    if (!body || (body.innerText || '').trim().length < 2) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'menu-action js-vaak-translate';
+    btn.textContent = 'Translate';
+    box.appendChild(btn);
+  }, true);
+  document.addEventListener('click', async (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.js-vaak-translate') : null;
+    if (!btn) return;
+    ev.preventDefault();
+    const menu = btn.closest('details.post-action-menu');
+    const body = menu ? bodyOf(menu) : null;
+    if (menu) menu.open = false;
+    if (!body) return;
+    const shown = body.parentElement && body.parentElement.querySelector(':scope > .vaak-translation');
+    if (shown) { shown.remove(); return; }
+    const text = (body.innerText || '').trim().slice(0, 4000);
+    const out = document.createElement('div');
+    out.className = 'vaak-translation';
+    out.setAttribute('aria-live', 'polite');
+    const label = document.createElement('div');
+    label.className = 'vaak-translation__label';
+    label.textContent = 'Translating with Shana…';
+    const said = document.createElement('div');
+    said.className = 'vaak-translation__text';
+    out.append(label, said);
+    body.after(out);
+    const fd = new FormData();
+    fd.set('csrf', window.VAAK_CSRF || '');
+    fd.set('text', text);
+    fd.set('target', target());
+    try {
+      const res = await fetch('?ajax=translate', { method: 'POST', body: fd, credentials: 'same-origin' });
+      const data = await res.json();
+      if (data && data.ok && typeof data.text === 'string') {
+        label.textContent = 'Translated by Shana';
+        said.textContent = data.text;
+        return;
+      }
+      const why = data && data.reason;
+      label.textContent = why === 'rate_limited' ? 'Too many translations, try again in a few minutes.'
+        : why === 'off' ? 'Translation is off on this server.'
+          : why === 'too_long' ? 'This post is too long to translate.'
+            : 'Shana couldn\u2019t translate this right now.';
+    } catch (e) {
+      label.textContent = 'Shana couldn\u2019t translate this right now.';
+    }
+  });
+})();

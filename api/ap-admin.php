@@ -972,6 +972,30 @@ if (isset($_GET['op']) && (string) $_GET['op'] === 'edit_draft') {
 // author/feed key, and a dwell bucket; server-side cooldowns deduplicate tabs
 // and reloads before anything reaches ap_user_signals. Rows stay on this
 // server: they are not ActivityPub activities and they are not Bluesky records.
+// Translate a post's text with Shana (vaak-03.js, post ⋯ menu).
+if (
+    ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+    && isset($_GET['ajax'])
+    && (string) $_GET['ajax'] === 'translate'
+) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    $csrfTr = (string) ($_POST['csrf'] ?? $_SERVER['HTTP_X_VAAK_CSRF'] ?? '');
+    if (!ap_auth_csrf_ok($csrfTr)) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Session expired.']);
+        exit;
+    }
+    // The model can take many seconds: don't hold the session lock meanwhile.
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
+    require_once __DIR__ . '/ap-translate.php';
+    $tr = ap_translate_text((int) $vaakOwnerId, (string) ($_POST['text'] ?? ''), (string) ($_POST['target'] ?? 'en'));
+    echo json_encode($tr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
 if (
     ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
     && isset($_GET['ajax'])
@@ -31565,7 +31589,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
   </script>
   <link rel="stylesheet" href="<?= h(admin_static_asset_url('app/vaak-app.css')) ?>">
 </head>
-<body class="<?= !empty($GLOBALS['vaak_guest_profile']) ? 'vaak-guest-profile ' : '' ?><?= $view === 'dms' ? ('dm-fullscreen' . (!empty($_GET['peer']) ? ' dm-peer-open' : '')) : ($view === 'blog' ? 'blog-fullscreen' : '') ?>"<?= !empty($vaakIsAdmin) ? ' data-vaak-admin="1"' : '' ?>>
+<body class="<?= !empty($GLOBALS['vaak_guest_profile']) ? 'vaak-guest-profile ' : '' ?><?= $view === 'dms' ? ('dm-fullscreen' . (!empty($_GET['peer']) ? ' dm-peer-open' : '')) : ($view === 'blog' ? 'blog-fullscreen' : '') ?>"<?= !empty($vaakIsAdmin) ? ' data-vaak-admin="1"' : '' ?><?= (getenv('VAAK_TRANSLATE') === '1' && empty($GLOBALS['vaak_guest_profile'])) ? ' data-vaak-translate="1"' : '' ?>>
 <div id="vaak-loading-indicator" class="vaak-loading-indicator" role="status" aria-live="polite" aria-hidden="true">
   <span class="vaak-spinner" aria-hidden="true"></span><span data-vaak-loading-label>Loading…</span>
 </div>
