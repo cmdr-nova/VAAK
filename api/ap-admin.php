@@ -517,7 +517,7 @@ if ($view === 'gallery' || $view === 'vakktok') {
 // Admin-only surfaces (Moderation / Users / …)
 $vaakAdminOnlyViews = [
     'moderation', 'blocks', 'relays', 'stats', 'queue_health', 'invites', 'users', 'policies',
-    'downranking', 'downranked', 'friend_servers', 'approvals',
+    'downranking', 'downranked', 'friend_servers', 'approvals', 'block_lists',
 ];
 // The old Site group (Guestbook / Support / Analytics) is gone; old links land on Home.
 if (in_array($view, ['guestbook', 'support', 'analytics'], true)) {
@@ -1292,6 +1292,7 @@ $vaakAdminOnlyActions = [
         'policies_save_privacy', 'policies_save_conduct', 'policies_save_rules',
         'downrank_term_add', 'downrank_term_delete', 'downrank_signal_clear', 'downrank_term_preview',
         'wafrn_friend_add', 'wafrn_friend_remove',
+        'blocklist_subscribe', 'blocklist_sync', 'blocklist_remove',
     ];
     // revoke_oauth_token + change_password are per-user (scoped in handlers)
     if ($action !== '' && in_array($action, $vaakAdminOnlyActions, true) && empty($vaakIsAdmin)) {
@@ -1399,6 +1400,30 @@ $vaakAdminOnlyActions = [
             $notice = 'Friend server saved.';
         }
         $view = 'friend_servers';
+    } elseif ($action === 'blocklist_subscribe' || $action === 'blocklist_sync' || $action === 'blocklist_remove') {
+        // Server block-list subscriptions (api/ap-blocklist-sync.php).
+        require_once __DIR__ . '/ap-blocklist-sync.php';
+        @set_time_limit(300);
+        $view = 'block_lists';
+        try {
+            if ($action === 'blocklist_subscribe') {
+                $sub = ap_blocklist_subscribe((string) ($_POST['url'] ?? ''), (string) ($_POST['apply_as'] ?? 'list'));
+                if (empty($sub['ok'])) {
+                    $error = (string) ($sub['error'] ?? 'Could not save the list.');
+                } else {
+                    $res = ap_blocklist_sync((int) $sub['id']);
+                    $notice = 'List saved. ' . $res['status'];
+                }
+            } elseif ($action === 'blocklist_sync') {
+                $res = ap_blocklist_sync((int) ($_POST['id'] ?? 0), true);
+                $notice = $res['status'];
+            } else {
+                $res = ap_blocklist_unsubscribe((int) ($_POST['id'] ?? 0));
+                $notice = sprintf('List removed. %d blocks only it added were lifted.', (int) $res['removed']);
+            }
+        } catch (Throwable $e) {
+            $error = 'Block list action failed.';
+        }
     } elseif ($action === 'wafrn_friend_remove') {
         $host = strtolower(trim((string) ($_POST['host'] ?? '')));
         ap_db()->prepare('DELETE FROM ap_wafrn_friend_servers WHERE host = ?')->execute([$host]);
@@ -16275,6 +16300,7 @@ function view_title(string $view): string
         'report' => 'Report',
         'moderation' => 'Moderation',
         'blocks' => 'Server blocks',
+        'block_lists' => 'Block lists',
         'muted_words' => 'Profile',
         'invites' => 'Invites',
         'approvals' => 'Approvals',
@@ -31824,6 +31850,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
             <?php endif; ?>
           </a>
           <a class="<?= $view === 'blocks' ? 'active' : '' ?>" href="/vaak/?view=blocks"><span class="ico">⊘</span><span class="label">Server blocks</span></a>
+          <a class="<?= $view === 'block_lists' ? 'active' : '' ?>" href="/vaak/?view=block_lists"><span class="ico">⊘</span><span class="label">Block lists</span></a>
           <a class="<?= $view === 'approvals' ? 'active' : '' ?>" href="/vaak/?view=approvals" id="nav-approvals">
             <span class="ico">✓</span><span class="label">Approvals</span>
             <?php if ($approvalsPendingCount > 0): ?>
@@ -32863,6 +32890,57 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             </nav>
           <?php endif; ?>
         </div>
+
+      <?php elseif ($view === 'block_lists'): ?>
+        <?php
+          require_once __DIR__ . '/ap-blocklist-sync.php';
+          $blockListRows = ap_blocklist_subscriptions();
+          $blockListLabels = ['list' => 'As the list says', 'block' => 'Block everything', 'mute' => 'Mute everything'];
+        ?>
+        <h2 style="font-size:1.05rem;margin:0 0 .5rem">Block lists</h2>
+        <p class="meta">Subscribe to a shared domain block list and VAAK keeps your server blocks in step with it, checking every 6 hours. Use a Mastodon CSV export (<code>#domain,#severity,…</code>) or a plain list with one domain per line. Suspended domains become blocks and silenced ones mutes, unless you pick otherwise.</p>
+        <p class="meta">A list only ever lifts blocks it added itself; blocks you made by hand stay as they are. If a list suddenly loses more than half its domains or comes back empty, VAAK holds the change until you press Sync now.</p>
+        <form method="post" action="?view=block_lists" class="card" style="padding:.8rem;margin:.8rem 0 1rem;display:grid;gap:.5rem">
+          <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>"><input type="hidden" name="action" value="blocklist_subscribe">
+          <label for="blocklist-url">List address</label>
+          <input id="blocklist-url" type="url" name="url" required maxlength="2000" placeholder="https://example.org/blocklist.csv" inputmode="url">
+          <label for="blocklist-apply">Apply as</label>
+          <select id="blocklist-apply" name="apply_as" style="max-width:18rem">
+            <?php foreach ($blockListLabels as $blockListValue => $blockListLabel): ?>
+              <option value="<?= h($blockListValue) ?>"><?= h($blockListLabel) ?></option>
+            <?php endforeach; ?>
+          </select>
+          <div><button class="btn btn-primary" type="submit">Subscribe</button></div>
+        </form>
+        <?php if ($blockListRows === []): ?>
+          <div class="empty">No block lists yet.</div>
+        <?php else: ?>
+          <?php foreach ($blockListRows as $blockList): ?>
+            <div class="card" style="padding:.75rem .85rem;margin:0 0 .6rem">
+              <div style="overflow-wrap:anywhere;font-weight:600"><?= h((string) $blockList['url']) ?></div>
+              <div class="meta" style="margin:.2rem 0 .45rem">
+                <?= h($blockListLabels[(string) $blockList['apply_as']] ?? 'As the list says') ?>
+                · <?= (int) $blockList['last_count'] ?> domains
+                · <?= $blockList['last_synced_at'] ? 'checked ' . h((string) $blockList['last_synced_at']) : 'not checked yet' ?>
+              </div>
+              <?php if (!empty($blockList['last_status'])): ?>
+                <div class="meta" style="margin:0 0 .45rem"><?= h((string) $blockList['last_status']) ?></div>
+              <?php endif; ?>
+              <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+                <form method="post" action="?view=block_lists">
+                  <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>"><input type="hidden" name="action" value="blocklist_sync">
+                  <input type="hidden" name="id" value="<?= (int) $blockList['id'] ?>">
+                  <button class="btn btn-ghost" type="submit">Sync now</button>
+                </form>
+                <form method="post" action="?view=block_lists" onsubmit="return confirm('Remove this list? Blocks only it added are lifted.');">
+                  <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>"><input type="hidden" name="action" value="blocklist_remove">
+                  <input type="hidden" name="id" value="<?= (int) $blockList['id'] ?>">
+                  <button class="btn btn-ghost" type="submit" style="color:var(--danger)">Remove</button>
+                </form>
+              </div>
+            </div>
+          <?php endforeach; ?>
+        <?php endif; ?>
 
       <?php elseif ($view === 'friend_servers'): ?>
         <?php if (($adminNativeBody = ap_admin_native_read_body('friend_servers')) !== null): ?>

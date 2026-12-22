@@ -136,6 +136,7 @@ php_tests=(
   api/bin/emoji-reactions-smoke.php
   api/bin/post-policy-smoke.php
   api/bin/fep8967-smoke.php
+  api/bin/blocklist-sync-smoke.php
   api/bin/translate-smoke.php
   api/bin/csp-smoke.php
   api/bin/reddit-json-feed-smoke.php
