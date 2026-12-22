@@ -12,6 +12,16 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.153.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.153.0) - 2026-12-22
+
+### ✨ Features
+* Show Bluesky quotes of not-yet-cached posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/607
+* Inbox Create shadow: count what the first write switch would take by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/608
+### ⚡ Performance
+* Mastodon API: stop fetching bsky.app pages as ActivityPub on thread open by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/606
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.152.0...v0.153.0
+
 ## [0.152.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.152.0) - 2026-12-21
 
 ### ✨ Features
