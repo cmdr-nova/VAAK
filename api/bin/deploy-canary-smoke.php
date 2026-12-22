@@ -8,7 +8,7 @@ reference_load(__DIR__ . '/deploy-canary.php', [
     'canary_check_bsky_media', 'canary_check_remote_poll', 'canary_check_axum',
 ]);
 reference_load($api . '/ap-bsky.php', [
-    'ap_bsky_blob_cid', 'ap_bsky_record_embed_view', 'ap_bsky_record_embed_synth_compact',
+    'ap_bsky_blob_cid', 'ap_bsky_record_embed_view', 'ap_bsky_record_embed_synth_compact', 'ap_bsky_synth_quote_missing',
     'ap_bsky_post_embed_compact', 'ap_bsky_embed_video_view', 'ap_bsky_compact_label_list',
     'ap_bsky_compact_facets', 'ap_bsky_post_upsert_from_feed_item', 'ap_bsky_cached_quote_view',
 ]);

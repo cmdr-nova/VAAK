@@ -3,7 +3,7 @@ declare(strict_types=1);
 /** Jetstream Bluesky posts keep their media: blob refs become CDN embeds. */
 require __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
-    'ap_bsky_blob_cid', 'ap_bsky_record_embed_view', 'ap_bsky_record_embed_synth_compact',
+    'ap_bsky_blob_cid', 'ap_bsky_record_embed_view', 'ap_bsky_record_embed_synth_compact', 'ap_bsky_synth_quote_missing',
     'ap_bsky_post_embed_compact', 'ap_bsky_embed_video_view', 'ap_bsky_compact_label_list',
     'ap_bsky_compact_facets', 'ap_bsky_post_upsert_from_feed_item', 'ap_bsky_post_embed_media_thin',
     'ap_bsky_jetstream_media_backfill', 'ap_bsky_cached_quote_view',
@@ -24,6 +24,8 @@ function ap_bsky_avatar_public_url(mixed $avatar, string $did = ''): ?string {
     return is_string($avatar) && str_starts_with($avatar, 'https://') ? $avatar : null;
 }
 function ap_bsky_post_observation_touch(string $uri, int $owner): void {}
+$GLOBALS['jm_warmed'] = [];
+function ap_bsky_post_preview_warm_enqueue(string $url, int $owner = 0): bool { $GLOBALS['jm_warmed'][] = $url; return true; }
 function ap_bsky_index_feed_post_links(array $post): void {}
 function ap_masto_bsky_media_attachments(array $post, string $uri): array {
     return is_array($post['embed']['images'] ?? null) ? $post['embed']['images'] : [];
@@ -103,6 +105,10 @@ try {
         'embed' => ['$type' => 'app.bsky.embed.record', 'record' => ['uri' => 'at://did:plc:nobody/app.bsky.feed.post/3x']]]], null);
     $u = $row($uUri)['embed'];
     jm_check(($u['$type'] ?? '') === 'app.bsky.embed.record#view' && !empty($u['vaak_synth']) && !isset($u['record']), 'uncached quote is marked for the warm scan');
+    jm_check(in_array($uUri, $GLOBALS['jm_warmed'], true), 'uncached quote asks AppView right away');
+    jm_check(!in_array($oUri, $GLOBALS['jm_warmed'], true), 'cached quote needs no warm');
+    jm_check(ap_bsky_synth_quote_missing(['$type' => 'app.bsky.embed.recordWithMedia#view', 'media' => [], 'vaak_synth' => true]), 'uncached quote with media counts');
+    jm_check(!ap_bsky_synth_quote_missing(['$type' => 'app.bsky.embed.record#view']), 'AppView embeds are not synth');
 
     // Sensitive labels: Jetstream self-labels, account labels, quoted posts.
     $sUri = "at://{$did}/app.bsky.feed.post/3selflabel";

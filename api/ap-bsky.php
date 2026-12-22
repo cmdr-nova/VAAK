@@ -4855,6 +4855,22 @@ function ap_bsky_record_embed_synth_compact(mixed $recEmbed, string $did): ?arra
     return $compact;
 }
 
+/**
+ * True for a record-built quote embed whose quoted post was not in bsky_posts
+ * when it was made: `record#view` (or recordWithMedia) with no quoted record.
+ */
+function ap_bsky_synth_quote_missing(mixed $compact): bool
+{
+    if (!is_array($compact) || empty($compact['vaak_synth'])) {
+        return false;
+    }
+    $type = (string) ($compact['$type'] ?? '');
+    if (str_contains($type, 'recordWithMedia')) {
+        return !is_array($compact['record']['record'] ?? null);
+    }
+    return str_contains($type, 'embed.record') && !is_array($compact['record'] ?? null);
+}
+
 function ap_bsky_post_embed_compact(?array $embed): ?array
 {
     if ($embed === null) {
@@ -5289,6 +5305,16 @@ function ap_bsky_post_upsert_from_feed_item(array $itemOrPost, ?int $ownerUserId
         if ($synth !== null) {
             $embedCompact = $synth;
             $raw['embed'] = $synth;
+            // A quote of a post VAAK has not cached yet has nothing to paint
+            // until AppView sends the quoted record. Ask now: the thin scan
+            // alone runs every few minutes, so a fresh quote showed bare.
+            if (ap_bsky_synth_quote_missing($synth) && function_exists('ap_bsky_post_preview_warm_enqueue')) {
+                try {
+                    ap_bsky_post_preview_warm_enqueue($uri, (int) ($ownerUserId ?? 0));
+                } catch (Throwable $e) {
+                    // best-effort; the thin scan still picks the row up
+                }
+            }
         }
     }
     // Self-labels live on the record (composer shield); also fold into top-level labels.
@@ -9869,6 +9895,11 @@ function ap_bsky_quote_preview(array $post): ?array
         'url' => $url,
         'media' => $media,
     ];
+    // Without it the synthesized quote card fell back to "now" and read "0s".
+    $quotedAt = trim((string) ($value['createdAt'] ?? $viewRecord['createdAt'] ?? $viewRecord['indexedAt'] ?? ''));
+    if ($quotedAt !== '' && strtotime($quotedAt) !== false) {
+        $out['created_at'] = $quotedAt;
+    }
     // Quote cards (normalize + admin_quote_status_from_bsky_preview) read these.
     if (str_starts_with($quoteDid, 'did:')) {
         $out['did'] = $quoteDid;
