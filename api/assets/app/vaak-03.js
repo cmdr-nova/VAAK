@@ -12,6 +12,11 @@
     event.preventDefault();
     scroller.scrollBy({left: button.getAttribute('data-profile-tabs-scroll') === 'left' ? -220 : 220, behavior: 'smooth'});
   });
+  // Browser UTC offset for pages the server paints in local time (Wrapped,
+  // On this day). Same number as getTimezoneOffset(), so 300 = UTC-5.
+  try {
+    document.cookie = 'vaak_tz=' + String(new Date().getTimezoneOffset()) + '; path=/vaak; max-age=31536000; SameSite=Lax; Secure';
+  } catch (e) {}
   // CSRF: inject into every POST form (capture) + expose for hand-built FormData
   window.VAAK_CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
   window.VAAK_USERNAME = VAAK_BOOT.s03[0];
@@ -47,7 +52,7 @@
     // and account surfaces must leave the pretty profile route; otherwise a
     // soft-nav updates the content but a hard refresh re-enters remote_profile.
     const timelineViews = new Set(['home', 'local', 'feed']);
-    const appViews = new Set(['home', 'local', 'feed', 'mentions', 'asks', 'dms', 'favourites', 'bookmarks', 'followers', 'following', 'tags', 'collections', 'lists', 'profile', 'blog', 'rss', 'phyrian', 'queue', 'drafts', 'search', 'status']);
+    const appViews = new Set(['home', 'local', 'feed', 'mentions', 'asks', 'dms', 'favourites', 'bookmarks', 'followers', 'following', 'tags', 'collections', 'lists', 'profile', 'blog', 'rss', 'phyrian', 'queue', 'drafts', 'search', 'status', 'wrapped']);
     const nextView = u.searchParams.get('view') || '';
     if (window.vaakIsPrettyProfilePath(original.pathname) && appViews.has(nextView)) {
       u.pathname = '/vaak/';

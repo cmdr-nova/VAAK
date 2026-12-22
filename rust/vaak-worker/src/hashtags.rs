@@ -15,7 +15,7 @@ pub(crate) fn is_tag_char(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 
-fn strip_tags(text: &str) -> String {
+pub(crate) fn strip_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
     for ch in text.chars() {
