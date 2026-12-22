@@ -3876,3 +3876,8 @@
 .vaak-translation { margin: .5rem 0 .2rem; padding: .5rem .7rem; border-left: 3px solid var(--primary); background: rgba(255,255,255,.03); border-radius: 0 6px 6px 0; }
 .vaak-translation__label { font-size: .78rem; color: var(--muted, #999); margin-bottom: .25rem; }
 .vaak-translation__text { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Hide interaction counts (Settings > Profile). Own posts carry data-own-eng
+   on their action buttons. The numbers stay in aria-labels and the DB. */
+:root[data-hide-counts="all"] .action-count,
+:root[data-hide-counts="own"] :is(article, .feed-item):has([data-own-eng]) .action-count,
+:root[data-hide-counts="own"] [data-own-eng] .action-count { display: none !important; }

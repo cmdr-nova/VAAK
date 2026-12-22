@@ -31585,6 +31585,9 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       const allowed = ['green', 'yellow', 'blue', 'red', 'purple', 'orange', 'pink', 'bone', 'cyan', 'teal', 'indigo', 'lime', 'sunset', 'rainbow'];
       const value = localStorage.getItem(key);
       if (allowed.includes(value)) document.documentElement.dataset.accent = value;
+      // Hide like/boost/reply counts (Settings > Profile): on my posts or everywhere.
+      const counts = localStorage.getItem('vaak-hide-counts-<?= h((string) $vaakActorKey) ?>');
+      if (counts === 'own' || counts === 'all') document.documentElement.dataset.hideCounts = counts;
     }());
   </script>
   <link rel="stylesheet" href="<?= h(admin_static_asset_url('app/vaak-app.css')) ?>">
@@ -34740,6 +34743,33 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             }());
           </script>
           <div class="meta" style="margin:.25rem 0 .75rem">Changes the accent used throughout VAAK. Night City also adds a subtle multicolor app background. This is private to your account and browser.</div>
+
+          <label for="vaak-hide-counts-select">Interaction counts</label>
+          <select id="vaak-hide-counts-select" style="max-width:18rem">
+            <option value="">Show all counts</option>
+            <option value="own">Hide counts on my posts</option>
+            <option value="all">Hide counts everywhere</option>
+          </select>
+          <script>
+            (function () {
+              const select = document.getElementById('vaak-hide-counts-select');
+              if (!select) return;
+              const key = 'vaak-hide-counts-<?= h((string) $vaakActorKey) ?>';
+              const current = localStorage.getItem(key);
+              select.value = (current === 'own' || current === 'all') ? current : '';
+              select.addEventListener('change', function () {
+                const value = (select.value === 'own' || select.value === 'all') ? select.value : '';
+                if (value) {
+                  document.documentElement.dataset.hideCounts = value;
+                  localStorage.setItem(key, value);
+                } else {
+                  delete document.documentElement.dataset.hideCounts;
+                  localStorage.removeItem(key);
+                }
+              });
+            }());
+          </script>
+          <div class="meta" style="margin:.25rem 0 .75rem">Hides the like, boost, quote and reply numbers on posts. They're still counted, you just don't see them. Private to your account and this browser.</div>
 
           <label for="pf-summary">Bio (plain text or simple HTML: p, br, a, code, strong, em)</label>
           <textarea id="pf-summary" name="summary" maxlength="4000" required><?= h($summaryForForm) ?></textarea>
