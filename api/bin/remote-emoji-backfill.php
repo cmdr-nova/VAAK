@@ -113,6 +113,11 @@ function remote_emoji_backfill_names(?string $onlyHost, int $actorsPerHost, int 
         if ($host === '' || $host === 'mkultra.monster' || ($onlyHost !== null && $host !== $onlyHost)) {
             continue;
         }
+        // Bluesky names use Bluemoji (keyed by DID, bsky-bluemoji-warm.php);
+        // bridges carry no emoji tags of their own.
+        if ($host === 'bsky.app' || $host === 'brid.gy' || str_ends_with($host, '.brid.gy')) {
+            continue;
+        }
         $codes = ap_emoji_shortcodes_in((string) $row['display_name']);
         if ($codes !== []) {
             $byHost[$host][$actorId] = array_values(array_unique(array_merge($byHost[$host][$actorId] ?? [], $codes)));
@@ -121,6 +126,8 @@ function remote_emoji_backfill_names(?string $onlyHost, int $actorsPerHost, int 
     $missingBefore = 0;
     $resolved = 0;
     $actorsFetched = 0;
+    $renamed = 0;
+    $nameAt = ap_db()->prepare('SELECT display_name FROM remote_actors WHERE actor_id = ?');
     $stillMissing = [];
     foreach ($byHost as $host => $actors) {
         $map = ap_remote_emoji_map_for_host($host, true);
@@ -154,9 +161,19 @@ function remote_emoji_backfill_names(?string $onlyHost, int $actorsPerHost, int 
                 $fetched++;
                 try {
                     $doc = ap_fetch_as2_object($actorId);
-                    if (is_array($doc)) {
-                        ap_remote_emoji_ingest_actor_doc($actorId, $doc);
+                    if (is_array($doc) && is_string($doc['id'] ?? null)
+                        && rtrim($doc['id'], '/') === $actorId) {
+                        // Store the whole document: the name may have
+                        // changed since (emoji dropped), and its tags come too.
+                        ap_remote_actor_store_doc($actorId, $doc);
                         $map = ap_remote_emoji_map_for_host($host, true);
+                        $nameAt->execute([$actorId]);
+                        $now = ap_emoji_shortcodes_in((string) ($nameAt->fetchColumn() ?: ''));
+                        $dropped = array_values(array_diff($gap, $now));
+                        if ($dropped !== []) {
+                            $renamed++;
+                            $want[$actorId] = array_values(array_intersect($gap, $now));
+                        }
                     }
                 } catch (Throwable $e) {
                     fwrite(STDERR, "  {$actorId}: fetch failed: {$e->getMessage()}\n");
@@ -173,6 +190,7 @@ function remote_emoji_backfill_names(?string $onlyHost, int $actorsPerHost, int 
             }
         }
         if (!$dryRun) {
+            // Codes no longer in any name count as resolved (the name changed).
             $resolved += $before - count($left);
         }
         if ($left !== []) {
@@ -180,13 +198,14 @@ function remote_emoji_backfill_names(?string $onlyHost, int $actorsPerHost, int 
         }
     }
     fwrite(STDOUT, sprintf(
-        "remote-emoji-backfill names dry_run=%d scanned=%d hosts=%d missing=%d resolved=%d actors_fetched=%d\n",
+        "remote-emoji-backfill names dry_run=%d scanned=%d hosts=%d missing=%d resolved=%d actors_fetched=%d names_changed=%d\n",
         $dryRun ? 1 : 0,
         $scanned,
         count($byHost),
         $missingBefore,
         $resolved,
-        $actorsFetched
+        $actorsFetched,
+        $renamed
     ));
     foreach (array_slice($stillMissing, 0, 25, true) as $host => $codes) {
         fwrite(STDOUT, '  ' . $host . ': ' . implode(' ', array_map(static fn ($c) => ':' . $c . ':', array_slice($codes, 0, 12)))
