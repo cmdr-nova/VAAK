@@ -25039,6 +25039,111 @@ function admin_profile_group_self_threads(array $rows, array $cards): array
     return $out;
 }
 
+/**
+ * Action bar for a local account's Bluesky-native post imported onto its
+ * profile (vaakOrigin=bluesky). The post only exists on Bluesky (the import
+ * never federates), so every action targets the Bluesky record: reply, quote,
+ * boost, like and bookmark use the same Bluesky handlers as any Bluesky card.
+ * Guests keep the plain "Open on Bluesky" link.
+ */
+function admin_bsky_import_action_bar(string $bskyUri, string $bskyCid, string $returnView, string $noteId = ''): string
+{
+    $bskyUri = trim($bskyUri);
+    $open = ($bskyUri !== '' && function_exists('ap_bsky_https_url_from_at_uri'))
+        ? (string) ap_bsky_https_url_from_at_uri($bskyUri, null)
+        : $bskyUri;
+    if ($open === '') {
+        $open = $bskyUri;
+    }
+    $guest = !empty($GLOBALS['vaak_guest_profile']);
+    if ($bskyUri === '' || $guest || !str_starts_with($bskyUri, 'at://')) {
+        return $bskyUri !== ''
+            ? '<a class="btn btn-ghost" href="' . h($open) . '" target="_blank" rel="noopener noreferrer">Open on Bluesky</a>'
+            : '';
+    }
+    $owner = (int) ($GLOBALS['vaak_owner_id'] ?? 0);
+    $view = preg_replace('/[^a-z_]/', '', $returnView) ?: 'home';
+    // Cache-only: the cached PostView gives counts, cid and this owner's
+    // like/repost records. Never fetch from the AppView while painting.
+    $item = function_exists('ap_bsky_post_item_by_uri') ? ap_bsky_post_item_by_uri($bskyUri) : null;
+    $post = is_array($item['post'] ?? null) ? $item['post'] : [];
+    $cid = trim((string) ($post['cid'] ?? ''));
+    if ($cid === '') {
+        $cid = trim($bskyCid);
+    }
+    $viewer = is_array($post['viewer'] ?? null) ? $post['viewer'] : [];
+    if (function_exists('ap_bsky_viewer_for_owner')) {
+        $viewer = ap_bsky_viewer_for_owner($viewer, $owner, $bskyUri);
+    }
+    $likeRecord = is_string($viewer['like'] ?? null) ? (string) $viewer['like'] : '';
+    $repostRecord = is_string($viewer['repost'] ?? null) ? (string) $viewer['repost'] : '';
+    $liked = $likeRecord !== '';
+    $reposted = $repostRecord !== '';
+    $bookmarked = !empty($viewer['bookmarked']);
+    $bmKeys = function_exists('admin_bsky_bookmark_keys')
+        ? admin_bsky_bookmark_keys($bskyUri, $owner)
+        : ['status_id' => '', 'object_id' => $bskyUri];
+    $sid = (string) ($bmKeys['status_id'] ?? '');
+    $oid = (string) ($bmKeys['object_id'] ?? '');
+    if (!$liked && function_exists('ap_masto_status_is_favourited')
+        && ap_masto_status_is_favourited($sid, null, $oid !== '' ? $oid : $bskyUri)) {
+        $liked = true;
+    }
+    if (!$bookmarked && function_exists('ap_masto_status_is_bookmarked')
+        && ap_masto_status_is_bookmarked($sid, null, $oid !== '' ? $oid : $bskyUri)) {
+        $bookmarked = true;
+    }
+    $likes = max(0, (int) ($post['likeCount'] ?? 0));
+    $reposts = max(0, (int) ($post['repostCount'] ?? 0));
+    $quotes = max(0, (int) ($post['quoteCount'] ?? 0));
+    $view = h($view);
+    $object = h($open);
+    $count = static function (int $n): string {
+        return admin_action_count_html($n);
+    };
+    $labelCount = static function (int $n): string {
+        return $n > 0 ? ' (' . h(admin_format_compact_count($n)) . ')' : '';
+    };
+    // Same markup as the Rust profile painter (library_bsky::import_actions).
+    $button = static function (string $kind, bool $on, int $n) use ($bskyUri, $cid, $object, $view, $likeRecord, $repostRecord, $sid, $oid, $count, $labelCount): string {
+        $label = $kind === 'like' ? ($on ? 'Unlike' : 'Like on Bluesky')
+            : ($kind === 'repost' ? ($on ? 'Undo boost' : 'Boost') : ($on ? 'Bookmark folders' : 'Bookmark'));
+        $data = $kind === 'bookmark'
+            ? ' data-status-id="' . h($sid) . '" data-object-id="' . h($oid) . '"'
+            : ' data-record-uri="' . h($kind === 'like' ? $likeRecord : $repostRecord) . '"';
+        $extra = $kind === 'bookmark'
+            ? ' data-bm-picker="' . ($on ? '1' : '0') . '"'
+            : ' data-eng="1" data-eng-count="' . $n . '"';
+        $icon = $kind === 'like' ? 'ph-heart' : ($kind === 'repost' ? 'ph-repeat' : 'ph-bookmark-simple');
+        $counted = $kind !== 'bookmark';
+        return '<button type="button" class="icon-btn bsky-action' . ($on ? ' on' : '') . ($counted && $n > 0 ? ' has-count' : '')
+            . '" data-bsky-action="' . $kind . '" data-uri="' . h($bskyUri) . '" data-cid="' . h($cid) . '"' . $data
+            . ' data-object-ref="' . $object . '" data-return-view="' . $view . '"' . $extra
+            . ' title="' . $label . '" aria-label="' . $label . ($counted ? $labelCount($n) : '') . '" aria-pressed="' . ($on ? 'true' : 'false')
+            . '"><i class="ph' . ($on && $kind !== 'repost' ? '-fill' : '') . ' ' . $icon . '" aria-hidden="true"></i>'
+            . ($counted ? $count($n) : '') . '</button>';
+    };
+    $html = '<a class="icon-btn" href="?view=' . $view . '&amp;compose=1&amp;reply_to=' . rawurlencode($open)
+        . '" title="Reply" aria-label="Reply"><i class="ph ph-arrow-bend-up-left" aria-hidden="true"></i></a>';
+    $html .= '<a class="icon-btn' . ($quotes > 0 ? ' has-count' : '') . '" href="?view=' . $view
+        . '&amp;compose=1&amp;quote_object=' . rawurlencode($open) . '" data-eng="1" data-eng-count="' . $quotes
+        . '" title="Quote" aria-label="Quote' . $labelCount($quotes) . '"><i class="ph ph-quotes" aria-hidden="true"></i>'
+        . $count($quotes) . '</a>';
+    $html .= $button('repost', $reposted, $reposts);
+    $html .= $button('like', $liked, $likes);
+    $html .= $button('bookmark', $bookmarked, 0);
+    // Own import: Delete removes the Bluesky post and the local copy
+    // (ap_delete_local_status, which sends no ActivityPub Delete for imports).
+    if ($noteId !== '' && function_exists('admin_delete_post_button')) {
+        $html .= admin_delete_post_button($noteId, $view);
+    }
+    $html .= '<details class="post-action-menu"><summary class="icon-btn" title="More actions" aria-label="More actions">⋯</summary>'
+        . '<div class="post-action-menu__body"><a class="menu-action" href="' . $object . '" target="_blank" rel="noopener noreferrer">Open on Bluesky</a>'
+        . '<button type="button" class="menu-action" data-copy-value="' . $object . '" title="Copy link to post">Copy link</button>'
+        . '</div></details>';
+    return $html;
+}
+
 function admin_render_outbox_card(array $n, string $returnView): void
 {
     $actor = vaak_actor_id();
@@ -25425,14 +25530,7 @@ function admin_render_outbox_card(array $n, string $returnView): void
             ?>
             <div class="tweet-actions">
               <?php if ($isBskyImport): ?>
-                <?php if ($bskyUri !== ''): ?>
-                  <?php
-                    $bskyOpen = function_exists('ap_bsky_https_url_from_at_uri')
-                        ? (string) ap_bsky_https_url_from_at_uri($bskyUri, null)
-                        : $bskyUri;
-                  ?>
-                  <a class="btn btn-ghost" href="<?= h($bskyOpen !== '' ? $bskyOpen : $bskyUri) ?>" target="_blank" rel="noopener noreferrer">Open on Bluesky</a>
-                <?php endif; ?>
+                <?= admin_bsky_import_action_bar($bskyUri, is_array($obj) ? (string) ($obj['blueskyCid'] ?? '') : '', (string) $returnView, $noteId) ?>
               <?php elseif ($noteId !== '' && $isOwnNote): ?>
                 <?php
                   $editPlain = $bodyPlain !== '(quote)' ? $bodyPlain : '';

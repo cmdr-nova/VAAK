@@ -219,6 +219,26 @@ fn button(kind:&str,post:&Value,_facts:&CardFacts,b:&BskyFacts,object:&str,view:
 fn quote(target:&str,view:&str,number:i64,legacy:bool,own:bool)->String{
     format!("<a class=\"icon-btn{}\" href=\"?view={}&amp;compose=1&amp;quote_object={}{}\" {}=\"1\" data-eng-count=\"{number}\" title=\"Quote\" aria-label=\"Quote{}\"><i class=\"ph ph-quotes\" aria-hidden=\"true\"></i>{}</a>",if number>0{" has-count"}else{""},esc(view),query(target),if legacy{"&amp;feed=following"}else{""},if own{"data-own-eng"}else{"data-eng"},label_count(number),count(number))
 }
+/// Action row for a local account's Bluesky-native import (vaakOrigin=bluesky)
+/// on a signed-in raw profile card. Same markup as PHP
+/// admin_bsky_import_action_bar: every action targets the Bluesky record.
+/// `delete` is (note id, masto local id) when the viewer owns the import.
+pub(crate) fn import_actions(post:&Value,facts:&CardFacts,delete:Option<(&str,i64)>)->Result<String>{
+    let b=facts.bsky.as_ref().ok_or_else(||anyhow::anyhow!("Bluesky import action facts missing"))?;
+    let object=https_uri(s(post,"uri"))?;let view=&facts.return_view;
+    let liked=b.confirmed_like.unwrap_or(facts.favourited||!b.like_record.is_empty());let bookmarked=facts.bookmarked||b.bookmarked;
+    let mut html=format!("<a class=\"icon-btn\" href=\"?view={}&amp;compose=1&amp;reply_to={}\" title=\"Reply\" aria-label=\"Reply\"><i class=\"ph ph-arrow-bend-up-left\" aria-hidden=\"true\"></i></a>",esc(view),query(&object));
+    html.push_str(&quote(&object,view,n(post,"quoteCount"),false,false));
+    html.push_str(&button("repost",post,facts,b,&object,view,!b.repost_record.is_empty(),n(post,"repostCount"),false,false));
+    html.push_str(&button("like",post,facts,b,&object,view,liked,n(post,"likeCount"),false,false));
+    html.push_str(&button("bookmark",post,facts,b,&object,view,bookmarked,0,false,false));
+    if let Some((note,local_id))=delete.filter(|(_,id)|*id>0){
+        let hidden=|name:&str,value:&str|format!("<input type=\"hidden\" name=\"{name}\" value=\"{}\">",esc(value));
+        html.push_str(&format!("<form method=\"post\" action=\"?view={}\" style=\"display:inline\" data-vaak-ajax-delete=\"1\">{}{}{}{}{}<button class=\"icon-btn\" type=\"submit\" title=\"Delete post\" aria-label=\"Delete post\" style=\"color:var(--danger)\"><i class=\"ph ph-trash\" aria-hidden=\"true\"></i></button></form>",esc(&query(view)),hidden("csrf",&facts.csrf),hidden("action","delete_status"),hidden("return_view",view),hidden("local_id",&local_id.to_string()),hidden("note_id",note)));
+    }
+    html.push_str(&format!("<details class=\"post-action-menu\"><summary class=\"icon-btn\" title=\"More actions\" aria-label=\"More actions\">⋯</summary><div class=\"post-action-menu__body\"><a class=\"menu-action\" href=\"{0}\" target=\"_blank\" rel=\"noopener noreferrer\">Open on Bluesky</a><button type=\"button\" class=\"menu-action\" data-copy-value=\"{0}\" title=\"Copy link to post\">Copy link</button></div></details>",esc(&object)));
+    Ok(html)
+}
 /// Bluesky open-tag attrs split so poll identity can sit between the AT uri
 /// and the rank attrs, matching `admin_render_masto_status_card`.
 pub(crate) fn normalized_attr_parts(status:&Value)->(String,String){

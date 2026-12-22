@@ -18,6 +18,27 @@ fn snowflake(iso:&str,id:i64,kind:i64,now:chrono::DateTime<chrono::Utc>)->Result
  let seconds=if iso.is_empty(){now.timestamp()}else{seconds.context("PHP fallback: raw status publication timestamp grammar")?};
  Ok(seconds.checked_mul(1_000_000_000).and_then(|v|v.checked_add((kind%10)*100_000_000)).and_then(|v|v.checked_add(id%100_000_000)).context("raw action status ID overflow")?.to_string())
 }
+/// Cached PostView (or a bare uri/cid stub) plus this owner's Bluesky action
+/// facts for an imported note. None when the note has no AT record.
+async fn import_post_facts(db:&Client,owner:i64,obj:&Value)->Result<(Option<crate::library::bsky::BskyFacts>,Option<Value>)>{
+ let uri=text(obj,"blueskyUri").trim();if !uri.starts_with("at://")||crate::library::bsky::https_uri(uri).is_err(){return Ok((None,None))}
+ let has_posts:bool=db.query_one("SELECT to_regclass('bsky_posts') IS NOT NULL",&[]).await?.get(0);
+ let cached=if has_posts{db.query_opt("SELECT raw_json FROM bsky_posts WHERE bsky_uri=$1 LIMIT 1",&[&uri]).await?.and_then(|r|r.get::<_,Option<String>>(0))}else{None};
+ let mut post=cached.and_then(|raw|serde_json::from_str::<Value>(&raw).ok()).filter(|v|v.is_object()&&text(v,"uri")==uri).unwrap_or_else(||json!({"uri":uri}));
+ if text(&post,"cid").trim().is_empty(){post["cid"]=json!(text(obj,"blueskyCid").trim());}
+ // Optional caches (bsky_favourite_cache, action queue) are created lazily
+ // by PHP; a missing one must not cost the card its buttons, only their
+ // on/off state. Check first: a failed query would abort the caller's
+ // snapshot transaction.
+ let ready:bool=db.query_one("SELECT to_regclass('bsky_favourite_cache') IS NOT NULL AND to_regclass('bsky_bookmark_cache') IS NOT NULL AND to_regclass('ap_action_queue') IS NOT NULL AND to_regclass('bsky_crossposts') IS NOT NULL AND to_regclass('bsky_post_links') IS NOT NULL AND to_regclass('bsky_sessions') IS NOT NULL",&[]).await?.get(0);
+ let resolved=if ready{crate::library::bsky::resolve(db,owner,&json!({"post":post}),true).await}else{Err(anyhow::anyhow!("Bluesky action caches not provisioned"))};
+ let facts=match resolved{
+  Ok(facts)=>facts,
+  Err(error)=>{tracing::debug!(error=%error,"bluesky import action facts unavailable");
+   Some(crate::library::bsky::BskyFacts{enabled:true,bookmark_status_id:format!("bsky:{}",&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(uri.as_bytes()))[..32]),bookmark_object_id:crate::library::bsky::https_uri(uri)?,..Default::default()})}
+ };
+ Ok((facts,Some(post)))
+}
 async fn canonical_own_sid(db:&Client,note:&str,now:chrono::DateTime<chrono::Utc>)->Result<String>{
  let note=card::php_trim(note).trim_end_matches('/');let slash=format!("{note}/");
  if let Some(row)=db.query_opt("SELECT to_jsonb(s) FROM masto_statuses s WHERE note_id=$1 OR note_id=$2 LIMIT 1",&[&note,&slash]).await?{
@@ -108,9 +129,12 @@ pub(crate) async fn resolve_authenticated(db:&Client,session:&AuthenticatedProfi
  let mut media_preview_by_url=HashMap::new();let atts=obj.get("attachment");let atts=match atts{Some(Value::Array(v))=>v.clone(),Some(v)if v.get("type").is_some_and(|v|!v.is_null())=>vec![v.clone()],_=>vec![]};
  for att in atts{let url=att.get("url").and_then(Value::as_str).or_else(||att.get("url").and_then(|v|v.get("href")).and_then(Value::as_str)).unwrap_or("");if url.starts_with("https://"){if let Some(row)=db.query_opt("SELECT preview_url FROM masto_media WHERE public_url=$1 AND preview_url IS NOT NULL LIMIT 1",&[&url]).await?{let preview:String=row.get(0);media_preview_by_url.insert(url.into(),preview);}}}
  let note_dom_id:String=db.query_one("SELECT md5($1)",&[&note]).await?.get(0);
+ // Bluesky-native imports act on their Bluesky record (reply/quote/boost/
+ // like/bookmark), the same facts every Bluesky card resolves. Cache-only.
+ let (bsky,bsky_import_post)=if imported{import_post_facts(db,owner,obj).await?}else{(None,None)};
  let inbound=facts::reply_inbound_block_keys(db,&owner_actor).await?;
  let reply_mentions=raw_reply_mentions(actor,&plain,obj,&owner_actor,&owner_key,&blocks,&inbound);
- Ok(RawProfileFacts{card:CardFacts{bsky:None,owner_id:owner,owner_actor,return_view:session.return_view().into(),auto_unblur_sensitive:auto,resolved_avatar:facts::avatar_with_context(db,&Value::Null,actor,session.warm_context()).await?,csrf:session.csrf().into(),favourited,bookmarked,boosted,own,current_action_counts:None,rss_row:None,rss_quote_row:None,rss_quoted:false,emoji_by_actor,reply_mentions,moderation,poll_row,ask_row,now,lazy_media:session.lazy_media()},actor_key:key.into(),actor:actor.into(),display_name:card::php_trim(text(profile,"name")).into(),note_dom_id,masto_row,status_id,own_note,guest:false,quote_html:String::new(),link_card:None,media_preview_by_url,body_mentions:None})
+ Ok(RawProfileFacts{card:CardFacts{bsky,owner_id:owner,owner_actor,return_view:session.return_view().into(),auto_unblur_sensitive:auto,resolved_avatar:facts::avatar_with_context(db,&Value::Null,actor,session.warm_context()).await?,csrf:session.csrf().into(),favourited,bookmarked,boosted,own,current_action_counts:None,rss_row:None,rss_quote_row:None,rss_quoted:false,emoji_by_actor,reply_mentions,moderation,poll_row,ask_row,now,lazy_media:session.lazy_media()},actor_key:key.into(),actor:actor.into(),display_name:card::php_trim(text(profile,"name")).into(),note_dom_id,masto_row,status_id,own_note,guest:false,quote_html:String::new(),link_card:None,media_preview_by_url,body_mentions:None,bsky_import_post})
 }
 
 #[cfg(test)]
