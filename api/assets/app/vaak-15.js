@@ -2208,6 +2208,11 @@
       mediaHint.textContent = '';
     }
     if (visibilityWrap) visibilityWrap.style.display = '';
+    // Per-post reply/quote controls go back to the account default.
+    document.querySelectorAll('.compose-policy-row').forEach((row) => {
+      row.style.display = '';
+      row.querySelectorAll('select').forEach((sel) => { sel.value = ''; });
+    });
     // Quote mode lives in the hidden quote_object field and the quote card.
     // Drop both before the poll sync below, which reads that field.
     clearQuoteChrome();
@@ -2284,6 +2289,9 @@
     const vis = composeField('#compose-visibility', liveForm);
     const visWrap = vis ? vis.closest('label') : visibilityWrap;
     if (visWrap) visWrap.style.display = 'none';
+    // Who can reply/quote is set when a post goes out, not on edit.
+    const policyRow = liveForm ? liveForm.querySelector('.compose-policy-row') : document.querySelector('.compose-policy-row');
+    if (policyRow) policyRow.style.display = 'none';
     const replyTo = composeField('#compose-in-reply-to', liveForm);
     if (replyTo) {
       replyTo.value = '';
