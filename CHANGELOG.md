@@ -12,6 +12,25 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.154.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.154.0) - 2026-12-22
+
+### 🔒 Security
+* Guard alt-text AI calls against private addresses by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/620
+### ✨ Features
+* Add VAAK Wrapped (year in review) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/609
+* Add On this day: your posts from this date in earlier years by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/610
+* Add emoji reactions: send them, and show them in Notifications by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/611
+* Choose who can reply and quote, per post by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/612
+* Add a Now playing button to the composer by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/613
+* Translate posts with each account's own AI key by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/614
+* Let accounts hide interaction counts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/615
+* Add a high-contrast option by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/616
+* Fold trailing hashtag walls under posts by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/617
+* Send link previews with posts (FEP-8967) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/618
+* Sync server blocks from shared block lists by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/619
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.153.0...v0.154.0
+
 ## [0.153.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.153.0) - 2026-12-22
 
 ### ✨ Features
