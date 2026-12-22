@@ -31588,6 +31588,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       // Hide like/boost/reply counts (Settings > Profile): on my posts or everywhere.
       const counts = localStorage.getItem('vaak-hide-counts-<?= h((string) $vaakActorKey) ?>');
       if (counts === 'own' || counts === 'all') document.documentElement.dataset.hideCounts = counts;
+      if (localStorage.getItem('vaak-contrast-<?= h((string) $vaakActorKey) ?>') === 'high') document.documentElement.dataset.contrast = 'high';
     }());
   </script>
   <link rel="stylesheet" href="<?= h(admin_static_asset_url('app/vaak-app.css')) ?>">
@@ -34743,6 +34744,29 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             }());
           </script>
           <div class="meta" style="margin:.25rem 0 .75rem">Changes the accent used throughout VAAK. Night City also adds a subtle multicolor app background. This is private to your account and browser.</div>
+
+          <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
+            <input id="vaak-contrast-toggle" type="checkbox" style="width:auto;margin:0">
+            High contrast
+          </label>
+          <script>
+            (function () {
+              const box = document.getElementById('vaak-contrast-toggle');
+              if (!box) return;
+              const key = 'vaak-contrast-<?= h((string) $vaakActorKey) ?>';
+              box.checked = localStorage.getItem(key) === 'high';
+              box.addEventListener('change', function () {
+                if (box.checked) {
+                  document.documentElement.dataset.contrast = 'high';
+                  localStorage.setItem(key, 'high');
+                } else {
+                  delete document.documentElement.dataset.contrast;
+                  localStorage.removeItem(key);
+                }
+              });
+            }());
+          </script>
+          <div class="meta" style="margin:.25rem 0 .75rem">Pure black background, brighter text, borders and grey labels, underlined links and stronger focus rings. Works with every accent color. Private to your account and this browser.</div>
 
           <label for="vaak-hide-counts-select">Interaction counts</label>
           <select id="vaak-hide-counts-select" style="max-width:18rem">
