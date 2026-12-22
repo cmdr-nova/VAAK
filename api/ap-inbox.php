@@ -8750,6 +8750,13 @@ function ap_publish_status_text(
     if ($attachments) {
         $note['attachment'] = $attachments;
         $note = ap_note_add_model_notice($note, $noteId);
+    } elseif ($pollNorm === null) {
+        // FEP-8967: a stored link preview rides along with the post.
+        require_once __DIR__ . '/ap-link-attach.php';
+        $linkAttach = ap_note_link_preview_attachment($contentHtml);
+        if ($linkAttach !== null) {
+            $note['attachment'] = [$linkAttach];
+        }
     }
 
     // Wafrn semantics: ActivityPub Note is canonical ("I'm actually me").
@@ -9373,6 +9380,12 @@ function ap_update_local_status(
         $note = ap_note_add_model_notice($note, $noteId);
     } else {
         unset($note['attachment']);
+        // FEP-8967: an edit sends the link preview for the new text.
+        require_once __DIR__ . '/ap-link-attach.php';
+        $linkAttach = ap_note_link_preview_attachment((string) ($note['content'] ?? ''));
+        if ($linkAttach !== null && !isset($note['oneOf']) && !isset($note['anyOf'])) {
+            $note['attachment'] = [$linkAttach];
+        }
     }
     if (!isset($note['interactionPolicy'])) {
         $note['interactionPolicy'] = ap_note_interaction_policy_public();
