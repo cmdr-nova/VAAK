@@ -6608,6 +6608,24 @@ function ap_local_observe(array $activity): void
                 $storeActivityType = 'Quote';
             }
         }
+        // Emoji reactions: an EmojiReact (Pleroma, Akkoma, Wafrn) or a Like
+        // carrying an emoji (Misskey, Sharkey). The emoji is the row's content,
+        // and the stable #like- key stays, so Undo still clears it.
+        if (in_array($type, ['Like', 'EmojiReact'], true)) {
+            require_once __DIR__ . '/ap-reactions.php';
+            $reaction = ap_reaction_from_activity($activity);
+            if ($reaction !== null) {
+                $storeActivityType = 'EmojiReact';
+                $content = $reaction;
+                if (str_starts_with($reaction, ':') && is_string($actorId) && $actorId !== '') {
+                    try {
+                        ap_remote_emoji_ingest_actor_doc($actorId, $activity);
+                    } catch (Throwable $e) {
+                        // A missing picture leaves the :shortcode: as text.
+                    }
+                }
+            }
+        }
 
         // Likes/reblogs/quotes share target URLs — use stable actor+target keys so
         // undo+redo (and a quote's later Update) collapses to one notification.
@@ -10593,7 +10611,7 @@ function ap_actor_delivery_inboxes(string $actorId): array
  *
  * @return array{ok:bool,like_id?:string,delivered?:int,error?:string}
  */
-function ap_cmdr_send_like(string $objectId, string $targetActor, ?string $stableLikeId = null): array
+function ap_cmdr_send_like(string $objectId, string $targetActor, ?string $stableLikeId = null, ?string $emoji = null): array
 {
     $objectId = trim($objectId);
     $targetActor = rtrim(trim($targetActor), '/');
@@ -10625,6 +10643,16 @@ function ap_cmdr_send_like(string $objectId, string $targetActor, ?string $stabl
         'cc' => ['https://www.w3.org/ns/activitystreams#Public'],
         'published' => gmdate('c'),
     ];
+    // An emoji reaction rides on the Like, Misskey-style: Misskey, Sharkey,
+    // Pleroma, Akkoma and Wafrn show the emoji, Mastodon a plain like.
+    if ($emoji !== null && $emoji !== '') {
+        require_once __DIR__ . '/ap-reactions.php';
+        $emoji = ap_reaction_emoji_normalize($emoji);
+        if ($emoji !== null) {
+            $activity['content'] = $emoji;
+            $activity['_misskey_reaction'] = $emoji;
+        }
+    }
     // Same-instance peer: personal inbox URL is deterministic
     $inboxes = [];
     if (preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+$#', $targetActor)) {

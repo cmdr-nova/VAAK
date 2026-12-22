@@ -1724,10 +1724,22 @@ window.apAdminToast = function (msg, isErr) {
       : '';
     const countSuffix = compact ? (' (' + compact + ')') : '';
     if (kind === 'favourite') {
-      btn.innerHTML = '<i class="ph' + (active ? '-fill' : '') + ' ph-heart" aria-hidden="true"></i>' + countHtml;
+      // An emoji reaction shows the emoji where the filled heart goes.
+      // Queue updates carry no reaction: an active like keeps the one shown.
+      const shown = btn.querySelector('.react-emoji');
+      const reaction = !active ? ''
+        : (typeof data.reaction === 'string' ? data.reaction : (shown ? shown.textContent : ''));
+      if (reaction) {
+        btn.innerHTML = '<span class="react-emoji" aria-hidden="true"></span>' + countHtml;
+        btn.querySelector('.react-emoji').textContent = reaction;
+      } else {
+        btn.innerHTML = '<i class="ph' + (active ? '-fill' : '') + ' ph-heart" aria-hidden="true"></i>' + countHtml;
+      }
       btn.classList.toggle('on', active);
-      btn.title = active ? 'Unlike' : 'Like';
-      btn.setAttribute('aria-label', (active ? 'Unlike' : 'Like') + countSuffix);
+      btn.classList.toggle('reacted', !!reaction);
+      const favLabel = reaction ? 'Remove reaction' : (active ? 'Unlike' : 'Like');
+      btn.title = favLabel;
+      btn.setAttribute('aria-label', favLabel + countSuffix);
       actionInput.value = active ? 'unfavourite_status' : 'favourite_status';
     } else if (kind === 'bookmark') {
       btn.innerHTML = '<i class="ph' + (active ? '-fill' : '') + ' ph-bookmark-simple" aria-hidden="true"></i>' + countHtml;
@@ -1993,6 +2005,107 @@ window.apAdminToast = function (msg, isErr) {
     }
   });
 
+  // Emoji reactions: right-click or long-press a like button for a quick
+  // picker. The pick is sent as a like carrying the emoji (fediverse only;
+  // Mastodon shows it as a plain like, Bluesky gets a plain like).
+  const VAAK_REACTIONS = ['❤️', '🔥', '😂', '😮', '😢', '👏', '🎉', '💀'];
+  let reactPicker = null;
+  let reactSuppressClick = false;
+  function closeReactPicker() {
+    if (reactPicker) { reactPicker.remove(); reactPicker = null; }
+  }
+  function likeFormOf(el) {
+    const btn = el && el.closest ? el.closest('button[type="submit"]') : null;
+    const form = btn ? btn.closest('form') : null;
+    if (!form) return null;
+    const a = form.querySelector('input[name="action"]');
+    if (!a || (a.value !== 'favourite_status' && a.value !== 'unfavourite_status')) return null;
+    const sid = (form.querySelector('input[name="status_id"]') || {}).value || '';
+    // Nostr likes are signed by the extension; RSS likes are VAAK-only.
+    if (sid.startsWith('nostr:') || sid.startsWith('rss:')) return null;
+    return form;
+  }
+  function openReactPicker(form) {
+    closeReactPicker();
+    const btn = form.querySelector('button[type="submit"]');
+    if (!btn) return;
+    const box = document.createElement('div');
+    box.className = 'react-picker';
+    box.setAttribute('role', 'menu');
+    box.setAttribute('aria-label', 'React with an emoji');
+    VAAK_REACTIONS.forEach((emoji) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'react-picker-item';
+      b.setAttribute('role', 'menuitem');
+      b.setAttribute('aria-label', 'React ' + emoji);
+      b.textContent = emoji;
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeReactPicker();
+        const a = form.querySelector('input[name="action"]');
+        if (a) a.value = 'favourite_status';
+        let input = form.querySelector('input[name="reaction"]');
+        if (!input) {
+          input = document.createElement('input');
+          input.type = 'hidden';
+          input.name = 'reaction';
+          form.appendChild(input);
+        }
+        input.value = emoji;
+        if (typeof form.requestSubmit === 'function') form.requestSubmit(btn);
+        else form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      });
+      box.appendChild(b);
+    });
+    document.body.appendChild(box);
+    const r = btn.getBoundingClientRect();
+    const w = box.offsetWidth;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2));
+    const top = r.top - box.offsetHeight - 8 > 8 ? r.top - box.offsetHeight - 8 : r.bottom + 8;
+    box.style.left = left + 'px';
+    box.style.top = top + 'px';
+    reactPicker = box;
+    const first = box.querySelector('button');
+    if (first) first.focus({ preventScroll: true });
+  }
+  window.vaakReactPicker = openReactPicker;
+  document.addEventListener('contextmenu', (ev) => {
+    const form = likeFormOf(ev.target);
+    if (!form) return;
+    ev.preventDefault();
+    openReactPicker(form);
+  });
+  let reactTimer = 0;
+  document.addEventListener('touchstart', (ev) => {
+    const form = likeFormOf(ev.target);
+    if (!form) return;
+    clearTimeout(reactTimer);
+    reactTimer = setTimeout(() => {
+      reactSuppressClick = true;
+      if (window.vaakHaptic) window.vaakHaptic(10);
+      openReactPicker(form);
+    }, 450);
+  }, { passive: true });
+  ['touchend', 'touchmove', 'touchcancel'].forEach((t) => {
+    document.addEventListener(t, () => clearTimeout(reactTimer), { passive: true });
+  });
+  document.addEventListener('click', (ev) => {
+    if (reactSuppressClick && likeFormOf(ev.target)) {
+      reactSuppressClick = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+    reactSuppressClick = false;
+    if (reactPicker && !reactPicker.contains(ev.target)) closeReactPicker();
+  }, true);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && reactPicker) closeReactPicker();
+  });
+  document.addEventListener('scroll', closeReactPicker, { passive: true, capture: true });
+
   document.addEventListener('submit', async (ev) => {
     const form = ev.target;
     if (!(form instanceof HTMLFormElement)) return;
@@ -2025,7 +2138,14 @@ window.apAdminToast = function (msg, isErr) {
       : (action === 'bookmark_status' || action === 'unbookmark_status') ? 'bookmark' : 'reblog';
     const optimisticActive = action === 'favourite_status'
       || action === 'bookmark_status' || action === 'reblog_status';
-    applyInteractButton(form, { ok: true, kind: optimisticKind, active: optimisticActive }, !optimisticActive);
+    // A reaction picked from the emoji picker (vaakReactPicker) rides along once.
+    const reactInput = form.querySelector('input[name="reaction"]');
+    const optimisticReaction = reactInput && action === 'favourite_status' ? reactInput.value : '';
+    if (reactInput) reactInput.remove();
+    // Changing a reaction keeps the post liked, so the count stays put.
+    const wasOn = !!(btn && btn.classList.contains('on'));
+    applyInteractButton(form, { ok: true, kind: optimisticKind, active: optimisticActive, reaction: optimisticReaction },
+      optimisticReaction ? wasOn : !optimisticActive);
     if (window.vaakHaptic) window.vaakHaptic(5);
     // Clear any capture-phase Saving… pill immediately — this is background work.
     if (typeof window.vaakHideLoading === 'function') window.vaakHideLoading();
