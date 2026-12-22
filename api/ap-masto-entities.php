@@ -2386,8 +2386,9 @@ function ap_masto_instance_v2(): array
         ],
         'languages' => ['en'],
         'configuration' => $v1['configuration'] + [
-            // Mastodon clients show "Translate" only when this is on (Shana, api/ap-translate.php).
-            'translation' => ['enabled' => getenv('VAAK_TRANSLATE') === '1'],
+            // Mastodon clients show "Translate" only when this is on. Each
+            // account translates with its own AI settings (api/ap-translate.php).
+            'translation' => ['enabled' => getenv('VAAK_TRANSLATE') !== '0'],
             'urls' => [
                 'streaming' => 'wss://mkultra.monster',
                 'status' => null,

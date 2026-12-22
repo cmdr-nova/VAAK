@@ -26,7 +26,7 @@ declare(strict_types=1);
 function ap_masto_gap_routes(string $method, string $path): bool
 {
     if (preg_match('#^/api/v1/statuses/(\d+)/translate$#', $path, $m) && $method === 'POST') {
-        // Mastodon Translation entity, answered by Shana (api/ap-translate.php).
+        // Mastodon Translation entity, from the account's own AI settings (api/ap-translate.php).
         ap_masto_require_token('read', 'read:statuses');
         require_once __DIR__ . '/ap-translate.php';
         if (!ap_translate_enabled()) {
@@ -49,8 +49,11 @@ function ap_masto_gap_routes(string $method, string $path): bool
         $body = ap_translate_plain_from_html((string) ($status['content'] ?? ''));
         $res = ap_translate_text($ownerId, $body, $target);
         if (empty($res['ok'])) {
-            $code = ($res['reason'] ?? '') === 'rate_limited' ? 429 : 503;
-            ap_masto_json(['error' => 'Translation unavailable'], $code);
+            $why = (string) ($res['reason'] ?? '');
+            if ($why === 'no_endpoint') {
+                ap_masto_json(['error' => 'Add an AI API key in VAAK (Settings > Profile > AI settings) to translate posts'], 403);
+            }
+            ap_masto_json(['error' => 'Translation unavailable'], $why === 'rate_limited' ? 429 : 503);
         }
         $spoiler = trim((string) ($status['spoiler_text'] ?? ''));
         $spoilerOut = '';
@@ -63,7 +66,7 @@ function ap_masto_gap_routes(string $method, string $path): bool
             'spoiler_text' => $spoilerOut,
             'language' => (string) ($res['target'] ?? $target),
             'detected_source_language' => (string) ($status['language'] ?? ''),
-            'provider' => 'Shana',
+            'provider' => 'VAAK',
             'media_attachments' => [],
             'poll' => null,
         ]);
