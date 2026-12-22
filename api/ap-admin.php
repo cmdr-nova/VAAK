@@ -713,6 +713,13 @@ function admin_xai_generate_alt_text(string $dataUrl, string $mimeHint = 'image/
         if ($ch === false) {
             return ['ok' => false, 'error' => 'Could not init HTTP client.', 'code' => 0, 'json' => null];
         }
+        // The root is the account's own setting: keep it off VAAK's network.
+        require_once __DIR__ . '/ap-net-guard.php';
+        $refused = ap_ai_endpoint_prepare($ch, $url);
+        if ($refused !== null) {
+            curl_close($ch);
+            return ['ok' => false, 'error' => $refused, 'code' => 0, 'json' => null];
+        }
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
             CURLOPT_HTTPHEADER => [
