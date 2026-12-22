@@ -563,6 +563,16 @@ if ($view === 'on_this_day' && (string) ($_GET['card'] ?? '') === '1') {
     exit($otdCard ?? '');
 }
 
+// Composer "Now playing" button (vaak-15.js): ListenBrainz track as post text.
+if ($view === 'now_playing' && (string) ($_GET['compose'] ?? '') === '1') {
+    require_once __DIR__ . '/ap-nowplaying.php';
+    $np = ap_nowplaying_compose((int) $vaakOwnerId);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    http_response_code($np === null ? 503 : 200);
+    exit(json_encode($np ?? ['ok' => false, 'reason' => 'unavailable'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+}
+
 // Download a VAAK blog post as Jekyll-compatible Markdown with front matter.
 if ($view === 'blog' && strtolower((string) ($_GET['format'] ?? '')) === 'jekyll') {
     $slug = trim((string) ($_GET['post'] ?? ''));
@@ -14600,6 +14610,9 @@ function admin_render_compose_panel(bool $inline = false): void
       </div>
       <div class="compose-emoji-wrap" style="margin:.45rem 0 .25rem;flex:0 0 auto">
         <button type="button" class="btn btn-ghost" id="compose-emoji-toggle" aria-expanded="false" aria-controls="compose-emoji-picker" style="padding:.3rem .75rem;font-size:.85rem">😀 Emoji</button>
+        <?php require_once __DIR__ . '/ap-listenbrainz.php'; if (ap_listenbrainz_link_for_user((int) $vaakOwnerId) !== null): ?>
+          <button type="button" class="btn btn-ghost" id="compose-now-playing" title="Add what you're listening to (ListenBrainz)" style="padding:.3rem .75rem;font-size:.85rem">🎵 Now playing</button>
+        <?php endif; ?>
         <div id="compose-emoji-picker" class="compose-emoji-picker" hidden role="listbox" aria-label="Emoji picker"></div>
       </div>
       <label class="meta" style="display:flex;flex-direction:column;gap:.3rem;margin:.55rem 0 .35rem<?= $composeIsEdit ? ';display:none' : '' ?>">

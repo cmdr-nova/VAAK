@@ -230,6 +230,7 @@ pub async fn serve(cfg: Config, bind: SocketAddr) -> Result<()> {
     if crate::admin_read::enabled(){app=app.route("/internal/blog/render",post(crate::blog::render_route).layer(axum::extract::DefaultBodyLimit::max(2*1024*1024)).layer(axum::middleware::map_response(crate::profile_bridge::no_store)));}
     if crate::admin_read::enabled(){app=app.route("/internal/blog/editor",post(internal_blog_editor).layer(axum::extract::DefaultBodyLimit::max(2*1024*1024)).layer(axum::middleware::map_response(crate::profile_bridge::no_store)));}
     if crate::admin_read::enabled(){app=app.route("/internal/onthisday/render",post(internal_onthisday_render).layer(axum::extract::DefaultBodyLimit::max(4*1024)).layer(axum::middleware::map_response(crate::profile_bridge::no_store)));}
+    if crate::admin_read::enabled(){app=app.route("/internal/nowplaying/compose",post(internal_nowplaying_compose).layer(axum::extract::DefaultBodyLimit::max(1024)).layer(axum::middleware::map_response(crate::profile_bridge::no_store)));}
     if crate::admin_read::enabled(){app=app.route("/internal/wrapped/render",post(internal_wrapped_render).layer(axum::extract::DefaultBodyLimit::max(4*1024)).layer(axum::middleware::map_response(crate::profile_bridge::no_store)));}
     if crate::admin_read::enabled(){app=app.route("/internal/settings/action",post(internal_settings_action).layer(axum::extract::DefaultBodyLimit::max(64*1024)).layer(axum::middleware::map_response(crate::profile_bridge::no_store)));}
     // Rust cutover F2: inbox POSTs. Routed here only when Caddy sends them;
@@ -1718,6 +1719,7 @@ async fn internal_admin_action(State(state):State<AppState>,headers:axum::http::
 async fn internal_settings_action(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::settings_actions::action_route(&state.cfg,headers,bytes).await}
 async fn internal_settings_profile_save(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::settings_profile_save::save_route(&state.cfg,headers,bytes).await}
 async fn internal_onthisday_render(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::onthisday::render_route(&state.cfg,headers,bytes).await}
+async fn internal_nowplaying_compose(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::nowplaying::compose_route(&state.cfg,headers,bytes).await}
 async fn internal_wrapped_render(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::wrapped::render_route(&state.cfg,headers,bytes).await}
 async fn internal_blog_editor(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::blog::editor_route(&state.cfg,headers,bytes).await}
 async fn internal_admin_read(State(state):State<AppState>,headers:axum::http::HeaderMap,bytes:axum::body::Bytes)->axum::response::Response{crate::admin_read::render(&state.cfg,headers,bytes).await}
