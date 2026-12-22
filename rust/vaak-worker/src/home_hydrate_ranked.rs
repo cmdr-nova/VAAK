@@ -662,6 +662,30 @@ fn bsky_reply_parent_uri(raw_json: &str) -> String {
         .to_string()
 }
 
+/// at:// of the post a Bluesky record quotes (`app.bsky.embed.record`, or the
+/// record half of `recordWithMedia`), from the stored record embed.
+fn bsky_record_quote_uri(raw_json: &str) -> Option<String> {
+    if !raw_json.contains("app.bsky.feed.post/") {
+        return None;
+    }
+    let raw: Value = serde_json::from_str(raw_json).ok()?;
+    let embed = raw.get("record")?.get("embed").filter(|v| v.is_object())?;
+    let etype = embed.get("$type").and_then(Value::as_str).unwrap_or("");
+    let strong_ref = match etype {
+        "app.bsky.embed.record" => embed.get("record"),
+        "app.bsky.embed.recordWithMedia" => embed.get("record").and_then(|r| r.get("record")),
+        _ => None,
+    }?;
+    let uri = strong_ref.get("uri").and_then(Value::as_str)?.trim();
+    let (did, path) = uri.strip_prefix("at://")?.split_once('/')?;
+    let rkey = path.strip_prefix("app.bsky.feed.post/")?;
+    let ok = did.starts_with("did:")
+        && !rkey.is_empty()
+        && rkey.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '~' | '-'))
+        && did.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '%' | '-'));
+    ok.then(|| uri.to_string())
+}
+
 fn bsky_media_and_card(embed_json: &str, status_id: &str) -> (Vec<Value>, Option<Value>) {
     let Ok(embed) = serde_json::from_str::<Value>(embed_json) else {
         return (Vec::new(), None);
@@ -1593,9 +1617,23 @@ fn bsky_quote_status_from_embed(embed_json: &str) -> Option<Value> {
         bsky_media_and_card(&media_json, if uri.is_empty() { "quote" } else { &uri })
     };
     let status_id = if uri.is_empty() { "quote:unavailable" } else { &uri };
+    // The quoted post's own time; an empty one painted as "0s".
+    let quoted_at = if unavailable {
+        String::new()
+    } else {
+        value
+            .get("createdAt")
+            .or_else(|| record.get("createdAt"))
+            .or_else(|| record.get("indexedAt"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok())
+            .map(format_time)
+            .unwrap_or_default()
+    };
     let mut st = base_status(
         status_id,
-        "",
+        &quoted_at,
         &plain_to_html(text),
         if uri.is_empty() { "https://bsky.app/" } else { &uri },
         &https,
@@ -1687,6 +1725,12 @@ pub(crate) fn materialize_bsky(row: &BskyRow) -> Value {
             "quoted_status": quoted,
             "quoted_status_id": quote_id,
         });
+    } else if let Some(quoted_uri) = bsky_record_quote_uri(&row.raw_json) {
+        // Jetstream row whose quoted post was not cached yet: the embed has no
+        // quoted record. Paint the pending quote chrome (open link) instead of
+        // a bare comment until AppView fills the embed in.
+        st["quote_url"] = json!(bsky_https_url(&quoted_uri, ""));
+        st["quote"] = json!({"state": "pending", "quoted_status": null, "quoted_status_id": null});
     }
     if bsky_is_sensitive(&row.raw_json) {
         st["sensitive"] = json!(true);
@@ -7599,6 +7643,41 @@ mod timeline_contract {
         let quote_at = html.find("quote-block").expect("quote block");
         let media_at = html.find("bafkreiquoted").expect("quoted media painted");
         assert!(media_at > quote_at, "quoted media painted outside the quote");
+    }
+
+    #[test]
+    fn bluesky_quote_not_cached_yet_paints_pending_open_link() {
+        // Jetstream row: the quoted post was not in bsky_posts at ingest, so the
+        // synth embed has no record. The quote must not vanish from the card.
+        let quoted = "at://did:plc:quoted/app.bsky.feed.post/3qpending";
+        for record_embed in [
+            json!({"$type": "app.bsky.embed.record", "record": {"uri": quoted, "cid": "c"}}),
+            json!({"$type": "app.bsky.embed.recordWithMedia", "media": {"$type": "app.bsky.embed.images", "images": []},
+                   "record": {"$type": "app.bsky.embed.record", "record": {"uri": quoted, "cid": "c"}}}),
+        ] {
+            let mut row = bsky_row("Nah, these are the folks", json!({"$type": "app.bsky.embed.record#view", "vaak_synth": true}));
+            row.raw_json = json!({"uri": row.uri, "record": {"text": "Nah, these are the folks", "embed": record_embed}}).to_string();
+            let st = materialize_bsky(&row);
+            checked(&st);
+            assert_eq!(st["quote_url"], json!("https://bsky.app/profile/did:plc:quoted/post/3qpending"), "{st:#}");
+            assert_eq!(st["quote"]["state"], json!("pending"));
+            let html = crate::notif_embed::paint_lean_feed_card_opts(&st, "home", "");
+            assert!(html.contains("Quoted post (not cached yet)"), "{html}");
+            assert!(html.contains("view=status") && html.contains("3qpending"), "{html}");
+        }
+        // A list / feed generator embed is not a quoted post.
+        let mut row = bsky_row("my list", json!({"$type": "app.bsky.embed.record#view", "vaak_synth": true}));
+        row.raw_json = json!({"uri": row.uri, "record": {"text": "my list", "embed": {"$type": "app.bsky.embed.record",
+            "record": {"uri": "at://did:plc:quoted/app.bsky.graph.list/l", "cid": "c"}}}}).to_string();
+        assert!(materialize_bsky(&row).get("quote").is_none_or(Value::is_null));
+    }
+
+    #[test]
+    fn bluesky_quote_card_keeps_the_quoted_posts_time() {
+        let mut view = quoted_view(json!(null));
+        view["value"]["createdAt"] = json!("2026-12-22T00:24:22.271Z");
+        let st = materialize_bsky(&bsky_row("this", json!({"$type": "app.bsky.embed.record#view", "record": view})));
+        assert_eq!(st["quote"]["quoted_status"]["created_at"], json!("2026-12-22T00:24:22.000Z"));
     }
 
     #[test]

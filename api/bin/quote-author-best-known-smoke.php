@@ -165,5 +165,6 @@ $compact = ap_bsky_post_embed_compact(['$type' => 'app.bsky.embed.record#view', 
     'value' => ['$type' => 'app.bsky.feed.post', 'text' => 'Well. Shit.', 'createdAt' => '2026-11-07T00:00:00Z'],
 ]]);
 qa_check(($compact['record']['value']['text'] ?? '') === 'Well. Shit.', 'real quotes still compact to a viewRecord');
+qa_check((ap_bsky_quote_preview(['embed' => $compact])['created_at'] ?? '') === '2026-11-07T00:00:00Z', 'quote preview keeps the quoted post time (not "0s")');
 
 echo "quote-author-best-known-smoke ok checks=$checks\n";
