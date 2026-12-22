@@ -11,8 +11,10 @@
 //! public addresses (checked, then pinned), unless the host is listed in
 //! VAAK_AI_PRIVATE_HOSTS (e.g. a model box on a private network).
 //!
-//! Results are cached in Redis for a week by (language, text), so a post is
-//! translated once however many people ask. Each account gets
+//! Results are cached in Redis for a week per account, by (account, endpoint,
+//! model, language, text). Accounts never share a cached translation: a post
+//! that talks one account's model into a bad answer can't hand that answer
+//! to anyone else, and changing your model or endpoint starts fresh. Each account gets
 //! RATE_MAX fresh translations per RATE_WINDOW_SECS.
 use axum::{
     body::Bytes,
@@ -97,7 +99,7 @@ pub(crate) async fn route(cfg: &crate::config::Config, headers: HeaderMap, bytes
     let Some(settings) = settings(&req.api_root, &req.model, &req.api_key) else {
         return reply(json!({"ok": false, "reason": "no_endpoint"}));
     };
-    let key = cache_key(&target, &text);
+    let key = cache_key(req.owner_id, &settings, &target, &text);
     let mut redis = crate::redis_util::connect(&cfg.redis_url).await.ok();
     if let Some(conn) = redis.as_mut() {
         if let Ok(Some(hit)) = conn.get::<_, Option<String>>(&key).await {
@@ -159,12 +161,14 @@ fn language_name(tag: &str) -> String {
     if tag.contains('-') { format!("{name} ({tag})") } else { name.to_string() }
 }
 
-fn cache_key(target: &str, text: &str) -> String {
+fn cache_key(owner: i64, s: &Settings, target: &str, text: &str) -> String {
     let mut h = Sha256::new();
-    h.update(target.as_bytes());
-    h.update([0u8]);
+    for part in [owner.to_string().as_str(), s.root.as_str(), s.model.as_str(), target] {
+        h.update(part.as_bytes());
+        h.update([0u8]);
+    }
     h.update(text.as_bytes());
-    format!("vaak:translate:v1:{}", hex::encode(h.finalize()))
+    format!("vaak:translate:v2:{}", hex::encode(h.finalize()))
 }
 
 fn rate_ok(owner: i64, now: Instant) -> bool {
@@ -263,9 +267,19 @@ mod tests {
     }
 
     #[test]
-    fn cache_keys_depend_on_language_and_text() {
-        assert_ne!(cache_key("en", "hola"), cache_key("de", "hola"));
-        assert_eq!(cache_key("en", "hola"), cache_key("en", "hola"));
+    fn cache_keys_are_per_account_endpoint_model_language_and_text() {
+        let a = settings("https://ai.example", "m1", "k").unwrap();
+        let b = settings("https://other.example", "m1", "k").unwrap();
+        let c = settings("https://ai.example", "m2", "k").unwrap();
+        assert_eq!(cache_key(1, &a, "en", "hola"), cache_key(1, &a, "en", "hola"));
+        assert_ne!(cache_key(1, &a, "en", "hola"), cache_key(2, &a, "en", "hola"));
+        assert_ne!(cache_key(1, &a, "en", "hola"), cache_key(1, &b, "en", "hola"));
+        assert_ne!(cache_key(1, &a, "en", "hola"), cache_key(1, &c, "en", "hola"));
+        assert_ne!(cache_key(1, &a, "en", "hola"), cache_key(1, &a, "de", "hola"));
+        assert_ne!(cache_key(1, &a, "en", "hola"), cache_key(1, &a, "en", "adios"));
+        // The API key is a secret and must not change or leak into the key.
+        let d = settings("https://ai.example", "m1", "other").unwrap();
+        assert_eq!(cache_key(1, &a, "en", "hola"), cache_key(1, &d, "en", "hola"));
     }
 
     #[test]
