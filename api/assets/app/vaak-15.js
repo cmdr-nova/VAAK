@@ -1792,6 +1792,44 @@
     e.preventDefault();
     window.vaakOpenComposerWithText(btn.getAttribute('data-vaak-compose-text') || '', false);
   });
+  // 🎵 Now playing (ListenBrainz): insert the track at the cursor.
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest('#compose-now-playing');
+    if (!btn || btn.dataset.busy === '1') return;
+    e.preventDefault();
+    btn.dataset.busy = '1';
+    btn.setAttribute('aria-busy', 'true');
+    try {
+      const res = await fetch('/vaak/?view=now_playing&compose=1', {
+        credentials: 'same-origin', headers: { Accept: 'application/json' }
+      });
+      const data = await res.json().catch(() => null);
+      if (!data || !data.ok || typeof data.text !== 'string') {
+        const msg = data && data.reason === 'nothing' ? 'Nothing playing on ListenBrainz right now.'
+          : data && data.reason === 'not_linked' ? 'Link ListenBrainz in Settings > Profile first.'
+          : 'ListenBrainz did not answer. Try again in a moment.';
+        if (window.apAdminToast) window.apAdminToast(msg, true);
+        return;
+      }
+      const ta = document.getElementById('compose-content');
+      if (!ta) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      const before = ta.value.slice(0, start);
+      const after = ta.value.slice(end);
+      const lead = before !== '' && !/\n$/.test(before) ? '\n' : '';
+      const tail = after !== '' && !/^\n/.test(after) ? '\n' : '';
+      ta.value = before + lead + data.text + tail + after;
+      const caret = (before + lead + data.text).length;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      try { ta.focus(); ta.setSelectionRange(caret, caret); } catch (err) {}
+    } catch (err) {
+      if (window.apAdminToast) window.apAdminToast('ListenBrainz did not answer. Try again in a moment.', true);
+    } finally {
+      delete btn.dataset.busy;
+      btn.removeAttribute('aria-busy');
+    }
+  });
   if (closeBtn) closeBtn.addEventListener('click', closeModal);
   modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
   // Keep the growing textarea inside its flex slot (avoids modal/form scrollbars)

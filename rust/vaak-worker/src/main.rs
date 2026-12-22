@@ -100,6 +100,7 @@ mod library;
 mod listenbrainz;
 mod wrapped;
 mod onthisday;
+mod nowplaying;
 mod nostr;
 mod ml_ranker;
 mod integrations;
