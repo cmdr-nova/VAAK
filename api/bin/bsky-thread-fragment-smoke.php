@@ -203,8 +203,11 @@ foreach(['media','labels-only','scalar-embed','unknown-compact','fault'] as $vec
  $expectedStored=ap_bsky_post_item_by_uri($focus['uri'])['post'];
  ap_bsky_post_upsert_from_feed_item(['post'=>$thin],1);
  $actual=admin_bsky_thread_focus_item($focus['uri'],1,true);
- thread_check(is_array($actual)&&$actual['post']===$expected,'returned paint matches original '.$vector);
- thread_check(ap_bsky_post_item_by_uri($focus['uri'])['post']===$expectedStored,'durable post matches original '.$vector);
+ $actualCmp=is_array($actual)?$actual['post']:null;$expectedPaint=$expected;if(is_array($actualCmp))unset($actualCmp['vaak_labels_at']);unset($expectedPaint['vaak_labels_at']);
+ thread_check($actualCmp===$expectedPaint,'returned paint matches original '.$vector);
+ // vaak_labels_at is time(): the two writes can land in different seconds.
+ $storedNow=ap_bsky_post_item_by_uri($focus['uri'])['post'];$expectedCmp=$expectedStored;unset($storedNow['vaak_labels_at'],$expectedCmp['vaak_labels_at']);
+ thread_check($storedNow===$expectedCmp,'durable post matches original '.$vector);
  if($vector==='media')thread_check($actual['post']['record']['text']==='Cached repair text'&&$expectedStored['record']['text']==='Live repair text','live durable refresh differs from cached returned paint');
 }
 $GLOBALS['thread_posts_fault']=false;unset($GLOBALS['admin_bsky_gallery_repair_budget'],$GLOBALS['thread_posts_body']);
