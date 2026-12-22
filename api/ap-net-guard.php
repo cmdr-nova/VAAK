@@ -378,3 +378,54 @@ function ap_net_last_refusal(): string
 {
     return (string) ($GLOBALS['ap_net_last_refusal'] ?? '');
 }
+
+/**
+ * Hosts an admin lets an account's AI endpoint use at private addresses
+ * (VAAK_AI_PRIVATE_HOSTS, comma separated, e.g. a model box on the LAN).
+ * The Rust translate route reads the same variable.
+ *
+ * @return list<string>
+ */
+function ap_ai_private_hosts(): array
+{
+    $out = [];
+    foreach (explode(',', (string) getenv('VAAK_AI_PRIVATE_HOSTS')) as $h) {
+        $h = strtolower(trim($h, " \t[]."));
+        if ($h !== '') {
+            $out[] = $h;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Get a curl handle ready to call an account's own AI endpoint (alt text).
+ * The URL comes from the account's settings, so it must not reach VAAK's
+ * own network: https only, no user:pass@, no redirects, and the host
+ * pinned to public addresses unless the admin listed it in
+ * VAAK_AI_PRIVATE_HOSTS. Null when ready, else the reason it was refused.
+ */
+function ap_ai_endpoint_prepare(CurlHandle $ch, string $url): ?string
+{
+    $parts = parse_url($url);
+    $host = is_array($parts) ? strtolower(trim((string) ($parts['host'] ?? ''), '[]')) : '';
+    if (!is_array($parts) || strtolower((string) ($parts['scheme'] ?? '')) !== 'https' || $host === '') {
+        return 'The AI API root must be an https URL.';
+    }
+    if (isset($parts['user']) || isset($parts['pass'])) {
+        return 'The AI API root must not contain a user name or password.';
+    }
+    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+    curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    if (in_array($host, ap_ai_private_hosts(), true)) {
+        return null;
+    }
+    $entry = ap_net_resolve_entry($url);
+    if ($entry === null) {
+        return 'The AI API host is not a public address. An admin can allow it with VAAK_AI_PRIVATE_HOSTS.';
+    }
+    if ($entry !== '') {
+        curl_setopt($ch, CURLOPT_RESOLVE, [$entry]);
+    }
+    return null;
+}
