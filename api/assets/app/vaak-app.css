@@ -3796,3 +3796,46 @@
     }
     .mention-chip__av.mention-av-letter { font-size: .62rem; }
     .mention-chip .mention-chip__net--bsky { color: #5aa9ff; }
+    /* VAAK Wrapped (rust/vaak-worker/src/wrapped.rs) */
+    .wrapped { display: flex; flex-direction: column; gap: 1rem; padding-bottom: 2rem; }
+    .wrapped-hero { padding: 1.4rem 1.2rem; border-radius: 16px; border: 1px solid var(--border);
+      background: radial-gradient(120% 140% at 0% 0%, var(--primary-dim), transparent 60%), var(--panel); }
+    .wrapped-hero h1 { margin: .15rem 0 .35rem; font-size: clamp(1.7rem, 6vw, 2.6rem); line-height: 1.05; }
+    .wrapped-kicker { margin: 0; color: var(--primary); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: .78rem; }
+    .wrapped-years { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .8rem; }
+    .wrapped-years a, .wrapped-years span { padding: .3rem .7rem; border-radius: 999px; border: 1px solid var(--border); font-size: .85rem; text-decoration: none; color: var(--muted); }
+    .wrapped-years .active { color: var(--bg, #000); background: var(--primary); border-color: var(--primary); font-weight: 700; }
+    .wrapped-stats .stat .n { font-size: 1.6rem; }
+    .wrapped-note { margin: -.4rem 0 0; }
+    .wrapped-card h3 { margin-top: 0; }
+    .wrapped-split { display: flex; flex-direction: column; gap: .5rem; }
+    .wrapped-split-row { display: grid; grid-template-columns: 6.5rem 1fr 3rem; align-items: center; gap: .6rem; font-size: .9rem; }
+    .wrapped-split-row b { text-align: right; }
+    .wrapped-split-bar { height: .6rem; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
+    .wrapped-split-bar i { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
+    .wrapped-net-bluesky .wrapped-split-bar i { background: #5aa9ff; }
+    .wrapped-net-nostr .wrapped-split-bar i { background: #c084fc; }
+    .wrapped-posts { margin: 0; padding-left: 1.3rem; display: flex; flex-direction: column; gap: .7rem; }
+    .wrapped-posts li a { display: block; color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+    .wrapped-posts li a:hover { color: var(--primary); }
+    .wrapped-people { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .5rem; }
+    .wrapped-people a { display: flex; align-items: center; gap: .6rem; padding: .45rem .55rem; border-radius: 12px; border: 1px solid var(--border); color: inherit; text-decoration: none; min-width: 0; }
+    .wrapped-people a:hover { border-color: var(--primary); }
+    .wrapped-face { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex: none; background: var(--panel-2); }
+    .wrapped-who { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+    .wrapped-who b, .wrapped-who .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .wrapped-count { color: var(--primary); font-weight: 700; font-variant-numeric: tabular-nums; }
+    .wrapped-bars { display: flex; align-items: flex-end; gap: 3px; height: 110px; margin: .8rem 0 1.4rem; }
+    .wrapped-bar { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; position: relative; min-width: 0; }
+    .wrapped-bar span { display: block; width: 100%; border-radius: 4px 4px 0 0; background: var(--primary); opacity: .85; }
+    .wrapped-bar b { position: absolute; bottom: -1.2rem; left: 50%; transform: translateX(-50%); font-size: .66rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
+    .wrapped-hours .wrapped-bar span { opacity: .6; }
+    .wrapped-tags { display: flex; flex-wrap: wrap; gap: .45rem; }
+    .wrapped-artists { margin: 0 0 .4rem; padding-left: 1.3rem; display: flex; flex-direction: column; gap: .3rem; }
+    .wrapped-share { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; }
+    @media (max-width: 520px) {
+      .wrapped-bars { height: 80px; gap: 2px; }
+      .wrapped-split-row { grid-template-columns: 5.2rem 1fr 2.6rem; }
+    }
+    .wrapped-stats { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+    .wrapped-hours .wrapped-bar:first-child b { left: 0; transform: none; }

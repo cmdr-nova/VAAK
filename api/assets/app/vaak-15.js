@@ -1775,6 +1775,23 @@
     }
   }
   if (fab) fab.addEventListener('click', () => openModal());
+  // Open the composer with ready-made text (Wrapped share, now playing).
+  // The text only lands in the box; nothing is sent until the user posts it.
+  window.vaakOpenComposerWithText = function (text, append) {
+    openModal({ skipBackup: true });
+    const ta = document.getElementById('compose-content');
+    if (!ta) return;
+    const add = String(text || '');
+    ta.value = append && ta.value.trim() !== '' ? (ta.value.replace(/\s+$/, '') + '\n' + add) : add;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
+  };
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-vaak-compose-text]');
+    if (!btn) return;
+    e.preventDefault();
+    window.vaakOpenComposerWithText(btn.getAttribute('data-vaak-compose-text') || '', false);
+  });
   if (closeBtn) closeBtn.addEventListener('click', closeModal);
   modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
   // Keep the growing textarea inside its flex slot (avoids modal/form scrollbars)

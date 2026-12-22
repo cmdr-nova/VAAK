@@ -98,6 +98,7 @@ mod settings;
 mod shadow_auth;
 mod library;
 mod listenbrainz;
+mod wrapped;
 mod nostr;
 mod ml_ranker;
 mod integrations;

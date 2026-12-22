@@ -106,7 +106,7 @@ function ap_blog_render(string $markdown): ?array
 }
 
 /** POST JSON to a loopback worker route; the body, or null on any failure. */
-function ap_blog_worker_post(string $url, string $payload, string $secret, int $maxBytes): ?string
+function ap_blog_worker_post(string $url, string $payload, string $secret, int $maxBytes, int $timeoutMs = 4000): ?string
 {
     if (!str_starts_with($url, 'http://127.0.0.1:') && !str_starts_with($url, 'http://localhost:')) {
         return null;
@@ -121,7 +121,7 @@ function ap_blog_worker_post(string $url, string $payload, string $secret, int $
         CURLOPT_POSTFIELDS => $payload,
         CURLOPT_RETURNTRANSFER => false,
         CURLOPT_CONNECTTIMEOUT_MS => 250,
-        CURLOPT_TIMEOUT_MS => 4000,
+        CURLOPT_TIMEOUT_MS => max(250, $timeoutMs),
         CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body, $maxBytes): int {
             if (strlen($body) + strlen($chunk) > $maxBytes) {

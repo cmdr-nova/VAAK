@@ -16146,6 +16146,7 @@ function view_title(string $view): string
         'drafts' => 'Drafts',
         'rss' => 'RSS',
         'phyrian' => 'Phyrian Strains',
+        'wrapped' => 'Wrapped',
         'compose' => 'Compose',
         'profile' => 'Profile',
         'ask' => 'Ask',
@@ -31572,7 +31573,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
       $discussUnreadNav = function_exists('ap_discuss_unread_topic_count') ? ap_discuss_unread_topic_count($vaakOwnerId) : 0;
       $noticesUnreadNav = isset($noticesUnreadNav) ? (int) $noticesUnreadNav : 0;
       $navLibraryOpen = false;
-      $navYouOpen = ($view === 'rss' || $view === 'profile' || $view === 'blog' || $view === 'queue' || $view === 'drafts');
+      $navYouOpen = ($view === 'rss' || $view === 'profile' || $view === 'blog' || $view === 'queue' || $view === 'drafts' || $view === 'wrapped');
       $navGamingOpen = ($view === 'phyrian');
       $navAdminOpen = false;
       $reportsOpenCount = function_exists('ap_reports_open_count') ? ap_reports_open_count() : 0;
@@ -31642,6 +31643,7 @@ function admin_render_home_suggestions(array $suggestions, int $limit = 3, bool 
               <span class="nav-badge" id="nav-drafts-badge" hidden></span>
             <?php endif; ?>
           </a>
+          <a class="<?= $view === 'wrapped' ? 'active' : '' ?>" href="/vaak/?view=wrapped"><span class="ico"><i class="ph ph-gift" aria-hidden="true"></i></span><span class="label">Wrapped</span></a>
           <a class="<?= $view === 'mod_lists' ? 'active' : '' ?>" href="/vaak/?view=mod_lists"><span class="ico">⛨</span><span class="label">Mod Lists</span></a>
           <?php if (function_exists('ap_bsky_tab_enabled') && ap_bsky_tab_enabled()): ?>
           <a class="<?= $view === 'atmosphere' ? 'active' : '' ?>" href="/vaak/?view=atmosphere"><span class="ico"><i class="ph ph-butterfly" aria-hidden="true"></i></span><span class="label">ATmosphere</span></a>
@@ -39848,6 +39850,18 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           <?php endif; ?>
           <?php endif; /* hub */ ?>
         </section>
+
+      <?php elseif ($view === 'wrapped'): ?>
+        <?php
+          require_once __DIR__ . '/ap-wrapped.php';
+          $wrappedYear = ap_wrapped_year($_GET['year'] ?? null, (int) gmdate('Y'));
+          $wrappedHtml = ap_wrapped_native_page((int) $vaakOwnerId, $wrappedYear, ap_wrapped_tz_offset($_COOKIE['vaak_tz'] ?? null));
+        ?>
+        <?php if (is_string($wrappedHtml)): ?>
+          <?= $wrappedHtml /* painted and escaped by rust/vaak-worker/src/wrapped.rs */ ?>
+        <?php else: ?>
+          <div class="empty">Wrapped couldn't load right now. Try again in a minute.</div>
+        <?php endif; ?>
 
       <?php elseif ($view === 'drafts'): ?>
         <?php $draftShadow = admin_you_projection_axum_fetch('drafts', (int) $vaakOwnerId, 100); ?>
