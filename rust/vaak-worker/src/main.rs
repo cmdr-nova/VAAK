@@ -103,6 +103,7 @@ mod onthisday;
 mod nowplaying;
 mod translate;
 mod tag_fold;
+mod blocklist;
 mod nostr;
 mod ml_ranker;
 mod integrations;

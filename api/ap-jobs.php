@@ -138,6 +138,12 @@ function ap_jobs_registry(): array
             'script' => 'ap-bsky-notif-poll.php', 'every' => 60,
             'queue' => 'scheduler', 'timeout' => 660, 'max_running' => 1, 'attempts' => 1,
         ],
+        // Server block-list subscriptions (Admin > Block lists); new, no cron to replace.
+        'blocklist-sync' => [
+            'script' => 'ap-blocklist-sync-worker.php', 'every' => 3600,
+            'lock' => '/tmp/vaak-blocklist-sync.lock',
+            'queue' => 'scheduler', 'timeout' => 960, 'max_running' => 1, 'attempts' => 1,
+        ],
         // systemd timers: disable the timer when turning one of these on.
         // deploy/ap-bsky-jetstream-wanted.timer
         'bsky-jetstream-wanted' => [
