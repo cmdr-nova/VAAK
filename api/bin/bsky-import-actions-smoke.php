@@ -27,6 +27,7 @@ function ap_bsky_viewer_for_owner(array $viewer, int $owner, string $uri = ''): 
 function admin_bsky_bookmark_keys(string $uri, int $owner = 0): array { return ['status_id' => 'bsky:1', 'object_id' => $uri]; }
 function ap_masto_status_is_favourited(string $sid, $x, string $oid): bool { return false; }
 function ap_masto_status_is_bookmarked(string $sid, $x, string $oid): bool { return false; }
+function admin_delete_post_button(string $note, string $view = 'home'): string { return str_contains($note, '/users/luna_naloc/') ? '<form data-delete="' . $note . '"></form>' : ''; }
 function admin_format_compact_count(int $n): string { return $n > 0 ? (string) $n : ''; }
 function admin_action_count_html(int $n): string { return $n > 0 ? '<span class="action-count" aria-hidden="true">' . $n . '</span>' : ''; }
 eval(substr($src, (int) $start, $end - (int) $start));
@@ -49,6 +50,10 @@ foreach (['data-bsky-action="repost"', 'data-bsky-action="like"', 'data-bsky-act
     $check(str_contains($html, $needle), "signed-in import card misses {$needle}: {$html}");
 }
 $check(!str_contains($html, 'btn btn-ghost'), 'signed-in import keeps the bare Open on Bluesky button');
+
+$check(!str_contains($html, 'data-delete'), 'no note id, no Delete');
+$own = admin_bsky_import_action_bar($uri, 'bafystored', 'local', 'https://mkultra.monster/users/luna_naloc/notes/steam');
+$check(str_contains($own, 'data-delete="https://mkultra.monster/users/luna_naloc/notes/steam"'), 'own import gets Delete');
 
 // No cached PostView: the stored blueskyCid still lets boost/bookmark work.
 $GLOBALS['fixture_post'] = null;

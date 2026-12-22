@@ -22,10 +22,21 @@ fn snowflake(iso:&str,id:i64,kind:i64,now:chrono::DateTime<chrono::Utc>)->Result
 /// facts for an imported note. None when the note has no AT record.
 async fn import_post_facts(db:&Client,owner:i64,obj:&Value)->Result<(Option<crate::library::bsky::BskyFacts>,Option<Value>)>{
  let uri=text(obj,"blueskyUri").trim();if !uri.starts_with("at://")||crate::library::bsky::https_uri(uri).is_err(){return Ok((None,None))}
- let cached=db.query_opt("SELECT raw_json FROM bsky_posts WHERE bsky_uri=$1 LIMIT 1",&[&uri]).await?.and_then(|r|r.get::<_,Option<String>>(0));
+ let has_posts:bool=db.query_one("SELECT to_regclass('bsky_posts') IS NOT NULL",&[]).await?.get(0);
+ let cached=if has_posts{db.query_opt("SELECT raw_json FROM bsky_posts WHERE bsky_uri=$1 LIMIT 1",&[&uri]).await?.and_then(|r|r.get::<_,Option<String>>(0))}else{None};
  let mut post=cached.and_then(|raw|serde_json::from_str::<Value>(&raw).ok()).filter(|v|v.is_object()&&text(v,"uri")==uri).unwrap_or_else(||json!({"uri":uri}));
  if text(&post,"cid").trim().is_empty(){post["cid"]=json!(text(obj,"blueskyCid").trim());}
- let facts=crate::library::bsky::resolve(db,owner,&json!({"post":post}),true).await?;
+ // Optional caches (bsky_favourite_cache, action queue) are created lazily
+ // by PHP; a missing one must not cost the card its buttons, only their
+ // on/off state. Check first: a failed query would abort the caller's
+ // snapshot transaction.
+ let ready:bool=db.query_one("SELECT to_regclass('bsky_favourite_cache') IS NOT NULL AND to_regclass('bsky_bookmark_cache') IS NOT NULL AND to_regclass('ap_action_queue') IS NOT NULL AND to_regclass('bsky_crossposts') IS NOT NULL AND to_regclass('bsky_post_links') IS NOT NULL AND to_regclass('bsky_sessions') IS NOT NULL",&[]).await?.get(0);
+ let resolved=if ready{crate::library::bsky::resolve(db,owner,&json!({"post":post}),true).await}else{Err(anyhow::anyhow!("Bluesky action caches not provisioned"))};
+ let facts=match resolved{
+  Ok(facts)=>facts,
+  Err(error)=>{tracing::debug!(error=%error,"bluesky import action facts unavailable");
+   Some(crate::library::bsky::BskyFacts{enabled:true,bookmark_status_id:format!("bsky:{}",&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(uri.as_bytes()))[..32]),bookmark_object_id:crate::library::bsky::https_uri(uri)?,..Default::default()})}
+ };
  Ok((facts,Some(post)))
 }
 async fn canonical_own_sid(db:&Client,note:&str,now:chrono::DateTime<chrono::Utc>)->Result<String>{

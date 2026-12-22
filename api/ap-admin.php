@@ -25046,7 +25046,7 @@ function admin_profile_group_self_threads(array $rows, array $cards): array
  * boost, like and bookmark use the same Bluesky handlers as any Bluesky card.
  * Guests keep the plain "Open on Bluesky" link.
  */
-function admin_bsky_import_action_bar(string $bskyUri, string $bskyCid, string $returnView): string
+function admin_bsky_import_action_bar(string $bskyUri, string $bskyCid, string $returnView, string $noteId = ''): string
 {
     $bskyUri = trim($bskyUri);
     $open = ($bskyUri !== '' && function_exists('ap_bsky_https_url_from_at_uri'))
@@ -25132,6 +25132,11 @@ function admin_bsky_import_action_bar(string $bskyUri, string $bskyCid, string $
     $html .= $button('repost', $reposted, $reposts);
     $html .= $button('like', $liked, $likes);
     $html .= $button('bookmark', $bookmarked, 0);
+    // Own import: Delete removes the Bluesky post and the local copy
+    // (ap_delete_local_status, which sends no ActivityPub Delete for imports).
+    if ($noteId !== '' && function_exists('admin_delete_post_button')) {
+        $html .= admin_delete_post_button($noteId, $view);
+    }
     $html .= '<details class="post-action-menu"><summary class="icon-btn" title="More actions" aria-label="More actions">⋯</summary>'
         . '<div class="post-action-menu__body"><a class="menu-action" href="' . $object . '" target="_blank" rel="noopener noreferrer">Open on Bluesky</a>'
         . '<button type="button" class="menu-action" data-copy-value="' . $object . '" title="Copy link to post">Copy link</button>'
@@ -25525,7 +25530,7 @@ function admin_render_outbox_card(array $n, string $returnView): void
             ?>
             <div class="tweet-actions">
               <?php if ($isBskyImport): ?>
-                <?= admin_bsky_import_action_bar($bskyUri, is_array($obj) ? (string) ($obj['blueskyCid'] ?? '') : '', (string) $returnView) ?>
+                <?= admin_bsky_import_action_bar($bskyUri, is_array($obj) ? (string) ($obj['blueskyCid'] ?? '') : '', (string) $returnView, $noteId) ?>
               <?php elseif ($noteId !== '' && $isOwnNote): ?>
                 <?php
                   $editPlain = $bodyPlain !== '(quote)' ? $bodyPlain : '';

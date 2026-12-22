@@ -220,7 +220,9 @@ fn render_core(n:&Value,f:&RawProfileFacts)->Result<String>{
  html.push_str(&card::cw_gate(&spoiler,sensitive,&inner,facts.auto_unblur_sensitive));
  if imported{
   html.push_str("<div class=\"tweet-actions\">");let uri=string(obj,"blueskyUri").trim();
-  if let (false,Some(post))=(f.guest,f.bsky_import_post.as_ref()){html.push_str(&crate::library::bsky::import_actions(post,facts)?);}
+  if let (false,Some(post))=(f.guest,f.bsky_import_post.as_ref()){let owner=facts.owner_actor.trim_end_matches('/');let own_import=!owner.is_empty()&&note.starts_with(&format!("{owner}/notes/"));
+   let local_id=f.masto_row.as_ref().map(|r|card::integer(r,"local_id")).unwrap_or(0);
+   html.push_str(&crate::library::bsky::import_actions(post,facts,if own_import{Some((note.trim_end_matches('/'),local_id))}else{None})?);}
   else if !uri.is_empty(){html.push_str(&format!("<a class=\"btn btn-ghost\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open on Bluesky</a>",esc(&bsky_open(uri))));}html.push_str("</div>");
  }else if own_note{
   let own=facts.own.as_ref().ok_or_else(||anyhow::anyhow!("raw own action facts absent"))?;
@@ -340,7 +342,11 @@ mod tests{
   let profile=RawProfileFacts{card,actor_key:"luna_naloc".into(),actor:"https://mkultra.monster/users/luna_naloc".into(),display_name:"Luna".into(),note_dom_id:"0123456789abcdef0123456789abcdef".into(),masto_row:None,status_id:String::new(),own_note:false,guest:false,quote_html:String::new(),link_card:None,media_preview_by_url:Default::default(),body_mentions:None,bsky_import_post:Some(post)};
   let html=render_core(&raw,&profile).unwrap();
   for needle in ["data-bsky-action=\"repost\"","data-bsky-action=\"like\"","data-bsky-action=\"bookmark\"","reply_to=https%3A%2F%2Fbsky.app%2Fprofile%2Fdid%3Aplc%3Aabc%2Fpost%2Fxyz","quote_object=","data-cid=\"bafycid\"","ph-fill ph-heart","Open on Bluesky</a>"]{assert!(html.contains(needle),"{needle}: {html}");}
-  assert!(!html.contains("btn btn-ghost"),"{html}");
+  assert!(!html.contains("btn btn-ghost")&&!html.contains("delete_status"),"{html}");
+  // Luna on her own import also gets Delete (Bluesky + local copy).
+  let mut own=profile;own.card.owner_actor="https://mkultra.monster/users/luna_naloc".into();own.masto_row=Some(json!({"local_id":42,"spoiler_text":"","sensitive":false,"visibility":"public","content_text":"cozy"}));
+  let html=render_core(&raw,&own).unwrap();
+  assert!(html.contains("value=\"delete_status\"")&&html.contains("name=\"local_id\" value=\"42\""),"{html}");
  }
  #[test]
  fn raw_media_keeps_3d_models(){

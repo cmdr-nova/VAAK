@@ -9906,9 +9906,17 @@ function ap_delete_local_status(int $localId): array
     $cc = [$actor . '/followers'];
 
     // Prefer original audience from outbox when present
-    $ob = ap_db()->prepare('SELECT to_json, cc_json, create_id FROM outbox_notes WHERE id = ?');
+    $ob = ap_db()->prepare('SELECT to_json, cc_json, create_id, raw_create_json FROM outbox_notes WHERE id = ?');
     $ob->execute([$noteId]);
     $obRow = $ob->fetch();
+    // A Bluesky-native import (vaakOrigin=bluesky) never federated: its
+    // Bluesky record is removed above, and no ActivityPub Delete goes out.
+    $isBskyImport = false;
+    if (is_array($obRow)) {
+        $rawCreate = json_decode((string) ($obRow['raw_create_json'] ?? ''), true);
+        $isBskyImport = is_array($rawCreate) && is_array($rawCreate['object'] ?? null)
+            && (($rawCreate['object']['vaakOrigin'] ?? '') === 'bluesky');
+    }
     if (is_array($obRow)) {
         $toDec = json_decode((string) ($obRow['to_json'] ?? ''), true);
         $ccDec = json_decode((string) ($obRow['cc_json'] ?? ''), true);
@@ -9971,12 +9979,16 @@ function ap_delete_local_status(int $localId): array
         admin_tl_cache_clear();
     }
 
-    $fan = ap_deliver_public_activity($delete, []);
+    $fan = $isBskyImport
+        ? ['delivered' => 0, 'queued' => 0, 'bridgy' => false]
+        : ap_deliver_public_activity($delete, []);
     $delivered = $fan['delivered'];
     $queued = $fan['queued'];
 
-    ap_metrics_record('Delete', $actor, $noteId, null, 0, 'compose_delete', null);
-    ap_log("delete_status note=$noteId local_id=$localId delivered=$delivered queued=$queued bridgy=" . ($fan['bridgy'] ? '1' : '0'));
+    if (!$isBskyImport) {
+        ap_metrics_record('Delete', $actor, $noteId, null, 0, 'compose_delete', null);
+    }
+    ap_log("delete_status note=$noteId local_id=$localId delivered=$delivered queued=$queued bridgy=" . ($fan['bridgy'] ? '1' : '0') . ($isBskyImport ? ' bsky_import=1' : ''));
 
     return [
         'ok' => true,
