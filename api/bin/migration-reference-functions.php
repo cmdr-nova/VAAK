@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . "/../ap-search-native.php";
+require_once __DIR__ . "/../ap-tag-fold.php";
 /** Extract named PHP declarations without executing application bootstrap code. */
 function reference_load(string $file, array $names): void {
     $tokens = token_get_all((string) file_get_contents($file));

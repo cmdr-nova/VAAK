@@ -43,6 +43,7 @@ require_once __DIR__ . '/ap-auth.php';
 require_once __DIR__ . '/ap-registration-approvals.php';
 require_once __DIR__ . '/ap-admin-native.php';
 require_once __DIR__ . '/ap-library-native.php';
+require_once __DIR__ . '/ap-tag-fold.php';
 require_once __DIR__ . '/ap-search-native.php';
 require_once __DIR__ . '/ap-profile-local-native.php';
 require_once __DIR__ . '/ap-version.php';
@@ -17395,7 +17396,7 @@ function admin_feed_quote_embed_html(array $st, string $returnView, array $opts)
     }
     if ($text !== '') {
         $body .= '<div class="body feed-body" style="white-space:pre-wrap">'
-            . admin_linkify_body_html($text, $from, $mentions, $actor !== '' ? $actor : null) . '</div>';
+            . vaak_tag_fold(admin_linkify_body_html($text, $from, $mentions, $actor !== '' ? $actor : null)) . '</div>';
     }
     $media = is_array($opts['media'] ?? null) ? $opts['media'] : [];
     if ($media !== [] && function_exists('admin_media_row_html')) {
@@ -20957,7 +20958,7 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
               if ($quoteParts !== null) {
                   if ($quoteParts['commentary'] !== '') {
                       $bodyChunk .= '<div class="body feed-body">'
-                          . admin_linkify_body_html($quoteParts['commentary'], $returnView, $eventMentions, $aid !== '' ? $aid : null) . '</div>';
+                          . vaak_tag_fold(admin_linkify_body_html($quoteParts['commentary'], $returnView, $eventMentions, $aid !== '' ? $aid : null)) . '</div>';
                   }
                   $qMentions = [];
                   if ($quoteParts['quoted'] !== '' && function_exists('ap_masto_content_with_mentions')) {
@@ -21047,7 +21048,7 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
                   if (is_array($lateParts)) {
                       if (($lateParts['commentary'] ?? '') !== '') {
                           $bodyChunk .= '<div class="body feed-body">'
-                              . admin_linkify_body_html((string) $lateParts['commentary'], $returnView, $eventMentions, $aid !== '' ? $aid : null) . '</div>';
+                              . vaak_tag_fold(admin_linkify_body_html((string) $lateParts['commentary'], $returnView, $eventMentions, $aid !== '' ? $aid : null)) . '</div>';
                       }
                       $qFallbackText = '';
                       $qFallbackAcct = '';
@@ -21088,7 +21089,7 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
                       }
                   } else {
                       $bodyChunk .= '<div class="body feed-body">'
-                          . admin_linkify_body_html($summaryRaw, $returnView, $eventMentions, $aid !== '' ? $aid : null) . '</div>';
+                          . vaak_tag_fold(admin_linkify_body_html($summaryRaw, $returnView, $eventMentions, $aid !== '' ? $aid : null)) . '</div>';
                   }
               }
               if ($quotedMediaUrls !== [] && $eMedia !== []) {
@@ -23272,7 +23273,7 @@ function admin_render_masto_status_card(
         $linkedBody = admin_apply_bsky_link_facets($linkedBody, $st);
         $linkedBody = admin_apply_bluemoji_html($linkedBody, $st);
         $bodyInner .= '<div class="body feed-body" style="white-space:pre-wrap">'
-            . $linkedBody . '</div>';
+            . vaak_tag_fold($linkedBody) . '</div>';
     }
     // Quote-boosts: commentary media belongs with the outer text, above the
     // nested quoted post (text+media or media-only). Same order for fedi + Bluesky.
@@ -24423,7 +24424,7 @@ function admin_render_remote_boost_card(
                       )['mentions'] ?? [];
                   }
                   $boostInner .= '<div class="body feed-body">'
-                      . admin_linkify_body_html($summaryRaw, $returnView, $boostMentions, $origActor !== '' ? $origActor : null) . '</div>';
+                      . vaak_tag_fold(admin_linkify_body_html($summaryRaw, $returnView, $boostMentions, $origActor !== '' ? $origActor : null)) . '</div>';
               } elseif ($mediaUrls === []) {
                   if ($objectId !== '') {
                       $boostInner .= '<div class="meta boost-hydrate-pending" style="margin-top:.35rem">'
@@ -24749,7 +24750,7 @@ function admin_render_boost_card(array $rb, array $followingIds, string $returnV
             <?php
               $boostInner = '';
               if ($innerSummary !== '') {
-                  $boostInner .= '<div class="body feed-body">' . admin_linkify_body_html($innerSummary, $returnView, [], $origActor !== '' ? $origActor : null) . '</div>';
+                  $boostInner .= '<div class="body feed-body">' . vaak_tag_fold(admin_linkify_body_html($innerSummary, $returnView, [], $origActor !== '' ? $origActor : null)) . '</div>';
               } else {
                   $pending = $objectId !== '' && str_starts_with($objectId, 'https://');
                   $boostInner .= '<div class="meta boost-hydrate-status" style="margin-top:.35rem">'
@@ -25510,7 +25511,7 @@ function admin_render_outbox_card(array $n, string $returnView): void
               $ownInner = '';
               if ($bodyPlain !== '' && !in_array($bodyPlain, ['(quote)', '(media)', '(poll)', '(attachment)', '(boost)'], true)) {
                   $ownInner .= '<div class="body feed-body" style="white-space:pre-wrap">'
-                      . admin_linkify_body_html($bodyPlain, $returnView, [], $actor !== '' ? $actor : null) . '</div>';
+                      . vaak_tag_fold(admin_linkify_body_html($bodyPlain, $returnView, [], $actor !== '' ? $actor : null)) . '</div>';
               }
               $ownInner .= $mediaHtml . $quoteHtml;
               $pollHtml = ($noteId !== '' && function_exists('admin_poll_block_html'))
@@ -26117,7 +26118,7 @@ function admin_render_bsky_feed_item(array $item, string $feedKey = 'following',
       </div>
       <?= $replyMetaHtml ?>
       <?php if ($bodyHtml !== ''): ?>
-        <div class="body feed-body"><?= $bodyHtml ?></div>
+        <div class="body feed-body"><?= vaak_tag_fold($bodyHtml) ?></div>
       <?php endif; ?>
       <?= $mediaHtml ?>
       <?= $quoteHtml ?>

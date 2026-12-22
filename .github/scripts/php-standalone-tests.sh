@@ -139,6 +139,7 @@ php_tests=(
   api/bin/blocklist-sync-smoke.php
   api/bin/translate-smoke.php
   api/bin/ai-endpoint-guard-smoke.php
+  api/bin/tag-fold-smoke.php
   api/bin/emoji-reaction-backfill-smoke.php
   api/bin/csp-smoke.php
   api/bin/reddit-json-feed-smoke.php

@@ -14,45 +14,54 @@ const MIN_TAGS: usize = 3;
 /// same HTML when it doesn't end in one (or is nothing but tags).
 pub(crate) fn fold(html: &str) -> Cow<'_, str> {
     let body = html.trim_end();
-    let Some(cut) = tail_start(body) else {
+    let Some(mut cut) = tail_start(body) else {
         return Cow::Borrowed(html);
     };
-    let (head, tail) = body.split_at(cut);
-    let count = match tag_count(tail) {
-        Some(n) if n >= MIN_TAGS => n,
+    let mut count = match tag_count(&body[cut..]) {
+        Some(n) if n > 0 => n,
         _ => return Cow::Borrowed(html),
     };
+    // A wall often runs over several lines or paragraphs: take in every
+    // tag-only line above the last one too.
+    while let Some(prev) = tail_start(&body[..cut]) {
+        match tag_count(&body[prev..cut]) {
+            Some(n) if !visible_text(&body[..prev]).trim().is_empty() => {
+                count += n;
+                cut = prev;
+            }
+            _ => break,
+        }
+    }
+    if count < MIN_TAGS {
+        return Cow::Borrowed(html);
+    }
+    let (head, tail) = body.split_at(cut);
     if visible_text(head).trim().is_empty() {
         return Cow::Borrowed(html);
     }
-    // A tail cut at a line break inside the last <p> closes that <p> first,
-    // so the <details> never sits inside a paragraph.
+    // A tail cut at a line break inside a <p> closes that <p> first and
+    // reopens one for the tags, so the <details> never sits inside a
+    // paragraph and every <p> stays balanced.
     let head = strip_trailing_breaks(head);
-    let (head, tail) = if !tail.starts_with("<p") && tail.ends_with("</p>") {
-        (format!("{head}</p>"), &tail[..tail.len() - 4])
-    } else {
-        (head.to_string(), tail)
-    };
     let tail = strip_leading_breaks(tail);
+    let (head, tail) = if !tail.starts_with("<p") && tail.ends_with("</p>") {
+        (format!("{head}</p>"), format!("<p>{tail}"))
+    } else {
+        (head.to_string(), tail.to_string())
+    };
     Cow::Owned(format!(
         "{head}<details class=\"tag-fold\"><summary class=\"tag-fold__summary\">{count} hashtags</summary><div class=\"tag-fold__tags\">{tail}</div></details>"
     ))
 }
 
-/// Where the last paragraph or line starts: the last `<p`, `<br`, or newline.
+/// Where the last paragraph or line starts: the last `<p>`/`<p ...>`,
+/// `<br`, or newline.
 fn tail_start(body: &str) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut keep = |at: Option<usize>| {
-        if let Some(at) = at {
-            if at > 0 && best.is_none_or(|b| at > b) {
-                best = Some(at);
-            }
-        }
-    };
-    keep(body.rfind("<p>").or_else(|| body.rfind("<p ")));
-    keep(body.rfind("<br"));
-    keep(body.rfind('\n'));
-    best
+    [body.rfind("<p>"), body.rfind("<p "), body.rfind("<br"), body.rfind('\n')]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at > 0)
+        .max()
 }
 
 fn strip_trailing_breaks(mut s: &str) -> &str {
@@ -142,7 +151,7 @@ mod tests {
         let out = fold(html);
         assert_eq!(
             out,
-            "<p>Sunset over the bay</p><details class=\"tag-fold\"><summary class=\"tag-fold__summary\">3 hashtags</summary><div class=\"tag-fold__tags\">#photo #sunset #sea</div></details>"
+            "<p>Sunset over the bay</p><details class=\"tag-fold\"><summary class=\"tag-fold__summary\">3 hashtags</summary><div class=\"tag-fold__tags\"><p>#photo #sunset #sea</p></div></details>"
         );
     }
 
@@ -171,5 +180,31 @@ mod tests {
     fn counts_tags_written_without_spaces() {
         let out = fold("Look\n#a#b #c");
         assert!(out.contains(">3 hashtags<"), "{out}");
+    }
+
+    #[test]
+    fn folds_paragraphs_that_carry_attributes() {
+        // The feed painter rewrites later paragraphs to <p style=...>, and the
+        // first plain <p> used to hide them from the search.
+        let html = format!("<p>Hello world</p><p style=\"margin-top:0.45em\">{TAG} #b #c</p>");
+        let out = fold(&html);
+        assert!(out.starts_with("<p>Hello world</p><details class=\"tag-fold\">"), "{out}");
+        assert!(out.contains(">3 hashtags<"), "{out}");
+    }
+
+    #[test]
+    fn folds_walls_over_several_lines_and_paragraphs() {
+        let out = fold("<p>Hello world</p><p style=\"x\">#a #b<br>#c #d</p>");
+        assert!(out.starts_with("<p>Hello world</p><details"), "{out}");
+        assert!(out.contains(">4 hashtags<"), "{out}");
+        assert!(out.contains("#a #b<br>#c #d</p></div>"), "{out}");
+        let out = fold("<p>Hello world<br>#a #b</p><p>#c #d</p>");
+        assert_eq!(
+            out,
+            "<p>Hello world</p><details class=\"tag-fold\"><summary class=\"tag-fold__summary\">4 hashtags</summary><div class=\"tag-fold__tags\"><p>#a #b</p><p>#c #d</p></div></details>"
+        );
+        let out = fold("Hello\n\n#a #b\n\n#c");
+        assert!(out.starts_with("Hello<details") && out.contains(">3 hashtags<"), "{out}");
+        assert_eq!(fold("<p>#a #b</p><p>#c #d</p>"), "<p>#a #b</p><p>#c #d</p>");
     }
 }
