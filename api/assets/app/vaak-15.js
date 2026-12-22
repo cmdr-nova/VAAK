@@ -2924,3 +2924,25 @@
     }
   }, true);
 })();
+
+// Warm the first link's preview while the post is written, so the stored
+// card can go out with the post (FEP-8967). One request per new link.
+(() => {
+  let timer = 0;
+  let lastUrl = '';
+  document.addEventListener('input', (ev) => {
+    const ta = ev.target;
+    if (!(ta instanceof HTMLTextAreaElement) || ta.id !== 'compose-content') return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const m = (ta.value || '').match(/https:\/\/[^\s<>"']+/i);
+      const url = m ? m[0].replace(/[).,!?:;]+$/, '') : '';
+      if (!url || url === lastUrl || url.length > 2000) return;
+      lastUrl = url;
+      const fd = new FormData();
+      fd.set('csrf', window.VAAK_CSRF || '');
+      fd.set('text', url);
+      fetch('?ajax=link_preview_warm', { method: 'POST', body: fd, credentials: 'same-origin' }).catch(() => {});
+    }, 900);
+  });
+})();
