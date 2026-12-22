@@ -25,6 +25,54 @@ declare(strict_types=1);
 /** True when the request was answered. */
 function ap_masto_gap_routes(string $method, string $path): bool
 {
+    if (preg_match('#^/api/v1/statuses/(\d+)/translate$#', $path, $m) && $method === 'POST') {
+        // Mastodon Translation entity, from the account's own AI settings (api/ap-translate.php).
+        ap_masto_require_token('read', 'read:statuses');
+        require_once __DIR__ . '/ap-translate.php';
+        if (!ap_translate_enabled()) {
+            ap_masto_json(['error' => 'Translation is not enabled on this server'], 503);
+        }
+        $resolved = ap_masto_resolve_status_interaction((int) $m[1]);
+        $status = is_array($resolved) && is_array($resolved['status'] ?? null) ? $resolved['status'] : null;
+        if (is_array($status['reblog'] ?? null)) {
+            $status = $status['reblog'];
+        }
+        if ($status === null) {
+            ap_masto_json(['error' => 'Record not found'], 404);
+        }
+        $in = ap_masto_input();
+        $target = (string) ($in['lang'] ?? '');
+        if ($target === '') {
+            $target = 'en';
+        }
+        $ownerId = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
+        $body = ap_translate_plain_from_html((string) ($status['content'] ?? ''));
+        $res = ap_translate_text($ownerId, $body, $target);
+        if (empty($res['ok'])) {
+            $why = (string) ($res['reason'] ?? '');
+            if ($why === 'no_endpoint') {
+                ap_masto_json(['error' => 'Add an AI API key in VAAK (Settings > Profile > AI settings) to translate posts'], 403);
+            }
+            ap_masto_json(['error' => 'Translation unavailable'], $why === 'rate_limited' ? 429 : 503);
+        }
+        $spoiler = trim((string) ($status['spoiler_text'] ?? ''));
+        $spoilerOut = '';
+        if ($spoiler !== '') {
+            $sp = ap_translate_text($ownerId, $spoiler, $target);
+            $spoilerOut = !empty($sp['ok']) ? (string) $sp['text'] : $spoiler;
+        }
+        ap_masto_json([
+            'content' => ap_translate_html_from_plain((string) $res['text']),
+            'spoiler_text' => $spoilerOut,
+            'language' => (string) ($res['target'] ?? $target),
+            'detected_source_language' => (string) ($status['language'] ?? ''),
+            'provider' => 'VAAK',
+            'media_attachments' => [],
+            'poll' => null,
+        ]);
+        return true;
+    }
+
     if (preg_match('#^/api/v1/statuses/(\d+)/source$#', $path, $m) && $method === 'GET') {
         ap_masto_require_token('read', 'read:statuses');
         $sid = (int) $m[1];

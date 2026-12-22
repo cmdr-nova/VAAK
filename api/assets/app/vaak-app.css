@@ -3873,3 +3873,6 @@
 .compose-policy-row { display: flex; flex-wrap: wrap; gap: .5rem .9rem; margin: .1rem 0 .4rem; }
 .compose-policy { display: flex; flex-direction: column; gap: .3rem; flex: 1 1 10rem; min-width: 0; }
 .compose-policy select { max-width: 100%; }
+.vaak-translation { margin: .5rem 0 .2rem; padding: .5rem .7rem; border-left: 3px solid var(--primary); background: rgba(255,255,255,.03); border-radius: 0 6px 6px 0; }
+.vaak-translation__label { font-size: .78rem; color: var(--muted, #999); margin-bottom: .25rem; }
+.vaak-translation__text { white-space: pre-wrap; overflow-wrap: anywhere; }

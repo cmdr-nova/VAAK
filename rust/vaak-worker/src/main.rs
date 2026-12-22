@@ -101,6 +101,7 @@ mod listenbrainz;
 mod wrapped;
 mod onthisday;
 mod nowplaying;
+mod translate;
 mod nostr;
 mod ml_ranker;
 mod integrations;
