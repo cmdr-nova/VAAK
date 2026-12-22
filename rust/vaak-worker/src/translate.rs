@@ -1,11 +1,15 @@
-//! Translate a post with Shana, the instance's own language model, through
-//! any OpenAI-compatible Chat Completions endpoint (Ollama, llama.cpp,
-//! vLLM, LM Studio). No paid API and no text leaves for a third party.
+//! Translate a post with the account's own AI endpoint: the same API key,
+//! base URL and model each person sets for AI alt text (Settings > Profile >
+//! AI settings, ap_users.xai_api_key_enc / ai_api_root / ai_model). Any
+//! OpenAI-compatible Chat Completions endpoint works: a local model such as
+//! Shana (Ollama, llama.cpp, LM Studio, vLLM) or a hosted one. VAAK holds no
+//! shared key, so one busy server never pays for everyone's translations.
 //!
-//! Turned on by VAAK_TRANSLATE_API_ROOT (e.g. `http://<shana-host>:11434/v1`),
-//! with VAAK_TRANSLATE_MODEL and an optional VAAK_TRANSLATE_API_KEY. PHP calls
-//! loopback /internal/translate (api/ap-translate.php) for the web button and
-//! the Mastodon API's POST /api/v1/statuses/:id/translate.
+//! PHP decrypts the caller's settings and calls loopback /internal/translate
+//! (api/ap-translate.php) for the web button and the Mastodon API's
+//! POST /api/v1/statuses/:id/translate. Only https endpoints are called, at
+//! public addresses (checked, then pinned), unless the host is listed in
+//! VAAK_AI_PRIVATE_HOSTS (e.g. a model box on a private network).
 //!
 //! Results are cached in Redis for a week by (language, text), so a post is
 //! translated once however many people ask. Each account gets
@@ -29,6 +33,11 @@ struct Request {
     owner_id: i64,
     text: String,
     target: String,
+    api_root: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    model: String,
 }
 
 const MAX_CHARS: usize = 4000;
@@ -45,18 +54,32 @@ pub(crate) struct Settings {
     timeout_ms: u64,
 }
 
-pub(crate) fn settings() -> Option<Settings> {
-    let root = std::env::var("VAAK_TRANSLATE_API_ROOT").unwrap_or_default().trim().trim_end_matches('/').to_string();
-    if !(root.starts_with("http://") || root.starts_with("https://")) {
+/// The caller's endpoint, or None when it isn't an https URL.
+pub(crate) fn settings(root: &str, model: &str, key: &str) -> Option<Settings> {
+    let mut root = root.trim().trim_end_matches('/').to_string();
+    for tail in ["/chat/completions", "/responses"] {
+        if let Some(r) = root.strip_suffix(tail) {
+            root = r.to_string();
+        }
+    }
+    let url = reqwest::Url::parse(&root).ok()?;
+    if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() || root.len() > 300 {
         return None;
     }
-    let model = std::env::var("VAAK_TRANSLATE_MODEL").unwrap_or_default().trim().to_string();
+    let model = model.trim();
     Some(Settings {
         root,
-        model: if model.is_empty() { "shana".into() } else { model },
-        key: std::env::var("VAAK_TRANSLATE_API_KEY").unwrap_or_default().trim().to_string(),
+        model: if model.is_empty() { "gpt-4o-mini".into() } else { model.chars().take(120).collect() },
+        key: key.trim().to_string(),
         timeout_ms: std::env::var("VAAK_TRANSLATE_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000).clamp(2_000, 60_000),
     })
+}
+
+/// Hosts the admin allows at private addresses (VAAK_AI_PRIVATE_HOSTS, comma
+/// separated), e.g. a model box reached over a tailnet.
+fn private_host_allowed(host: &str) -> bool {
+    std::env::var("VAAK_AI_PRIVATE_HOSTS").unwrap_or_default().split(',')
+        .any(|h| !h.trim().is_empty() && h.trim().eq_ignore_ascii_case(host))
 }
 
 pub(crate) async fn route(cfg: &crate::config::Config, headers: HeaderMap, bytes: Bytes) -> Response {
@@ -71,8 +94,8 @@ pub(crate) async fn route(cfg: &crate::config::Config, headers: HeaderMap, bytes
     if req.protocol_version != 1 || req.owner_id < 1 || target.is_empty() || text.is_empty() || text.chars().count() > MAX_CHARS {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(settings) = settings() else {
-        return reply(json!({"ok": false, "reason": "off"}));
+    let Some(settings) = settings(&req.api_root, &req.model, &req.api_key) else {
+        return reply(json!({"ok": false, "reason": "no_endpoint"}));
     };
     let key = cache_key(&target, &text);
     let mut redis = crate::redis_util::connect(&cfg.redis_url).await.ok();
@@ -170,7 +193,21 @@ pub(crate) fn messages(target: &str, text: &str) -> Value {
 }
 
 async fn ask(s: &Settings, target: &str, text: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(s.timeout_ms)).build()?;
+    let url = reqwest::Url::parse(&s.root)?;
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_millis(s.timeout_ms));
+    if !private_host_allowed(&host) {
+        // Same rule as link previews: every address public, then pinned.
+        let addrs = crate::direct_preview::eligible_addrs(&s.root, &crate::direct_preview::SystemDns)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("private address"))?;
+        let port = url.port_or_known_default().unwrap_or(443);
+        let pinned: Vec<std::net::SocketAddr> = addrs.into_iter().map(|ip| std::net::SocketAddr::new(ip, port)).collect();
+        builder = builder.resolve_to_addrs(&host, &pinned);
+    }
+    let client = builder.build()?;
     let mut req = client.post(format!("{}/chat/completions", s.root)).json(&json!({
         "model": s.model,
         "messages": messages(target, text),
@@ -239,6 +276,17 @@ mod tests {
         }
         assert!(!rate_ok(-77, now));
         assert!(rate_ok(-78, now));
+    }
+
+    #[test]
+    fn endpoints_are_https_only() {
+        let s = settings("https://ai.example/v1/chat/completions", "", "k").unwrap();
+        assert_eq!(s.root, "https://ai.example/v1");
+        assert_eq!(s.model, "gpt-4o-mini");
+        assert_eq!(settings("https://shana.example/v1/", "shana", "").unwrap().model, "shana");
+        for bad in ["http://ai.example/v1", "", "ftp://x/v1", "https://user:pw@ai.example/v1", "not a url"] {
+            assert!(settings(bad, "m", "k").is_none(), "{bad}");
+        }
     }
 
     #[test]

@@ -2276,9 +2276,10 @@ window.apAdminToast = function (msg, isErr) {
   });
 })();
 
-// Translate a post with Shana: a "Translate" item joins each post's ⋯ menu
-// when the server has translation on (body[data-vaak-translate]). The
-// translation is shown under the post's text, as text only.
+// Translate a post with the account's own AI settings (the alt-text key,
+// base URL and model; Shana works). A "Translate" item joins each post's ⋯
+// menu when they're set (body[data-vaak-translate]). The translation is shown
+// under the post's text, as text only.
 (() => {
   if (!document.body || document.body.dataset.vaakTranslate !== '1') return;
   const target = () => {
@@ -2319,7 +2320,7 @@ window.apAdminToast = function (msg, isErr) {
     out.setAttribute('aria-live', 'polite');
     const label = document.createElement('div');
     label.className = 'vaak-translation__label';
-    label.textContent = 'Translating with Shana…';
+    label.textContent = 'Translating…';
     const said = document.createElement('div');
     said.className = 'vaak-translation__text';
     out.append(label, said);
@@ -2332,7 +2333,7 @@ window.apAdminToast = function (msg, isErr) {
       const res = await fetch('?ajax=translate', { method: 'POST', body: fd, credentials: 'same-origin' });
       const data = await res.json();
       if (data && data.ok && typeof data.text === 'string') {
-        label.textContent = 'Translated by Shana';
+        label.textContent = 'Translated';
         said.textContent = data.text;
         return;
       }
@@ -2340,9 +2341,10 @@ window.apAdminToast = function (msg, isErr) {
       label.textContent = why === 'rate_limited' ? 'Too many translations, try again in a few minutes.'
         : why === 'off' ? 'Translation is off on this server.'
           : why === 'too_long' ? 'This post is too long to translate.'
-            : 'Shana couldn\u2019t translate this right now.';
+            : why === 'no_endpoint' ? 'Add your AI settings in Settings > Profile to translate.'
+            : 'Couldn\u2019t translate this right now.';
     } catch (e) {
-      label.textContent = 'Shana couldn\u2019t translate this right now.';
+      label.textContent = 'Couldn\u2019t translate this right now.';
     }
   });
 })();
