@@ -230,6 +230,10 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
     $field = 'skipped';
     $fieldsField = null;
     $diff = [];
+    // Switch step 0: "e" is Rust's verdict on whether the Create write switch
+    // would take this delivery ("ok") or why it would leave it to PHP.
+    $gate = is_array($fields) && is_string($fields['e'] ?? null)
+        ? (preg_replace('/[^a-z_]/', '', $fields['e']) ?: 'bad') : null;
     if ($state === 'done') {
         $field = $php === $rust ? 'agree' : 'disagree';
         $why = $field === 'disagree' ? 'result' : '';
@@ -274,8 +278,11 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
             ap_log(sprintf('route_shadow_disagree id=%d rust=%s php=%s why=%s', $id, $rust, $php, $why));
         }
         if ($fieldsField === 'fields_disagree' || $fieldsField === 'fields_disagree_relayed') {
-            ap_log(sprintf('route_shadow_fields_disagree id=%d rust=%s fields=%s%s', $id, $rust, implode(',', $diff),
-                $fieldsField === 'fields_disagree_relayed' ? ' relayed=1' : ''));
+            ap_log(sprintf('route_shadow_fields_disagree id=%d rust=%s fields=%s%s%s', $id, $rust, implode(',', $diff),
+                $fieldsField === 'fields_disagree_relayed' ? ' relayed=1' : '', $gate === 'ok' ? ' gate=ok' : ''));
+        }
+        if ($gate === 'ok' && $field !== 'agree') {
+            ap_log(sprintf('route_shadow_gate_miss id=%d rust=%s php=%s', $id, $rust, $php));
         }
     }
     $redis = function_exists('ap_redis_client') ? ap_redis_client() : null;
@@ -290,6 +297,13 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
             $redis->hIncrBy($key, $fieldsField . ':create_' . $rust, 1);
             foreach ($diff as $name) {
                 $redis->hIncrBy($key, ($fieldsField === 'fields_disagree_relayed' ? 'fields_diff_relayed:create_' : 'fields_diff:create_') . $name, 1);
+            }
+        }
+        if ($gate !== null) {
+            $redis->hIncrBy($key, 'gate:create_' . $gate, 1);
+            if ($gate === 'ok') {
+                // What PHP did with the deliveries the switch would take.
+                $redis->hIncrBy($key, 'gate_ok:' . ($field === 'agree' && $fieldsField !== null ? $fieldsField : $field), 1);
             }
         }
         $redis->expire($key, 14 * 86400);
