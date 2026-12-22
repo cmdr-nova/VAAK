@@ -99,6 +99,7 @@ mod shadow_auth;
 mod library;
 mod listenbrainz;
 mod wrapped;
+mod onthisday;
 mod nostr;
 mod ml_ranker;
 mod integrations;
