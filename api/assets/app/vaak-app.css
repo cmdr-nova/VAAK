@@ -1875,13 +1875,14 @@
       .compose-modal__panel:not(.compose-inline-panel) .compose-reply-preview__text {
         -webkit-line-clamp: 2; max-height: 2.8em;
       }
-      /* Save draft / Add to queue / Reply stay on one row instead of the
-         submit button wrapping onto its own line at the bottom edge. */
-      .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions { gap: .5rem; }
-      .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions > div:last-child {
+      /* Save draft / Add to queue / Reply (or Post) stay on one row instead
+         of the submit button wrapping onto its own line, in the pop-out and
+         the Home composer alike. */
+      .compose-modal__panel > .composer > .composer-actions { gap: .5rem; }
+      .compose-modal__panel > .composer > .composer-actions > div:last-child {
         flex: 1 1 100%; flex-wrap: nowrap; justify-content: flex-end; gap: .4rem;
       }
-      .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions .btn {
+      .compose-modal__panel > .composer > .composer-actions .btn {
         padding: .45rem .7rem; font-size: .85rem; white-space: nowrap; min-width: 0;
       }
     }
