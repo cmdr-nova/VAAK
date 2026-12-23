@@ -242,7 +242,40 @@
       recordBtnInline.title = 'Record audio (up to 60 seconds)';
       tools.appendChild(recordBtnInline);
     }
+    // Pop-out only (CSS hides it inline): "Who can reply/quote" folds behind
+    // a toolbar button so the fixed-height pop-out keeps room for the text
+    // box and the toolbar. Pressed = open or a non-default choice is set.
+    const policyRow = composeForm.querySelector('.compose-policy-row');
+    if (policyRow) {
+      const policyBtn = document.createElement('button');
+      policyBtn.type = 'button';
+      policyBtn.className = 'compose-tool compose-policy-tool';
+      policyBtn.id = 'compose-policy-toggle';
+      policyBtn.innerHTML = '<i class="ph ph-users-three" aria-hidden="true"></i>';
+      policyBtn.title = 'Who can reply and quote';
+      policyBtn.setAttribute('aria-label', 'Who can reply and quote');
+      policyBtn.setAttribute('aria-expanded', 'false');
+      policyBtn.setAttribute('aria-pressed', 'false');
+      policyBtn.addEventListener('click', () => {
+        composeForm.classList.toggle('compose-policy-open');
+        window.vaakSyncComposePolicyChrome();
+      });
+      policyRow.addEventListener('change', () => window.vaakSyncComposePolicyChrome());
+      tools.appendChild(policyBtn);
+    }
   }
+  window.vaakSyncComposePolicyChrome = function () {
+    const btn = document.getElementById('compose-policy-toggle');
+    const formEl = btn && btn.closest('form');
+    if (!btn || !formEl) return;
+    const open = formEl.classList.contains('compose-policy-open');
+    const chosen = ['compose-reply-policy', 'compose-quote-policy'].some((id) => {
+      const sel = document.getElementById(id);
+      return !!(sel && sel.value);
+    });
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.setAttribute('aria-pressed', open || chosen ? 'true' : 'false');
+  };
   // Back-compat alias used elsewhere in this script.
   function applyInlineComposerChrome(panel) {
     applyComposerToolbarChrome(panel);
@@ -2275,6 +2308,13 @@
       const row = sel.closest ? sel.closest('.compose-policy-row') : null;
       if (row) row.style.display = '';
     });
+    const policyBtn = document.getElementById('compose-policy-toggle');
+    if (policyBtn) {
+      policyBtn.style.display = '';
+      const policyForm = policyBtn.closest('form');
+      if (policyForm) policyForm.classList.remove('compose-policy-open');
+    }
+    if (typeof window.vaakSyncComposePolicyChrome === 'function') window.vaakSyncComposePolicyChrome();
     // Quote mode lives in the hidden quote_object field and the quote card.
     // Drop both before the poll sync below, which reads that field.
     clearQuoteChrome();
@@ -2354,6 +2394,8 @@
     // Who can reply/quote is set when a post goes out, not on edit.
     const policyRow = liveForm ? liveForm.querySelector('.compose-policy-row') : document.querySelector('.compose-policy-row');
     if (policyRow) policyRow.style.display = 'none';
+    const policyBtn = document.getElementById('compose-policy-toggle');
+    if (policyBtn) policyBtn.style.display = 'none';
     const replyTo = composeField('#compose-in-reply-to', liveForm);
     if (replyTo) {
       replyTo.value = '';

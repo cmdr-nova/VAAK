@@ -1811,6 +1811,36 @@
       max-height: min(84dvh, 640px);
     }
     .compose-modal__panel:not(.compose-inline-panel) #compose-media-hint:empty { display: none; }
+    /* The pop-out is a fixed height, so a long reply preview plus the
+       "Who can reply/quote" row could run past it. The form used to clip
+       that overflow and the sticky Post bar sat on top of the icon toolbar
+       (emoji, media, poll, record), so replies looked like they had no
+       media button. The reply/quote selects now fold behind a toolbar
+       button (#compose-policy-toggle) and open below the toolbar on one
+       line, and the form scrolls if it still doesn't fit. */
+    .compose-modal__panel:not(.compose-inline-panel) > .composer { overflow-y: auto; }
+    .compose-modal__panel:not(.compose-inline-panel) > .composer > .compose-inline-tools { flex: 0 0 auto; margin-top: .4rem; }
+    .compose-modal__panel:not(.compose-inline-panel) > .composer > .compose-policy-row {
+      order: 1; flex: 0 0 auto; margin: .5rem 0 .1rem;
+    }
+    .compose-modal__panel:not(.compose-inline-panel) > .composer:not(.compose-policy-open) > .compose-policy-row { display: none; }
+    .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions { order: 2; }
+    .compose-inline-panel .compose-policy-tool { display: none; }
+    @media (max-height: 800px) {
+      .compose-modal__panel:not(.compose-inline-panel) .compose-reply-preview__text {
+        -webkit-line-clamp: 2; max-height: 2.8em;
+      }
+    }
+    /* Text box may shrink to about 2-3 lines; the wrap keeps room for the counter. */
+    .compose-modal__panel:not(.compose-inline-panel) #compose-content { min-height: 4rem; }
+    .compose-modal__panel:not(.compose-inline-panel) .compose-textarea-wrap { min-height: calc(4rem + 1.7em); }
+    .compose-modal__panel:not(.compose-inline-panel) .compose-policy {
+      flex-direction: row; align-items: center; gap: .4rem; white-space: nowrap;
+    }
+    .compose-modal__panel:not(.compose-inline-panel) .compose-policy select {
+      flex: 1 1 auto; min-width: 0; width: auto; margin: 0;
+      padding: .25rem .45rem; font-size: .82rem;
+    }
     .compose-modal__panel:not(.compose-inline-panel) > .composer > .composer-actions > div:last-child { margin-left: auto; }
     @media (max-width: 700px), (max-width: 1024px) and (max-height: 520px) {
       .compose-modal {
