@@ -242,11 +242,13 @@
       recordBtnInline.title = 'Record audio (up to 60 seconds)';
       tools.appendChild(recordBtnInline);
     }
-    // Pop-out only (CSS hides it inline): "Who can reply/quote" folds behind
-    // a toolbar button so the fixed-height pop-out keeps room for the text
-    // box and the toolbar. Pressed = open or a non-default choice is set.
+    // "Who can reply/quote" folds behind a toolbar button in both composers,
+    // so the fixed-height pop-out keeps room for the text box and toolbar.
+    // The row opens just below the toolbar. Pressed = open or a non-default
+    // choice is set.
     const policyRow = composeForm.querySelector('.compose-policy-row');
     if (policyRow) {
+      composeForm.insertBefore(policyRow, composeActions);
       const policyBtn = document.createElement('button');
       policyBtn.type = 'button';
       policyBtn.className = 'compose-tool compose-policy-tool';
