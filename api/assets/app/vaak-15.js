@@ -265,6 +265,16 @@
       policyRow.addEventListener('change', () => window.vaakSyncComposePolicyChrome());
       tools.appendChild(policyBtn);
     }
+    // "Now playing" is a wide text pill, so it goes last, pushed to the
+    // right end of the row, after the round icon buttons.
+    const nowPlayingBtn = composeForm.querySelector('#compose-now-playing');
+    if (nowPlayingBtn) {
+      nowPlayingBtn.classList.add('compose-now-playing-tool');
+      // Phones show just the note (CSS hides the label) so the row fits.
+      nowPlayingBtn.innerHTML = '<span aria-hidden="true">🎵</span><span class="compose-now-playing-label"> Now playing</span>';
+      nowPlayingBtn.setAttribute('aria-label', 'Now playing');
+      tools.appendChild(nowPlayingBtn);
+    }
   }
   window.vaakSyncComposePolicyChrome = function () {
     const btn = document.getElementById('compose-policy-toggle');
