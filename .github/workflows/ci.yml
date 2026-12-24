@@ -135,6 +135,8 @@ jobs:
           php-version: "8.3"
           extensions: mbstring, pdo_sqlite, sqlite3, curl
           coverage: none
+      - name: Agent Map garden preview tests
+        run: node --test rust/vaak-worker/tests/garden-preview.test.cjs
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
