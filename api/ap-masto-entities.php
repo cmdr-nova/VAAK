@@ -2753,6 +2753,10 @@ function ap_masto_account_actor_remember(string $accountId, string $actorId): vo
     // Every account card calls this; the mapping almost never changes. It was
     // a DELETE per alias plus an upsert for every account on every timeline
     // page. Write once, then only again when the pair changes (or a day on).
+    // Lookups later in this request must see the pair before the deferred
+    // write lands, or ap_masto_actor_id_from_account_id falls back to
+    // scanning every remote actor (Home merge took 15-38 s, 2026-12-23).
+    $GLOBALS['ap_masto_acct_actor_pending'][$accountId] = $actorId;
     static $done = [];
     $pairKey = $accountId . "\n" . $actorId;
     if (isset($done[$pairKey])) {
@@ -3013,6 +3017,21 @@ function ap_masto_actor_id_from_account_id(string $accountId): ?string
             return 'https://mkultra.monster/users/' . $key;
         }
     }
+    $pending = $GLOBALS['ap_masto_acct_actor_pending'][$accountId] ?? '';
+    if ($pending !== '') {
+        $aliases = ap_masto_actor_id_aliases($pending);
+        return $aliases[0] ?? $pending;
+    }
+    // One answer per id per Mastodon API request (cards ask again and again).
+    // Long-running CLI workers skip the memo so they never hold stale misses.
+    static $memo = [];
+    $useMemo = isset($GLOBALS['ap_masto_req']) && is_array($GLOBALS['ap_masto_req']);
+    if ($useMemo && array_key_exists($accountId, $memo)) {
+        return $memo[$accountId];
+    }
+    if (!$useMemo) {
+        $memo = [];
+    }
     try {
         $st = ap_db()->prepare('SELECT actor_id FROM masto_account_actors WHERE account_id = ?');
         $st->execute([$accountId]);
@@ -3021,10 +3040,16 @@ function ap_masto_actor_id_from_account_id(string $accountId): ?string
             $aid = rtrim((string) $row['actor_id'], '/');
             // Prefer the alias that actually holds Creates (Mastodon /users/name vs /ap/users/id)
             $aliases = ap_masto_actor_id_aliases($aid);
-            return $aliases[0] ?? $aid;
+            return $memo[$accountId] = ($aliases[0] ?? $aid);
         }
     } catch (Throwable $e) {
         // fall through
+    }
+    // The scan below reads every remote actor. An id it could not resolve
+    // stays unresolved for a while instead of rescanning on every card.
+    $missKey = 'vaak:masto:acct-actor-miss:v1:' . $accountId;
+    if (function_exists('ap_redis_json_get') && ((ap_redis_json_get($missKey) ?? [])['miss'] ?? 0) === 1) {
+        return $memo[$accountId] = null;
     }
     $candidates = [];
     foreach (ap_db()->query('SELECT actor_id FROM remote_actors')->fetchAll() as $r) {
@@ -3054,10 +3079,20 @@ function ap_masto_actor_id_from_account_id(string $accountId): ?string
         $seen[$a] = true;
         if (ap_masto_remote_account_id($a) === $accountId) {
             ap_masto_account_actor_remember($accountId, $a);
-            return $a;
+            return $memo[$accountId] = $a;
         }
     }
-    return null;
+    if (function_exists('ap_redis_json_set')) {
+        ap_redis_json_set($missKey, ['miss' => 1], ap_masto_acct_actor_miss_secs());
+    }
+    return $memo[$accountId] = null;
+}
+
+/** How long an account id the actor scan could not resolve skips the scan. */
+function ap_masto_acct_actor_miss_secs(): int
+{
+    $v = getenv('VAAK_MASTO_ACCT_ACTOR_MISS_SECS');
+    return ($v !== false && $v !== '' && is_numeric($v)) ? max(0, (int) $v) : 600;
 }
 
 /**
@@ -12406,7 +12441,8 @@ function ap_masto_timeline_home_merged(int $limit = 40, ?string $maxId = null, ?
             $seenUri[$uri] = true;
         }
         $isTag = !empty($status['_from_followed_tag']);
-        $actorUrl = $statusActorUrl($status);
+        // Only Deprioritize needs the author's actor URL.
+        $actorUrl = $deprioSet ? $statusActorUrl($status) : '';
         $isDeprio = $deprioSet
             && $actorUrl !== ''
             && (!empty($deprioSet[$actorUrl]) || !empty($deprioSet[$actorUrl . '/']));
