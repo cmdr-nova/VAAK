@@ -72,7 +72,7 @@ fn env_on(names: &[&str]) -> bool {
 }
 
 /// `ap_timeline_fanout_ingest_enabled` && `ap_timeline_fanout_rust_enabled`.
-fn fanout_queue_on() -> bool {
+pub(crate) fn fanout_queue_on() -> bool {
     env_on(&["VAAK_HOME_FANOUT_INGEST", "VAAK_FEATURE_HOME_FANOUT_INGEST"])
         && env_on(&["VAAK_TIMELINE_FANOUT_RUST", "VAAK_FEATURE_TIMELINE_FANOUT_RUST"])
 }
@@ -225,9 +225,10 @@ pub(crate) async fn route(
 }
 
 /// `ap_timeline_fanout_followers_home` + `ap_timeline_fanout_public_local_feed`
-/// for a new boost row: the queue jobs PHP would push (the Rust queue path).
+/// for a new boost or Create row: the queue jobs PHP would push (the Rust
+/// queue path).
 #[allow(clippy::too_many_arguments)]
-async fn fanout_jobs(
+pub(crate) async fn fanout_jobs(
     db: &Client,
     redis: &mut redis::aio::ConnectionManager,
     queue_url: &str,
@@ -242,7 +243,8 @@ async fn fanout_jobs(
     let slash_actor = format!("{actor}/");
     let slash_oid = format!("{oid}/");
     // Skip the Home fan-out of a boost whose booster also has a Create of it.
-    let self_create = db
+    let self_create = kind == "Announce"
+        && db
         .query_opt(
             "SELECT 1 FROM events WHERE actor_id IN ($1, $2) AND (object_id = $3 OR object_id = $4)
                AND type IN ('Create', 'Quote', 'QuotePost', 'Update') AND action_taken IN ('log', 'local_observe') LIMIT 1",
