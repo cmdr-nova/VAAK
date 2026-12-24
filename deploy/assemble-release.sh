@@ -36,7 +36,7 @@ bin_ships() {
       return 1 ;;
   esac
   case "$base" in
-    *-backfill.php|*-cleanup.php|*-warm.php|repair-*.php|deploy-canary.php|notif-projection-fill.php|nostr-notif-ingest.php|phyrian-decay.php|phyrian-sync.php|ranked-warm.php|inbox-spool-drain.php|masto-route-report.php|job-runner.php)
+    *-backfill.php|*-cleanup.php|*-warm.php|repair-*.php|deploy-canary.php|notif-projection-fill.php|nostr-notif-ingest.php|phyrian-decay.php|phyrian-sync.php|ranked-warm.php|inbox-spool-drain.php|masto-route-report.php|job-runner.php|agent-registration-admin.php)
       return 0 ;;
   esac
   return 1
@@ -87,6 +87,8 @@ assemble() {
   cp -a "${ROOT}/deploy/ap-bsky-jetstream.py" "${output}/api/deploy/ap-bsky-jetstream.py"
   cp -a "${ROOT}/deploy/ap-bsky-jetstream-requirements.txt" "${output}/api/deploy/ap-bsky-jetstream-requirements.txt"
   cp -a "${ROOT}/deploy/wafrn-friend-hosts.txt" "${output}/api/deploy/wafrn-friend-hosts.txt"
+  mkdir -p "${output}/api/deploy/agent-registration"
+  cp -a "${ROOT}/ops/agent-registration/notice.py" "${ROOT}/ops/agent-registration/read-projection.py" "${output}/api/deploy/agent-registration/"
   cp -a "${ROOT}/deploy/remote/migrate.php" "${output}/migrate.php"
   install -m 0755 "$binary" "${output}/bin/vaak-worker"
 
@@ -124,6 +126,11 @@ self_test() {
   [[ -f "${tmp}/out/api/bin/bsky-thread-local-notify-backfill.php" ]]
   [[ -f "${tmp}/out/api/bin/notif-deleted-target-cleanup.php" ]]
   [[ -f "${tmp}/out/api/bin/deploy-canary.php" ]]
+  [[ -f "${tmp}/out/api/bin/agent-registration-admin.php" ]]
+  [[ ! -e "${tmp}/out/api/bin/agent-registration-smoke.php" ]]
+  [[ -f "${tmp}/out/api/deploy/agent-registration/notice.py" ]]
+  [[ -f "${tmp}/out/api/deploy/agent-registration/read-projection.py" ]]
+  [[ ! -e "${tmp}/out/api/deploy/agent-registration/test_notice.py" ]]
   [[ -f "${tmp}/out/api/bin/repair-remote-avatar-urls.php" ]]
   [[ ! -e "${tmp}/out/api/bin/deploy-canary-smoke.php" ]]
   [[ ! -e "${tmp}/out/api/bin/bsky-notif-subject-backfill-smoke.php" ]]

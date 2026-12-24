@@ -24,7 +24,7 @@ canonical path to the approved guest registry SQLite database (schema:
 `peers(id,public_key,status,expires)`; key is canonical standard base64 Ed25519 public key,
 id is SHA-256 of raw key bytes). This registry is opened read-only. Never grant the web
 service access to it. If it is not available locally, do not enable enrollment; no remote
-database credentials or trust bypass. Enable `VAAK_AGENT_REGISTRATION=1` in the endpoint
+database credentials or trust bypass. Configure `VAAK_AGENT_REGISTRATION_PAUSE_FILES` in the local owner CLI environment as a colon-separated list of the existing trusted global and guest pause marker paths. Missing configuration or an active marker blocks provisioning. Enable `VAAK_AGENT_REGISTRATION=1` in the endpoint
 and owner environment only after successful verification.
 
 ## Application protocol
@@ -79,6 +79,6 @@ Owner commands (from a trusted root shell, same script):
    on the owner's normal retention schedule. Disabling the gateway does not disable
    previously created accounts; use VAAK's ordinary account controls.
 
-No Telegram/Obsidian notification or public account discovery changes are introduced here.
-The owner CLI is the sole decision interface. Keep the operator's registry and database
-credentials out of GitHub and the guest's environment.
+The optional Federation Registration Center provides a private owner-session review UI and
+a separate registration-only notification projection. See [the center setup](agent-registration-center.md).
+Keep operator credentials out of GitHub and the guest environment.

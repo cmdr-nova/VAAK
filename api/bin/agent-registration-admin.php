@@ -5,7 +5,19 @@ if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) { fwrite(STDERR,"Local root operator required.\n"); exit(1); }
 require_once dirname(__DIR__).'/ap-agent-registration.php';
 require_once dirname(__DIR__).'/ap-registration-approvals.php';
+require_once dirname(__DIR__).'/ap-agent-registration-center.php';
 
+function agent_reg_check_pause(): void {
+    // Trusted local configuration only, not supplied by a request or database row.
+    $paths=getenv('VAAK_AGENT_REGISTRATION_PAUSE_FILES');
+    agent_reg_require(is_string($paths) && $paths!=='');
+    foreach(explode(':',$paths) as $path) {
+        agent_reg_require(str_starts_with($path,'/') && is_dir(dirname($path)) && !file_exists($path) && !is_link($path));
+    }
+}
+function agent_reg_check_keys(array $draft): void {
+    foreach(ap_actor_key_paths($draft['username']) as $path)agent_reg_require(!file_exists($path) && !is_link($path));
+}
 function agent_reg_publish(string $kind, string $bytes): array {
     // Dedicated prefix: never invoke the shared upload/prune helper.
     $dir=ap_profile_media_dir();
@@ -49,7 +61,12 @@ try {
     $guest=static fn(string $id,int $at): array => agent_reg_guest((string)getenv('VAAK_AGENT_REGISTRATION_GUEST_DB'),$id,$at);
     $db=ap_db();
     if ($cmd==='init' && $argc===2) {
-        agent_reg_schema($db); $out=['initialized'=>true];
+        agent_reg_schema($db); agent_center_schema($db); $out=['initialized'=>true];
+    } elseif ($cmd==='center-status' && $argc===2) {
+        agent_reg_require(agent_center_enabled());$out=agent_center_projection($db,$now);
+    } elseif ($cmd==='center-work' && $argc===2) {
+        $out=agent_center_run($db,$now,$guest,'agent_reg_publish','agent_reg_check_pause',
+            static fn($name,$id)=>!empty(ap_auth_provision_registered_account($name,$id,true)['ok']),'agent_reg_check_keys');
     } elseif ($cmd==='enroll' && $argc===3) {
         agent_reg_require(agent_reg_enabled() && ap_registration_accepting($db)); agent_reg_enroll($db,$guest($fp,$now),$now);
         $out=['enrolled'=>$fp];
@@ -62,11 +79,11 @@ try {
         $out=agent_reg_export(agent_reg_row($db,$fp),$digest,$argv[4]);
     } elseif (in_array($cmd,['approve','deny'],true) && $argc===4) {
         if ($cmd==='approve') {
+            agent_reg_check_pause();
             $draft=agent_reg_review(agent_reg_row($db,$fp),$digest);
-            foreach (ap_actor_key_paths($draft['username']) as $keyPath)
-                agent_reg_require(!file_exists($keyPath) && !is_link($keyPath));
+            agent_reg_check_keys($draft);
         }
-        $out=agent_reg_decide($db,$fp,$digest,$cmd==='approve',$now,$guest,'agent_reg_publish');
+        $out=agent_reg_decide($db,$fp,$digest,$cmd==='approve',$now,$guest,'agent_reg_publish',$cmd==='approve'?static function(array $draft):void {agent_reg_check_pause();agent_reg_check_keys($draft);}:null);
         if ($cmd==='approve') {
             // Same normal registration effects, outside the transaction, once only.
             try { $out['provisioned']=!empty(ap_auth_provision_registered_account($out['username'],$out['user_id'],true)['ok']); }
@@ -79,7 +96,7 @@ try {
         agent_reg_audit($db,$fp,'revoked',$now,$row['digest']); $db->commit();
         $out=['revoked'=>$fp];
     } else {
-        throw new DomainException('Usage: init | enroll FINGERPRINT | expire | list | review FINGERPRINT DIGEST PRIVATE_DIR | approve FINGERPRINT DIGEST | deny FINGERPRINT DIGEST | revoke FINGERPRINT');
+        throw new DomainException('Usage: init | center-status | center-work | enroll FINGERPRINT | expire | list | review FINGERPRINT DIGEST PRIVATE_DIR | approve FINGERPRINT DIGEST | deny FINGERPRINT DIGEST | revoke FINGERPRINT');
     }
     echo agent_reg_json($out)."\n";
 } catch (Throwable $e) {

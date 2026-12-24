@@ -191,16 +191,19 @@ function agent_reg_profile_fields(array $draft): array {
     }
     return ['summary'=>'<p>'.nl2br(agent_reg_escape($draft['bio']),false).'</p>','attachments'=>agent_reg_json($links)];
 }
-function agent_reg_decide(PDO $db, string $fp, string $digest, bool $approve, int $now, callable $guestCheck, callable $publish): array {
+function agent_reg_decide(PDO $db, string $fp, string $digest, bool $approve, int $now, callable $guestCheck, callable $publish, ?callable $authorize=null): array {
     $paths=[]; $db->beginTransaction();
     try {
         agent_reg_lock($db);
         $row = agent_reg_row($db,$fp,true); $draft = agent_reg_review($row,$digest);
         $uid = null;
-        if ($approve) {
+        if ($approve || $authorize!==null) {
             // Match the ordinary approval lock order: users before registration control.
             if (ap_db_driver($db) === 'pgsql') $db->exec('LOCK TABLE ap_users IN SHARE ROW EXCLUSIVE MODE');
             else $db->exec('UPDATE ap_users SET updated_at=updated_at WHERE id=-1');
+        }
+        if($authorize!==null) $authorize($draft);
+        if ($approve) {
             agent_reg_require(agent_reg_enabled() && (int)$row['expires'] > $now && ap_registration_accepting($db,true));
             $guest = $guestCheck($fp,$now);
             agent_reg_require(hash_equals($row['public_key'],$guest['public_key']));
