@@ -12,6 +12,18 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.165.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.165.0) - 2026-12-24
+
+### ✨ Features
+* Show the composer's Now playing button again by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/638
+* Add VAAK Agent Registration Gateway and private owner Registration Center by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/639
+### 🐛 Fixes
+* Stop applying Bluesky moderation lists deleted on Bluesky by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/636
+### ⚡ Performance
+* Mastodon API Home: stop rescanning every remote actor in the merge by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/637
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.164.0...v0.165.0
+
 ## [0.164.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.164.0) - 2026-12-24
 
 ### ✨ Features
