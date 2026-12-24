@@ -1,0 +1,27 @@
+[Unit]
+Description=Bounded Shana Bluesky engagement
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=www-data
+Group=www-data
+WorkingDirectory=/srv/mkultra/html/api
+EnvironmentFile=/etc/vaak-engagement/service.env
+ExecStart=/usr/bin/php /srv/mkultra/html/api/bin/bsky-engagement-live.php --autonomous
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/vaak-engagement
+InaccessiblePaths=-/opt/lunaprime -/opt/moderation-relay -/opt/federation-inference-secrets -/var/lib/federated-council -/etc/federated-council -/var/lib/obsidian-mcp
+Nice=10
+CPUQuota=25%
+MemoryMax=192M
+TimeoutStartSec=90
