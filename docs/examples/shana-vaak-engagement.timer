@@ -1,0 +1,13 @@
+[Unit]
+Description=Low-frequency engagement cycles
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+OnCalendar=*-*-* 10:15:00 UTC
+OnCalendar=*-*-* 18:15:00 UTC
+RandomizedDelaySec=10min
+Persistent=false
+Unit=shana-vaak-engagement.service
+
+[Install]
+WantedBy=timers.target
