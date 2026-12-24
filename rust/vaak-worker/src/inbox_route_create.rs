@@ -38,7 +38,16 @@
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
+use crate::inbox_route_delete::Routed;
 use crate::inbox_route_shadow::{as_id, audience_values, is_public_audience};
+
+/// Queue Redis list `inbox-spool-drain.php` runs the PHP half of a routed
+/// Create from (search index, quote targets).
+pub(crate) const CREATE_POST_QUEUE: &str = "vaak:queue:inbox_create_post";
+
+pub(crate) fn enabled() -> bool {
+    std::env::var("VAAK_INBOX_ROUTE_CREATE").is_ok_and(|v| v.trim() == "1")
+}
 
 /// `ap_activity_touches_local`.
 pub(crate) fn touches_local(doc: &Value) -> bool {
@@ -213,14 +222,30 @@ pub(crate) fn gate(doc: &Value, key_id: &str) -> Result<(), &'static str> {
         return Err("bridge");
     }
     if let Some(Value::Object(obj)) = doc.get("object") {
-        if tags(obj).iter().any(|t| t.get("type").and_then(Value::as_str) == Some("Emoji")) {
+        // ap_as2_emoji_items (any type ending in Emoji), and the bare
+        // :shortcode: lookups ap_emoji_shortcodes_in queues from content + CW.
+        if tags(obj).iter().any(|t| t.get("type").and_then(Value::as_str).is_some_and(|k| k.ends_with("Emoji"))) {
             return Err("emoji");
+        }
+        let text = ["content", "summary"].iter().filter_map(|k| obj.get(*k).and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+        if shortcode_re().is_match(&text) {
+            return Err("emoji");
+        }
+        // ap_bsky_index_as2_note_links: blueskyUri or an at:// url.
+        if nonempty(obj.get("blueskyUri")) || obj.get("url").is_some_and(|u| u.to_string().contains("at://")) {
+            return Err("bsky_link");
         }
     }
     if serde_json::to_string(doc).unwrap_or_default().to_ascii_lowercase().contains("mkultra.monster") {
         return Err("local_ref");
     }
     Ok(())
+}
+
+/// `ap_emoji_shortcodes_in`.
+fn shortcode_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r":[A-Za-z0-9_-]{1,80}:").unwrap())
 }
 
 /// The stored prediction with the gate verdict added (`"e"`).
@@ -298,10 +323,10 @@ fn model_ext(url: &str) -> bool {
 /// `ap_extract_media_urls` over `attachment`, for the shapes this slice
 /// covers: `Some(null)` without attachments, `Some([urls])` for plain media,
 /// None for anything PHP could treat differently (see the module notes).
-fn media_urls(att: Option<&Value>) -> Option<Value> {
+fn media_urls(att: Option<&Value>) -> Option<Option<Vec<String>>> {
     let items: Vec<&Value> = match att {
-        None | Some(Value::Null) => return Some(Value::Null),
-        Some(Value::Array(list)) if list.is_empty() => return Some(Value::Null),
+        None | Some(Value::Null) => return Some(None),
+        Some(Value::Array(list)) if list.is_empty() => return Some(None),
         Some(Value::Array(list)) => list.iter().collect(),
         Some(o @ Value::Object(m)) if m.contains_key("type") || m.contains_key("url") || m.contains_key("href") => vec![o],
         _ => return None,
@@ -353,14 +378,37 @@ fn media_urls(att: Option<&Value>) -> Option<Value> {
     if urls.is_empty() {
         return None;
     }
-    Some(json!(urls))
+    Some(Some(urls))
 }
 
-/// The `events` columns `ap_metrics_record` writes for a public text-only
-/// Note, as compact JSON: `s` summary hash (plain text, 4000 chars) or null,
-/// `r` in_reply_to or null, `cw` spoiler hash or null, `sen` sensitive,
-/// `v` visibility, `m` media URLs (null without attachments). None outside that shape.
+/// The `events` row `ap_metrics_record` writes for a public text-only (or
+/// plain media) Note, or None outside that shape.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Row {
+    /// Plain text, 4000 characters; None when empty.
+    pub summary: Option<String>,
+    pub reply: Option<String>,
+    /// Plain CW text, 500 characters; empty without one.
+    pub spoiler: String,
+    pub sensitive: bool,
+    pub visibility: &'static str,
+    /// Media URLs; None without attachments.
+    pub media: Option<Vec<String>>,
+}
+
+/// The row's columns as compact JSON for the shadow: `s` summary hash or
+/// null, `r` in_reply_to or null, `cw` spoiler hash or null, `sen`
+/// sensitive, `v` visibility, `m` media URLs (null without attachments).
 pub(crate) fn row_fields(doc: &Value) -> Option<String> {
+    let r = row(doc)?;
+    let cw = (!r.spoiler.is_empty()).then(|| short_hash(&r.spoiler));
+    Some(
+        json!({"s": r.summary.as_deref().map(short_hash), "r": r.reply, "cw": cw, "sen": r.sensitive, "v": r.visibility, "m": r.media})
+            .to_string(),
+    )
+}
+
+pub(crate) fn row(doc: &Value) -> Option<Row> {
     let Some(Value::Object(obj)) = doc.get("object") else { return None };
     if obj.get("type").and_then(Value::as_str) != Some("Note") {
         return None;
@@ -386,7 +434,7 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
     }
     let media = media_urls(obj.get("attachment"))?;
     let plain: String = crate::library::body::html_to_plain(content).chars().take(4000).collect();
-    let summary = (!plain.is_empty()).then(|| short_hash(&plain));
+    let summary = (!plain.is_empty()).then_some(plain);
 
     let reply = obj
         .get("inReplyTo")
@@ -403,11 +451,7 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
         }
     }
     let sensitive = php_truthy(obj.get("sensitive")) || !spoiler.is_empty();
-    let cw = (!spoiler.is_empty()).then(|| short_hash(&spoiler));
-    Some(
-        json!({"s": summary, "r": reply, "cw": cw, "sen": sensitive, "v": visibility(doc), "m": media})
-            .to_string(),
-    )
+    Some(Row { summary, reply, spoiler, sensitive, visibility: visibility(doc), media })
 }
 
 /// The predicted router result for a `Create`, or None (not a Create, no
@@ -426,6 +470,145 @@ pub(crate) fn predict(doc: &Value) -> Option<&'static str> {
         return (visibility(doc) != "private").then_some("log");
     }
     plain_text_note(doc).then_some("private_firehose_skipped")
+}
+
+/// The `route_defer_create_*` name for a gate reason.
+fn defer_name(why: &str) -> &'static str {
+    match why {
+        "relayed" => "create_relayed",
+        "object_host" => "create_object_host",
+        "bridge" => "create_bridge",
+        "emoji" => "create_emoji",
+        "bsky_link" => "create_bsky_link",
+        "local_ref" => "create_local_ref",
+        _ => "create_gate",
+    }
+}
+
+/// Switch step 1: store a gated public Create, or say why PHP keeps it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route(
+    db: &mut tokio_postgres::Client,
+    redis: &mut redis::aio::ConnectionManager,
+    queue_url: &str,
+    blocked_domains: &[String],
+    ip: &str,
+    key_id: &str,
+    path: &str,
+    sig_path: &str,
+    kind: &str,
+    body: &[u8],
+) -> Routed {
+    let Ok(doc) = serde_json::from_slice::<Value>(body) else { return Routed::Defer("create_body") };
+    if predict(&doc) != Some("log") {
+        return Routed::Defer("create_not_log");
+    }
+    let Some(r) = row(&doc) else { return Routed::Defer("create_shape") };
+    if r.summary.is_none() {
+        // PHP fetches a post with no text.
+        return Routed::Defer("create_thin");
+    }
+    if let Err(why) = gate(&doc, key_id) {
+        return Routed::Defer(defer_name(why));
+    }
+    if !crate::inbox_route_like::fanout_queue_on() {
+        return Routed::Defer("create_fanout_off");
+    }
+    let (Some(actor), Some(object)) = (doc.get("actor").and_then(as_id), doc.get("object").and_then(as_id)) else {
+        return Routed::Defer("create_shape");
+    };
+    let actor_host = crate::inbox_accept::host_of(&actor).unwrap_or_default();
+    if crate::inbox_accept::host_blocked(&actor_host, blocked_domains) {
+        return Routed::Defer("create_blocked");
+    }
+    if !crate::inbox_route_delete::schema_ok(db).await {
+        return Routed::Defer("create_schema");
+    }
+    match crate::inbox_route_delete::actor_block_values(db).await {
+        Ok(values) if !crate::inbox_route_delete::actor_block_defers(&values, &actor, &actor_host) => {}
+        Ok(_) => return Routed::Defer("create_actor_block"),
+        Err(_) => return Routed::Defer("create_db"),
+    }
+    match apply(db, &r, &actor, &actor_host, &object, ip, key_id, path, sig_path, kind, body).await {
+        Ok(None) => Routed::Defer("create_existing_row"),
+        Ok(Some((spool_id, event_id))) => {
+            crate::inbox_route_delete::notes_after_commit(db, key_id, kind, Some("Create"), &actor, Some(object.as_str())).await;
+            crate::inbox_route_like::fanout_jobs(db, redis, queue_url, event_id, "Create", &actor, &object, r.visibility).await;
+            post_job(queue_url, event_id).await;
+            let who = crate::inbox_route_delete::short(&actor);
+            crate::inbox_route_delete::log_routed(spool_id, kind, body.len(), key_id, format!("log create actor={who} event={event_id}"));
+            Routed::Done { spool_id, result: "log" }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "inbox Create routing failed; spooling for PHP");
+            Routed::Defer("create_error")
+        }
+    }
+}
+
+/// The events row and the finished spool row, in one transaction; None when
+/// a Create row of the object already exists (PHP backfills those).
+#[allow(clippy::too_many_arguments)]
+async fn apply(
+    db: &mut tokio_postgres::Client,
+    r: &Row,
+    actor: &str,
+    actor_host: &str,
+    object: &str,
+    ip: &str,
+    key_id: &str,
+    path: &str,
+    sig_path: &str,
+    kind: &str,
+    body: &[u8],
+) -> anyhow::Result<Option<(i64, i64)>> {
+    let text = std::str::from_utf8(body)?;
+    let trimmed = object.trim_end_matches('/');
+    let slash = format!("{trimmed}/");
+    let now = crate::fanout_delivery::iso(crate::inbox_route_delete::now_unix());
+    let media = r.media.as_ref().map(serde_json::to_string).transpose()?;
+    let bytes = body.len() as i64;
+    let tx = db.transaction().await?;
+    // Two copies of one post (a retry, a second inbox) must not both insert.
+    tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&trimmed]).await?;
+    let exists = tx
+        .query_opt("SELECT 1 FROM events WHERE type = 'Create' AND object_id IN ($1, $2, $3) LIMIT 1", &[&object, &trimmed, &slash])
+        .await?
+        .is_some();
+    if exists {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let event_id: i64 = tx
+        .query_one(
+            "INSERT INTO events (created_at, type, actor_id, object_id, target_actor, host, bytes, action_taken, summary, media_urls,
+                                 in_reply_to, spoiler_text, sensitive, visibility)
+             VALUES ($1, 'Create', $2, $3, NULL, $4, $5::bigint, 'log', $6, $7, $8, $9, CASE WHEN $10::bool THEN 1 ELSE 0 END, $11)
+             RETURNING id",
+            &[&now, &actor, &object, &actor_host, &bytes, &r.summary, &media, &r.reply, &r.spoiler, &r.sensitive, &r.visibility],
+        )
+        .await?
+        .get::<_, i64>(0);
+    let spool_id = crate::inbox_route_delete::insert_spool_done(&tx, ip, key_id, path, sig_path, kind, text, "log").await?;
+    tx.commit().await?;
+    Ok(Some((spool_id, event_id)))
+}
+
+/// Hand the new row to PHP for search and quote targets.
+async fn post_job(queue_url: &str, event_id: i64) {
+    let job = json!({"event_id": event_id}).to_string();
+    let mut c = match crate::inbox_accept::redis_conn(queue_url).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "create post job not queued");
+            return;
+        }
+    };
+    let r: redis::RedisResult<()> =
+        redis::pipe().lpush(CREATE_POST_QUEUE, &job).ignore().expire(CREATE_POST_QUEUE, 86_400).ignore().query_async(&mut c).await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "create post job not queued");
+    }
 }
 
 #[cfg(test)]
@@ -576,6 +759,18 @@ mod tests {
         let mut emoji = note("https://a.example/n/1");
         emoji["tag"] = json!([{"type": "Emoji", "name": ":blob:"}]);
         assert_eq!(gate(&doc("https://a.example/users/x", emoji), key), Err("emoji"));
+        let mut misskey = note("https://a.example/n/1");
+        misskey["tag"] = json!([{"type": "MisskeyEmoji", "name": ":x:"}]);
+        assert_eq!(gate(&doc("https://a.example/users/x", misskey), key), Err("emoji"));
+        let mut bare = note("https://a.example/n/1");
+        bare["content"] = json!("<p>hi :party_blob:</p>");
+        assert_eq!(gate(&doc("https://a.example/users/x", bare), key), Err("emoji"));
+        let mut time = note("https://a.example/n/1");
+        time["content"] = json!("<p>at 10:30 ok</p>");
+        assert_eq!(gate(&doc("https://a.example/users/x", time), key), Ok(()));
+        let mut bsky = note("https://a.example/n/1");
+        bsky["url"] = json!([{"type": "Link", "href": "at://did:plc:x/app.bsky.feed.post/1"}]);
+        assert_eq!(gate(&doc("https://a.example/users/x", bsky), key), Err("bsky_link"));
         let mut link = note("https://a.example/n/1");
         link["content"] = json!("<p>see https://MKULTRA.monster/blog</p>");
         assert_eq!(gate(&doc("https://a.example/users/x", link), key), Err("local_ref"));

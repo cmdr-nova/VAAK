@@ -494,22 +494,55 @@ function inbox_drain_webpush_job(PDO $db, string $raw): void
     }
 }
 
-/** Send the queued Web Push jobs (at most $max per call). */
+/**
+ * Create switch step 1: a public Create Rust stored itself
+ * (rust/vaak-worker/src/inbox_route_create.rs) leaves the search index and
+ * the quote targets to PHP, as ap_metrics_record does them after its insert.
+ */
+function inbox_drain_create_post_job(PDO $db, string $raw): void
+{
+    $job = json_decode($raw, true);
+    $eventId = is_array($job) ? (int) ($job['event_id'] ?? 0) : 0;
+    if ($eventId < 1) {
+        return;
+    }
+    try {
+        $st = $db->prepare("SELECT id, type, action_taken, summary, spoiler_text, object_id, created_at FROM events WHERE id = ? AND type = 'Create'");
+        $st->execute([$eventId]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return;
+        }
+        if (!function_exists('ap_search_fts_index_event_row') && is_file(dirname(__DIR__) . '/ap-search-fts.php')) {
+            require_once dirname(__DIR__) . '/ap-search-fts.php';
+        }
+        if (function_exists('ap_search_fts_index_event_row')) {
+            ap_search_fts_index_event_row($row);
+        }
+        ap_events_store_quote_targets($eventId, 'Create', (string) ($row['object_id'] ?? ''), $row['summary'] !== null ? (string) $row['summary'] : null);
+    } catch (Throwable $e) {
+        error_log('[ap-inbox] rust create post job: ' . $e->getMessage());
+    }
+}
+
+/** Send the queued Web Push and Create jobs (at most $max of each per call). */
 function inbox_drain_webpush_jobs($queue, PDO $db, int $max = 20): void
 {
     if (!$queue) {
         return;
     }
-    for ($i = 0; $i < $max; $i++) {
-        try {
-            $raw = $queue->rPop('vaak:queue:inbox_webpush');
-        } catch (Throwable $e) {
-            return;
+    foreach (['vaak:queue:inbox_webpush' => 'inbox_drain_webpush_job', 'vaak:queue:inbox_create_post' => 'inbox_drain_create_post_job'] as $list => $run) {
+        for ($i = 0; $i < $max; $i++) {
+            try {
+                $raw = $queue->rPop($list);
+            } catch (Throwable $e) {
+                return;
+            }
+            if (!is_string($raw) || $raw === '') {
+                break;
+            }
+            $run($db, $raw);
         }
-        if (!is_string($raw) || $raw === '') {
-            return;
-        }
-        inbox_drain_webpush_job($db, $raw);
     }
 }
 
@@ -589,9 +622,11 @@ while (time() < $deadline) {
         try {
             if ($queue) {
                 // A push job wakes the loop too; send it right away.
-                $woke = $queue->brPop(['vaak:queue:inbox_spool', 'vaak:queue:inbox_webpush'], 5);
+                $woke = $queue->brPop(['vaak:queue:inbox_spool', 'vaak:queue:inbox_webpush', 'vaak:queue:inbox_create_post'], 5);
                 if (is_array($woke) && ($woke[0] ?? '') === 'vaak:queue:inbox_webpush' && is_string($woke[1] ?? null)) {
                     inbox_drain_webpush_job($db, $woke[1]);
+                } elseif (is_array($woke) && ($woke[0] ?? '') === 'vaak:queue:inbox_create_post' && is_string($woke[1] ?? null)) {
+                    inbox_drain_create_post_job($db, $woke[1]);
                 }
             } else {
                 sleep(2);

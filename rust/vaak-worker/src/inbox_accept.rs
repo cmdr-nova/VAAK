@@ -106,6 +106,7 @@ impl Accepted {
             Accepted::Routed(_, "local_undo_quote") => "routed_local_undo_quote",
             Accepted::Routed(_, "local_observe") => "routed_local_observe",
             Accepted::Routed(_, "local_accept_followback") => "routed_local_accept_followback",
+            Accepted::Routed(_, "log") => "routed_create_log",
             Accepted::Routed(_, _) => "routed_delete_noop",
         }
     }
@@ -407,6 +408,11 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
                     body,
                 )
                 .await,
+            ),
+            // Only author-signed posts; relayed Creates stay PHP's (origin refetch).
+            "Create" if signer_is_actor && crate::inbox_route_create::enabled() => Some(
+                crate::inbox_route_create::route(&mut db, &mut redis, &cfg.redis_queue_url, &blocked, &ip, &key_id, uri.path(), &sig_path, &kind, body)
+                    .await,
             ),
             "Undo" if crate::inbox_route_undo::enabled() => Some(
                 crate::inbox_route_undo::route(&mut db, &mut redis, &cfg.notif_cache_dir, &blocked, &ip, &key_id, uri.path(), &sig_path, &kind, body)
