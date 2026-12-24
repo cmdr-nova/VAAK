@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.162.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.162.0) - 2026-12-24
+
+### ✨ Features
+* Owner-scoped Bluesky engagement policy (preview only) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/633
+### 🧹 Maintenance
+* Bump the cargo-minor-patch group in /rust with 2 updates by @dependabot[bot] in https://github.com/cmdr-nova/VAAK/pull/631
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.161.0...v0.162.0
+
 ## [0.161.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.161.0) - 2026-12-24
 
 ### ✨ Features
