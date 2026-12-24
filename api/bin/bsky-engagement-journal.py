@@ -45,6 +45,9 @@ def render_confirmed(ledger, expected_did, now):
                 continue
         except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
             continue
+        origin = a.get('origin','owner-reviewed engagement')
+        if origin not in ('owner-reviewed engagement','autonomous') or (origin == 'autonomous' and kind == 'follow'):
+            continue
         if kind == "follow":
             if target != author:
                 continue
@@ -56,7 +59,7 @@ def render_confirmed(ledger, expected_did, now):
                 continue
             link = "https://bsky.app/profile/" + match[1] + "/post/" + match[2]
         seen.add(key)
-        lines.append("- " + t.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") + " · [" + COLLECTION[kind] + "](" + link + ") · owner-reviewed; PDS record confirmed by engagement worker")
+        lines.append("- " + t.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") + " · [" + COLLECTION[kind] + "](" + link + ") · " + ("autonomous" if origin == "autonomous" else "owner-reviewed") + "; PDS record confirmed by engagement worker")
         if len(lines) >= 60:
             break
     return lines
@@ -78,6 +81,10 @@ def _test():
         pass
     else:
         raise AssertionError("owner mismatch")
+    ledger["attempts"] = [dict(a, origin="autonomous")]
+    assert "autonomous;" in render_confirmed(ledger, own, now)[0]
+    ledger["attempts"] = [dict(a, origin="untrusted label")]
+    assert render_confirmed(ledger, own, now) == []
     print("engagement journal smoke passed")
 
 if __name__ == "__main__":
