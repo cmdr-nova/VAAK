@@ -127,6 +127,7 @@ php_tests=(
   api/bin/bsky-follow-carry-smoke.php
   api/bin/bsky-follow-mirror-smoke.php
   api/bin/bsky-engagement-policy-smoke.php
+  api/bin/bsky-engagement-live-smoke.php
   api/bin/dm-workspace-smoke.php
   api/bin/dm-requests-smoke.php
   api/bin/bsky-dm-smoke.php
@@ -267,6 +268,7 @@ php_tests=(
 other_tests=(
   api/bin/bsky-thread-http-smoke.py
   api/bin/privacy-audience-smoke.py
+  api/bin/bsky-engagement-journal.py
 )
 
 for test in "${php_tests[@]}"; do
