@@ -10640,13 +10640,13 @@ function ap_bsky_bookmark_cache_import_legacy(int $ownerUserId): void
 }
 
 /** Queue cache warming for user-scoped Bluesky collections; never fetch in a page render. */
-function ap_bsky_background_sync_enqueue(int $ownerUserId, string $collection, bool $force = false): bool
+function ap_bsky_background_sync_enqueue(int $ownerUserId, string $collection, bool $force = false, ?int $cooldownSec = null): bool
 {
     if ($ownerUserId < 1 || !in_array($collection, ['bookmarks', 'favourites', 'lists', 'starter_packs', 'reposts', 'timeline'], true)
         || !ap_bsky_actor_refresh_migrate()) return false;
     $actorRef = '__vaak_sync__:' . $collection;
     $now = gmdate('c');
-    $cooldown = $collection === 'timeline' ? 45 : 300;
+    $cooldown = $cooldownSec ?? ($collection === 'timeline' ? 45 : 300);
     try {
         $st = ap_db()->prepare('SELECT status, queued_at FROM bsky_actor_refresh_queue WHERE owner_user_id = ? AND actor_ref = ? LIMIT 1');
         $st->execute([$ownerUserId, $actorRef]);
@@ -12773,6 +12773,9 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
         foreach ($db->query('SELECT owner_user_id FROM bsky_sessions')->fetchAll(PDO::FETCH_COLUMN) ?: [] as $sessionOwner) {
             $uid = (int) $sessionOwner;
             ap_bsky_background_sync_enqueue($uid, 'reposts');
+            // Lists deleted or unsubscribed in the Bluesky app must stop
+            // applying even when nobody opens Lists or Mod Lists in VAAK.
+            ap_bsky_background_sync_enqueue($uid, 'lists', false, 900);
             // Wafrn-style: keep local Bluesky follow/follower graph warm for HTML profiles.
             if (function_exists('ap_bsky_follow_sync_enqueue')) {
                 ap_bsky_follow_sync_enqueue($uid, $db);

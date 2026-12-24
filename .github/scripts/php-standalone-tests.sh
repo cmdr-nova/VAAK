@@ -90,6 +90,7 @@ php_tests=(
   api/bin/local-boost-resolve-smoke.php
   api/bin/bsky-shadow-repost-smoke.php
   api/bin/bsky-hide-set-refresh-smoke.php
+  api/bin/bsky-list-delete-sync-smoke.php
   api/bin/bsky-reply-parent-pending-smoke.php
   api/bin/bsky-observations-prune-smoke.php
   api/bin/session-prune-smoke.php
