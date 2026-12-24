@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.163.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.163.0) - 2026-12-24
+
+### ✨ Features
+* Pinned Bluesky engagement collector, reviewed execution and receipt projection by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/634
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.162.0...v0.163.0
+
 ## [0.162.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.162.0) - 2026-12-24
 
 ### ✨ Features
