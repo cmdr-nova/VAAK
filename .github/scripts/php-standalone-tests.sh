@@ -105,6 +105,7 @@ php_tests=(
   api/bin/deprioritize-queue-smoke.php
   api/bin/bg-saves-smoke.php
   api/bin/masto-context-no-as2-smoke.php
+  api/bin/masto-acct-actor-memo-smoke.php
   api/bin/bsky-thread-fragment-smoke.php
   api/bin/bsky-observation-refresh-smoke.php
   api/bin/classic-profile-redirect-smoke.php
