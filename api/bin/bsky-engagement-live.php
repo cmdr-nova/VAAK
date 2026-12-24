@@ -113,11 +113,12 @@ function engagement_allowed(array $actor, string $text, int $id, array $policy):
     return true;
 }
 
-function engagement_snapshot(array $config, int $id): array
+function engagement_snapshot(array $config, int $id, bool $includeFollowers = true): array
 {
     $moderation = engagement_moderation($id);
     $feed = engagement_xrpc($config, $id, 'app.bsky.feed.getTimeline', ['limit'=>40]);
-    $followers = engagement_xrpc($config, $id, 'app.bsky.graph.getFollowers', ['actor'=>$config['did'],'limit'=>50]);
+    $followers = $includeFollowers ? engagement_xrpc($config, $id, 'app.bsky.graph.getFollowers', ['actor'=>$config['did'],'limit'=>50])
+        : ['followers'=>[], 'subject'=>['did'=>$config['did']]];
     if (!is_array($feed['feed'] ?? null) || !is_array($followers['followers'] ?? null)
         || count($feed['feed']) > 40 || count($followers['followers']) > 50
         || ($followers['subject']['did'] ?? null) !== $config['did']) throw new RuntimeException('feed');
@@ -136,7 +137,7 @@ function engagement_snapshot(array $config, int $id): array
         'followers'=>$follows,'managed_follows'=>[]];
 }
 
-function engagement_recheck(array $config, int $id, array $p): bool
+function engagement_recheck(array $config, int $id, array $p, bool $autonomous = false): bool
 {
     if (engagement_read_private(ENGAGEMENT_CONFIG, 0, 4096, true) !== $config) return false;
     [$currentId] = engagement_owner($config); if ($currentId !== $id) return false;
@@ -147,6 +148,7 @@ function engagement_recheck(array $config, int $id, array $p): bool
     $snap = ['owner_did'=>$config['did'],'owner_verified'=>true,'moderation_verified'=>true,
         'paused'=>false,'observed_at'=>time(),'feed'=>[],'followers'=>[],'managed_follows'=>[]];
     if ($p['kind'] === 'follow') {
+        if ($autonomous) return false;
         $a = engagement_xrpc($config,$id,'app.bsky.actor.getProfile',['actor'=>$p['target']]);
         if (!is_array($a) || !is_string($a['description']??null) || !engagement_allowed($a,$a['description'],$id,$policy)) return false;
         $snap['followers'] = [$a];
@@ -155,6 +157,7 @@ function engagement_recheck(array $config, int $id, array $p): bool
         $post = $res['posts'][0] ?? null;
         if (!is_array($post) || ($post['cid']??null)!==$p['cid'] || !is_array($post['author']??null)
             || !is_string($post['record']['text']??null) || !engagement_allowed($post['author'],$post['record']['text'],$id,$policy)) return false;
+        if ($autonomous && !ap_engagement_autonomous_text($post['record']['text'])) return false;
         $snap['feed'] = [['post'=>$post]];
     }
     // Reuse policy to revalidate content, identities and viewer state. For
@@ -167,7 +170,7 @@ function engagement_recheck(array $config, int $id, array $p): bool
 }
 
 try {
-    if ($argc < 2 || $argc > 3 || !in_array($argv[1], ['--init','--preview','--apply-reviewed','--journal'], true)
+    if ($argc < 2 || $argc > 3 || !in_array($argv[1], ['--init','--preview','--apply-reviewed','--journal','--autonomous-preview','--autonomous'], true)
         || (($argv[1] === '--apply-reviewed') !== ($argc === 3))) throw new RuntimeException('usage');
     $parent = lstat(dirname(ENGAGEMENT_CONFIG));
     if (!$parent || ($parent['mode']&0170000)!==0040000 || $parent['uid']!==0 || ($parent['mode']&0022)!==0) throw new RuntimeException('config directory');
@@ -191,7 +194,16 @@ try {
         echo json_encode(['owner_did'=>$cfg['did'],'receipts'=>ap_engagement_journal($ledger,$cfg['did'],time())],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES).PHP_EOL;
         exit;
     }
-    $snapshot = engagement_snapshot($cfg,$id);
+    $auto = in_array($argv[1], ['--autonomous-preview','--autonomous'], true);
+    if ($argv[1] === '--autonomous' && (($cfg['writes_enabled']??null)!==true || ($cfg['autonomous_enabled']??null)!==true || ($cfg['paused']??null)!==false)) {
+        echo "autonomous_disabled\n"; exit;
+    }
+    $snapshot = engagement_snapshot($cfg,$id,!$auto);
+    $autoPlan = $auto ? ap_engagement_autonomous_proposals($cfg,$snapshot,$ledger,time()) : [];
+    if ($argv[1] === '--autonomous-preview') {
+        echo json_encode(['mode'=>'autonomous-preview','proposals'=>$autoPlan], JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES).PHP_EOL; exit;
+    }
+    if ($argv[1] === '--autonomous' && $autoPlan === []) { echo "no_eligible_proposal\n"; exit; }
     if ($argv[1] === '--preview') {
         $out = [];
         foreach (ap_engagement_preview($cfg['did'],$snapshot,['owner_did'=>$cfg['did'],'complete'=>true,'attempts'=>$ledger['attempts']],time()) as $p) {
@@ -199,17 +211,19 @@ try {
         }
         echo json_encode(['mode'=>'preview','proposals'=>$out],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES).PHP_EOL; exit;
     }
-    $status = ap_engagement_apply_reviewed($cfg,$snapshot,$ledger,$argv[2],
-        'engagement_save', fn($p)=>engagement_recheck($cfg,$id,$p),
-        function($a) use($cfg,$id) {
+    $approved = $auto ? ap_engagement_proposal_id($cfg['did'],$autoPlan[0]) : $argv[2];
+    $status = ap_engagement_apply_reviewed($cfg,$snapshot,$ledger,$approved,
+        'engagement_save', fn($p)=>engagement_recheck($cfg,$id,$p,$auto),
+        function($a) use($cfg,$id,$auto) {
             // Check kill switch once more immediately before sending.
-            if (engagement_read_private(ENGAGEMENT_CONFIG,0,4096,true)!==$cfg || ($cfg['approval_expires_at']??0)<time()) return null;
+            if (engagement_read_private(ENGAGEMENT_CONFIG,0,4096,true)!==$cfg || ($cfg['paused']??null)!==false
+                || ($cfg['writes_enabled']??null)!==true || ($auto ? (($cfg['autonomous_enabled']??null)!==true || !in_array($a['kind'],['like','boost'],true)) : (($cfg['approval_expires_at']??0)<time()))) return null;
             $collection=ap_engagement_collection($a['kind']);
             $record=['$type'=>$collection,'subject'=>$a['kind']==='follow'?$a['target']:['uri'=>$a['target'],'cid'=>$a['cid']], 'createdAt'=>$a['created_at']];
             return engagement_xrpc($cfg,$id,'com.atproto.repo.createRecord',[],['repo'=>$cfg['did'],'collection'=>$collection,'rkey'=>$a['rkey'],'record'=>$record]);
         },
         fn($a)=>engagement_xrpc($cfg,$id,'com.atproto.repo.getRecord',['repo'=>$cfg['did'],'collection'=>ap_engagement_collection($a['kind']),'rkey'=>$a['rkey']]),
-        fn()=>ap_action_queue_make_tid(random_int(0,1023)));
+        fn()=>ap_action_queue_make_tid(random_int(0,1023)),$auto);
     echo $status.PHP_EOL; exit($status==='confirmed'?0:1);
 } catch(Throwable $e) {
     fwrite(STDERR,"Engagement blocked; check private operator configuration, identity, policy, and ledger.\n"); exit(1);
