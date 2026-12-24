@@ -115,6 +115,10 @@ function ap_lists_sync_bsky(int $ownerUserId, bool $force = false): array
             }
         }
     }
+    $subscriptionsComplete = $subscriptionFetchComplete['mute'] && $subscriptionFetchComplete['block'];
+    // List URIs that stopped applying in this pass (deleted on Bluesky, or
+    // no longer subscribed). Their Bluesky hide rows go once at the end.
+    $droppedHideLists = [];
     $synced = 0;
     foreach ($remoteLists as $remote) {
         if (!is_array($remote)) continue;
@@ -129,9 +133,16 @@ function ap_lists_sync_bsky(int $ownerUserId, bool $force = false): array
             $st->execute([$ownerUserId, $uri]);
             $listId = (int) ($st->fetchColumn() ?: 0);
             $action = isset($moderationUris['block'][$uri]) ? 'block' : (isset($moderationUris['mute'][$uri]) ? 'mute' : 'none');
-            if ($listId > 0) {
+            if ($listId > 0 && !$subscriptionsComplete) {
+                // A failed getListBlocks/getListMutes page must not switch
+                // an active list off; keep its action until a full snapshot.
+                ap_db()->prepare('UPDATE masto_lists SET title = ?, list_kind = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?')
+                    ->execute([$title, $kind, ap_db_now(), $listId, $ownerUserId]);
+            } elseif ($listId > 0) {
+                $oldAction = ap_lists_bsky_action_for_uri($ownerUserId, $uri);
                 ap_db()->prepare('UPDATE masto_lists SET title = ?, list_kind = ?, bsky_moderation_action = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?')
                     ->execute([$title, $kind, $action, ap_db_now(), $listId, $ownerUserId]);
+                if ($oldAction !== 'none' && $action === 'none') $droppedHideLists[$uri] = true;
             } else {
                 ap_db()->prepare('INSERT INTO masto_lists (owner_user_id, title, list_kind, bsky_list_uri, bsky_moderation_action, bsky_list_source, replies_policy, exclusive, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)')
                     ->execute([$ownerUserId, $title, $kind, $uri, $action, 'bsky', 'list', ap_db_now(), ap_db_now()]);
@@ -183,9 +194,7 @@ function ap_lists_sync_bsky(int $ownerUserId, bool $force = false): array
                 ap_db()->prepare('DELETE FROM masto_list_accounts WHERE list_id = ?')->execute([$id]);
                 ap_db()->prepare('DELETE FROM masto_lists WHERE id = ? AND owner_user_id = ?')->execute([$id, $ownerUserId]);
                 ap_db()->commit();
-                if (($localMirror['bsky_moderation_action'] ?? 'none') !== 'none') {
-                    ap_bsky_refresh_hide_set($ownerUserId, true);
-                }
+                $droppedHideLists[$uri] = true;
             }
         } catch (Throwable $e) {
             try { if (ap_db()->inTransaction()) ap_db()->rollBack(); } catch (Throwable $ignored) {}
@@ -229,7 +238,7 @@ function ap_lists_sync_bsky(int $ownerUserId, bool $force = false): array
             }
         }
     }
-    if ($subscriptionFetchComplete['mute'] && $subscriptionFetchComplete['block']) {
+    if ($subscriptionsComplete) {
         try {
             $st = ap_db()->prepare("SELECT id, bsky_list_uri FROM masto_lists WHERE owner_user_id = ? AND list_kind = 'moderation' AND bsky_list_source = 'subscription' AND bsky_moderation_action <> 'none'");
             $st->execute([$ownerUserId]);
@@ -238,6 +247,7 @@ function ap_lists_sync_bsky(int $ownerUserId, bool $force = false): array
                 if (!isset($moderationUris['mute'][$uri]) && !isset($moderationUris['block'][$uri])) {
                     ap_db()->prepare("UPDATE masto_lists SET bsky_moderation_action = 'none', bsky_mod_action_uri = NULL, updated_at = ? WHERE id = ? AND owner_user_id = ?")
                         ->execute([ap_db_now(), (int) $inactive['id'], $ownerUserId]);
+                    $droppedHideLists[$uri] = true;
                 }
             }
         } catch (Throwable $e) {
@@ -265,15 +275,57 @@ function ap_lists_sync_bsky(int $ownerUserId, bool $force = false): array
             ap_db()->prepare('DELETE FROM masto_list_accounts WHERE list_id = ?')->execute([$id]);
             ap_db()->prepare('DELETE FROM masto_lists WHERE id = ? AND owner_user_id = ?')->execute([$id, $ownerUserId]);
             ap_db()->commit();
-            if (($subscription['bsky_moderation_action'] ?? 'none') !== 'none') ap_bsky_refresh_hide_set($ownerUserId, true);
+            $droppedHideLists[$uri] = true;
         }
     } catch (Throwable $e) {
         try { if (ap_db()->inTransaction()) ap_db()->rollBack(); } catch (Throwable $ignored) {}
         error_log('[ap-lists] reconcile deleted subscribed Bluesky lists failed');
     }
+    // A list that no longer exists (or no longer applies) loses its Bluesky
+    // hide rows now, with no extra Bluesky calls. A full hide-set pull per
+    // deleted list made a batch of deletions slow enough to stall this job.
+    if ($droppedHideLists !== []) {
+        ap_lists_drop_bsky_hide_rows($ownerUserId, array_keys($droppedHideLists));
+    }
     ap_lists_moderation_cache_clear($ownerUserId);
     @file_put_contents($cache, json_encode(['at' => time(), 'synced' => $synced]), LOCK_EX);
     return ['ok' => true, 'synced' => $synced];
+}
+
+function ap_lists_bsky_action_for_uri(int $ownerUserId, string $uri): string
+{
+    try {
+        $st = ap_db()->prepare('SELECT bsky_moderation_action FROM masto_lists WHERE owner_user_id = ? AND bsky_list_uri = ? LIMIT 1');
+        $st->execute([$ownerUserId, $uri]);
+        return (string) ($st->fetchColumn() ?: 'none');
+    } catch (Throwable $e) {
+        return 'none';
+    }
+}
+
+/**
+ * Remove the listblock/listmute hide rows that came from these Bluesky lists.
+ * Rows are keyed per list, so a DID hidden by another list or by a direct
+ * block or mute stays hidden.
+ *
+ * @param list<string> $listUris
+ */
+function ap_lists_drop_bsky_hide_rows(int $ownerUserId, array $listUris): int
+{
+    $listUris = array_values(array_filter(array_unique($listUris), static fn(string $u): bool => str_starts_with($u, 'at://')));
+    if ($ownerUserId < 1 || $listUris === []) return 0;
+    $removed = 0;
+    try {
+        foreach (array_chunk($listUris, 200) as $chunk) {
+            $st = ap_db()->prepare("DELETE FROM bsky_hide_dids WHERE owner_user_id = ? AND reason IN ('listblock', 'listmute') AND list_uri IN (" . implode(',', array_fill(0, count($chunk), '?')) . ')');
+            $st->execute(array_merge([$ownerUserId], $chunk));
+            $removed += $st->rowCount();
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-lists] drop Bluesky hide rows for removed lists failed');
+    }
+    if (function_exists('ap_bsky_hide_notifications_touch')) ap_bsky_hide_notifications_touch($ownerUserId);
+    return $removed;
 }
 
 /**
