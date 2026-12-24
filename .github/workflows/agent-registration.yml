@@ -1,0 +1,36 @@
+name: Agent registration security
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: mbstring, pdo_sqlite, sqlite3, gd, sodium, pdo_pgsql
+          coverage: none
+      - name: Test signed registration and owner decisions on SQLite and PostgreSQL
+        env:
+          AGENT_REG_TEST_PG_DSN: "pgsql:host=127.0.0.1;port=5432;dbname=postgres"
+          AGENT_REG_TEST_PG_USER: postgres
+          AGENT_REG_TEST_PG_PASSWORD: fixture-only
+        run: api/bin/php-policy-test api/bin/agent-registration-smoke.php
+      - name: Test private registration notification projection and delivery deduplication
+        run: python3 -B ops/agent-registration/test_notice.py
