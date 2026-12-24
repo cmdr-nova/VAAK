@@ -14699,7 +14699,7 @@ function admin_render_compose_panel(bool $inline = false): void
       </div>
       <div class="compose-emoji-wrap" style="margin:.45rem 0 .25rem;flex:0 0 auto">
         <button type="button" class="btn btn-ghost" id="compose-emoji-toggle" aria-expanded="false" aria-controls="compose-emoji-picker" style="padding:.3rem .75rem;font-size:.85rem">😀 Emoji</button>
-        <?php require_once __DIR__ . '/ap-listenbrainz.php'; if (ap_listenbrainz_link_for_user((int) $vaakOwnerId) !== null): ?>
+        <?php require_once __DIR__ . '/ap-listenbrainz.php'; if (ap_listenbrainz_link_for_user((int) ($GLOBALS['vaak_owner_id'] ?? 0)) !== null): ?>
           <button type="button" class="btn btn-ghost" id="compose-now-playing" title="Add what you're listening to (ListenBrainz)" style="padding:.3rem .75rem;font-size:.85rem">🎵 Now playing</button>
         <?php endif; ?>
         <div id="compose-emoji-picker" class="compose-emoji-picker" hidden role="listbox" aria-label="Emoji picker"></div>
