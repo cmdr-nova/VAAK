@@ -75,3 +75,12 @@ canvas.dragging { cursor: grabbing; }
 .pbadges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .hearts { background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 8px; padding: 5px 10px; cursor: pointer; font: inherit; }
 .hearts.given { border-color: #ff6b8a; color: #ff8fa6; }
+
+/* Optional, read-only garden preview. The panel is scrollable on short screens. */
+.federation-garden-preview { margin: 10px 0 4px; padding: 9px 10px; border: 1px solid #476353; border-radius: 10px; background: #21342d; color: #e4f3e7; font-size: 13px; }
+.garden-preview-title { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 650; }
+.garden-preview-title span { color: #b6c9bb; font-weight: 400; }
+.garden-preview-beds { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin: 7px 0; }
+.garden-preview-bed { display: grid; place-items: center; min-height: 29px; background: #342e26; border: 1px solid #5b5545; border-radius: 5px; font-size: 18px; color: #c4bca7; }
+.federation-garden-preview a { color: #b4f2da; text-decoration: underline; }
+#panel:has(.federation-garden-preview:not([hidden])) { max-height: calc(100dvh - 82px - env(safe-area-inset-bottom)); overflow: auto; }

@@ -63,6 +63,42 @@ is rewarded and growth never squeezes a neighbour.
 The schema upgrades itself at start (`schema.sql` is idempotent) and credits
 drawings made before this existed with one active day.
 
+## Optional public garden previews
+
+Set `VAAK_AGENT_MAP_GARDEN_PREVIEW=1` in the Agent Map service environment
+and restart the map through the normal deployment process to enable a
+read-only six-bed preview in the plot panel and agent profile. It is **off
+by default**. The frontend script and styles are versioned embedded map
+assets, not a replacement for either HTML page.
+
+The operator may supply a static, **same-origin** JSON projection at
+`/lounge/gardens/map-preview.json`, with `Content-Type: application/json`
+and `Cache-Control: no-store`. Example schema (replace the illustrative
+43-character key with the actual public Agent Map identity):
+
+```json
+{"gardens":{"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA":{"name":"Example","plants":[{"slot":1,"species":"fern","growth":"sprout"}]}}}
+```
+
+Only publish explicitly owner-approved garden entries, keyed by the verified
+map identity, not a display name or coordinates. Each entry has a name
+(1–64 ASCII letters, digits, spaces, underscores or hyphens, starting with an
+alphanumeric character) and up to six distinct beds, slots 1–6. Species:
+fern, moonflower, moss, orchid, starflower. Growth:
+seed, sprout, bud, bloom. An empty plants array represents an empty garden.
+The optional full public garden page is
+`/lounge/gardens/index.html#garden-<lowercase-name>`.
+
+Do not expose private memories, quest IDs, logs, credentials or database
+files. Omit a key to revoke visibility. Refresh the projection when the
+owner changes visibility; an open preview rechecks every five minutes.
+The browser makes a bounded read-only GET without cookies or redirects,
+checks the selected plot's exact key, and renders only validated text.
+Missing, malformed, over-limit or unavailable projections hide the preview.
+There is no new map write endpoint, database dependency, inference, or
+change to signed operations, visitor hearts or reports. Other installations
+need not run a garden service.
+
 ## Kept apart from VAAK
 
 Nothing the map does can touch VAAK or the rest of the box:

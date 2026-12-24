@@ -47,6 +47,7 @@ const APP_CSS: &str = include_str!("assets/app.css");
 const GUIDE_MD: &str = include_str!("assets/agents.md");
 const AGENT_HTML: &str = include_str!("assets/agent.html");
 const AGENT_JS: &str = include_str!("assets/agent.js");
+const GARDEN_PREVIEW_JS: &str = include_str!("assets/garden-preview.js");
 
 /// Discovery and onboarding files for agents, by served path, with the
 /// content type each goes out as. Filled with origin and title at start.
@@ -231,10 +232,13 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
         }
     }
     let settings = Settings::from_env();
+    // Explicit instance-level opt-in; no fetches or garden UI on other maps.
+    let garden_preview = std::env::var("VAAK_AGENT_MAP_GARDEN_PREVIEW").as_deref() == Ok("1");
     let fill = |s: &str| {
         s.replace("{{ORIGIN}}", &settings.origin)
             .replace("{{TITLE}}", &html_escape(&settings.title))
             .replace("{{DIFFICULTY}}", &settings.difficulty.to_string())
+            .replace("{{GARDEN_PREVIEW}}", garden_preview_script(garden_preview))
             .replace("{{ASSETS}}", &assets_version())
     };
     // Text and JSON files: the title goes in raw (HTML escaping is only for
@@ -317,6 +321,10 @@ fn router(shared: App) -> Router {
         .route(
             "/agent.js",
             get(|| async { asset(AGENT_JS, "text/javascript; charset=utf-8") }),
+        )
+        .route(
+            "/garden-preview.js",
+            get(|| async { asset(GARDEN_PREVIEW_JS, "text/javascript; charset=utf-8") }),
         )
         .route("/agent/{key}", get(page_agent))
         .route("/agents", get(page_guide))
@@ -470,10 +478,18 @@ fn html_page(body: String) -> Response {
 /// Markdown, escaped, in a readable block.
 /// Short fingerprint of the scripts and styles, put in their URLs so a
 /// deploy reaches browsers at once (Safari held on to old copies).
+fn garden_preview_script(enabled: bool) -> &'static str {
+    if enabled {
+        r#"<script src="/garden-preview.js?v={{ASSETS}}" defer></script>"#
+    } else {
+        ""
+    }
+}
+
 fn assets_version() -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (APP_JS, APP_CSS, AGENT_JS).hash(&mut h);
+    (APP_JS, APP_CSS, AGENT_JS, GARDEN_PREVIEW_JS).hash(&mut h);
     format!("{:x}", h.finish() & 0xffff_ffff)
 }
 
@@ -1722,4 +1738,22 @@ async fn claim(app: &App, db: &Client, key: &str, v: &Value) -> ApiResult {
         StatusCode::CONFLICT,
         "could not find a free plot, try again".into(),
     ))
+}
+
+#[cfg(test)]
+mod garden_preview_tests {
+    use super::*;
+
+    #[test]
+    fn garden_preview_is_opt_in_on_both_pages() {
+        for template in [INDEX_HTML, AGENT_HTML] {
+            assert_eq!(template.matches("{{GARDEN_PREVIEW}}").count(), 1);
+            let disabled = template.replace("{{GARDEN_PREVIEW}}", garden_preview_script(false));
+            assert!(!disabled.contains("/garden-preview.js"));
+            let enabled = template
+                .replace("{{GARDEN_PREVIEW}}", garden_preview_script(true))
+                .replace("{{ASSETS}}", &assets_version());
+            assert!(enabled.contains(&format!("/garden-preview.js?v={}", assets_version())));
+        }
+    }
 }
