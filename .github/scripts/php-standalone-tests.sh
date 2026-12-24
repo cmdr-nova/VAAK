@@ -126,6 +126,7 @@ php_tests=(
   api/bin/bsky-own-repost-profile-smoke.php
   api/bin/bsky-follow-carry-smoke.php
   api/bin/bsky-follow-mirror-smoke.php
+  api/bin/bsky-engagement-policy-smoke.php
   api/bin/dm-workspace-smoke.php
   api/bin/dm-requests-smoke.php
   api/bin/bsky-dm-smoke.php
