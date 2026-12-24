@@ -60,6 +60,8 @@ function ap_engagement_ledger_valid(array $ledger, string $owner): bool
         if ($a['kind'] === 'follow' ? $a['target'] !== $a['author_did']
             : (!ap_engagement_post_uri($a['target'], $a['author_did']) || !ap_engagement_cid($a['cid'] ?? null))) return false;
         if (ap_engagement_time($a['created_at'] ?? null) !== $a['at']) return false;
+        if (!in_array($a['origin'] ?? 'owner-reviewed engagement', ['owner-reviewed engagement','autonomous'], true)
+            || (($a['origin'] ?? null) === 'autonomous' && $a['kind'] === 'follow')) return false;
         if ($a['state'] === 'confirmed' && !ap_engagement_cid($a['receipt_cid'] ?? null)) return false;
         $seen[$a['rkey']] = true;
     }
@@ -67,26 +69,72 @@ function ap_engagement_ledger_valid(array $ledger, string $owner): bool
 }
 
 /**
- * Execute exactly one previously reviewed proposal. Caller holds exclusive
+ * Deliberately narrow positive statement grammar for unattended engagement.
+ * Full-string matches only: no free-form clauses, mentions, quotations, links,
+ * emoji, attachments or user supplied instructions. This is not a general
+ * semantic safety classifier; anything outside the grammar remains review-only.
+ */
+function ap_engagement_autonomous_text(mixed $text): bool
+{
+    if (!is_string($text) || strlen($text) > 140 || ap_engagement_topic($text) === null) return false;
+    $topics = '(?:OpenSim|virtual worlds|VRChat|Blender|pixel art|3D modeling|3D modelling|game development|open source|Linux|procedural art|the indie web|indieweb|the fediverse|ActivityPub|webmention|personal websites)';
+    return preg_match('/\A(?:I (?:love|enjoy|am learning|am exploring|am working with) '.$topics.'|I am building (?:a virtual world|a virtual world in OpenSim|a personal website|an open source project)|I am (?:making pixel art|learning Blender|building in OpenSim|writing about the indie web)|I made (?:some pixel art|a virtual world|a Blender model|a personal website)|My (?:OpenSim|Blender|Linux|pixel art|open source) project is (?:coming along|making progress|finished|working well))[.!]?\z/iD', $text) === 1;
+}
+
+function ap_engagement_autonomous_snapshot(array $snapshot): array
+{
+    if (!is_array($snapshot['feed'] ?? null) || count($snapshot['feed']) > 50) {
+        $snapshot['feed'] = [];
+    } else {
+        $snapshot['feed'] = array_values(array_filter($snapshot['feed'], static function ($item) {
+            return is_array($item) && ap_engagement_autonomous_text($item['post']['record']['text'] ?? null);
+        }));
+    }
+    // No automated follows/unfollows. The existing grid job remains the writer.
+    $snapshot['followers'] = [];
+    $snapshot['managed_follows'] = [];
+    return $snapshot;
+}
+
+function ap_engagement_autonomous_proposals(array $config, array $snapshot, array $ledger, int $now): array
+{
+    $owner = $config['did'] ?? null;
+    if (!is_string($owner) || !ap_engagement_ledger_valid($ledger, $owner)) return [];
+    $out = ap_engagement_preview($owner, ap_engagement_autonomous_snapshot($snapshot),
+        ['owner_did'=>$owner,'complete'=>true,'attempts'=>$ledger['attempts']],$now);
+    return array_values(array_filter($out, static fn($p) => in_array($p['kind'], ['like','boost'], true)));
+}
+
+/**
+ * Execute exactly one previously reviewed proposal, or one internally selected
+ * strict-grammar proposal when the root-owned autonomous policy is enabled. Caller holds exclusive
  * ledger lock throughout. Persist reservation before external write. No
  * retries after an uncertain outcome, no deletes and no arbitrary XRPC.
  */
 function ap_engagement_apply_reviewed(
     array $config, array $snapshot, array &$ledger, string $approved,
-    callable $save, callable $recheck, callable $create, callable $read, callable $keygen
+    callable $save, callable $recheck, callable $create, callable $read, callable $keygen,
+    bool $autonomous = false
 ): string {
     $owner = $config['did'] ?? '';
     if (!is_string($owner) || !ap_engagement_did($owner) || ($config['writes_enabled'] ?? null) !== true
-        || !preg_match('/^[a-f0-9]{64}$/D', $approved) || ($config['approved_id'] ?? null) !== $approved
+        || ($config['paused'] ?? null) !== false || !preg_match('/^[a-f0-9]{64}$/D', $approved)
+        || !ap_engagement_ledger_valid($ledger, $owner)) return 'blocked';
+    if ($autonomous) {
+        if (($config['autonomous_enabled'] ?? null) !== true) return 'blocked';
+        $first = ap_engagement_autonomous_proposals($config, $snapshot, $ledger, time())[0] ?? null;
+        if (!is_array($first) || !hash_equals(ap_engagement_proposal_id($owner, $first), $approved)) return 'not_eligible';
+        $snapshot = ap_engagement_autonomous_snapshot($snapshot);
+    } elseif (($config['approved_id'] ?? null) !== $approved
         || !is_int($config['approval_expires_at'] ?? null) || $config['approval_expires_at'] < time()
-        || $config['approval_expires_at'] > time() + 300 || !ap_engagement_ledger_valid($ledger, $owner)) return 'blocked';
+        || $config['approval_expires_at'] > time() + 300) return 'blocked';
     foreach ($ledger['attempts'] as $a) if ($a['state'] !== 'confirmed') return 'uncertain_previous_attempt';
     $history = ['owner_did' => $owner, 'complete' => true, 'attempts' => $ledger['attempts']];
     $proposal = null;
     foreach (ap_engagement_preview($owner, $snapshot, $history, time()) as $p) {
         if (ap_engagement_collection($p['kind']) !== null && hash_equals(ap_engagement_proposal_id($owner, $p), $approved)) $proposal = $p;
     }
-    if ($proposal === null || ($proposal['kind'] === 'follow' && ($config['follow_cutover_verified'] ?? null) !== true)) return 'not_eligible';
+    if ($proposal === null || ($autonomous && !in_array($proposal['kind'], ['like','boost'], true)) || ($proposal['kind'] === 'follow' && ($config['follow_cutover_verified'] ?? null) !== true)) return 'not_eligible';
     // Callback must re-read authoritative viewer/record, moderation and owner
     // binding; no cached proposal may authorize an action.
     if ($recheck($proposal) !== true) return 'recheck_failed';
@@ -96,11 +144,12 @@ function ap_engagement_apply_reviewed(
     foreach (ap_engagement_preview($owner, $snapshot, $history, $at) as $p) {
         if (hash_equals(ap_engagement_proposal_id($owner, $p), $approved)) $still = true;
     }
-    if (!$still || $config['approval_expires_at'] < time()) return 'expired';
+    if (!$still || (!$autonomous && $config['approval_expires_at'] < time())) return 'expired';
     $rkey = $keygen();
     if (!is_string($rkey) || !preg_match('/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/D', $rkey)) return 'blocked';
     foreach ($ledger['attempts'] as $a) if ($a['rkey'] === $rkey) return 'blocked';
-    $attempt = $proposal + ['at' => $at, 'created_at' => gmdate('Y-m-d\TH:i:s\Z', $at), 'rkey' => $rkey, 'state' => 'reserved'];
+    $attempt = $proposal + ['at' => $at, 'created_at' => gmdate('Y-m-d\TH:i:s\Z', $at), 'rkey' => $rkey, 'state' => 'reserved',
+        'origin' => $autonomous ? 'autonomous' : 'owner-reviewed engagement'];
     unset($attempt['status']);
     $ledger['attempts'][] = $attempt;
     $index = count($ledger['attempts']) - 1;
@@ -132,7 +181,7 @@ function ap_engagement_journal(array $ledger, string $owner, int $now): array
         if ($a['state'] !== 'confirmed' || $a['at'] < $now - 30 * 86400 || $a['at'] > $now) continue;
         $out[] = ['kind' => $a['kind'], 'subject_uri' => $a['target'], 'author_did' => $a['author_did'],
             'timestamp_utc' => $a['created_at'], 'record_uri' => 'at://' . $owner . '/' . ap_engagement_collection($a['kind']) . '/' . $a['rkey'],
-            'receipt_cid' => $a['receipt_cid'], 'origin' => 'owner-reviewed engagement'];
+            'receipt_cid' => $a['receipt_cid'], 'origin' => $a['origin'] ?? 'owner-reviewed engagement'];
         if (count($out) >= 60) break;
     }
     return $out;
