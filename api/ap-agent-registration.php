@@ -11,6 +11,20 @@ const AGENT_REG_DOMAIN = "VAAK-AGENT-REGISTRATION-V1\0";
 
 function agent_reg_enabled(): bool { return getenv('VAAK_AGENT_REGISTRATION') === '1'; }
 function agent_reg_require(bool $ok): void { if (!$ok) throw new DomainException('Agent registration request not accepted.'); }
+
+/** Only used after authenticating the envelope; never expose exception text. */
+final class AgentRegistrationClientError extends DomainException {
+    public function __construct(public readonly string $reason) {
+        parent::__construct('Agent registration request not accepted.');
+    }
+}
+function agent_reg_client_error(string $reason): never { throw new AgentRegistrationClientError($reason); }
+function agent_reg_error_response(Throwable $e): array {
+    $code = $e instanceof AgentRegistrationClientError && in_array($e->reason,
+        ['not_invited','invitation_unavailable','registration_closed','username_rejected','image_rejected'],true)
+        ? $e->reason : 'request_rejected';
+    return ['error'=>'Request not accepted.','code'=>$code];
+}
 function agent_reg_json(mixed $v): string {
     return json_encode($v, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 }
@@ -61,6 +75,7 @@ function agent_reg_url(mixed $v): string {
 function agent_reg_png(mixed $input, string $kind): ?string {
     if ($input === null) return null;
     $raw = agent_reg_b64($input, 96000);
+    agent_reg_require($raw!=='');
     $info = @getimagesizefromstring($raw);
     agent_reg_require(is_array($info) && $info[2] === IMAGETYPE_PNG && $info[0] >= 64 && $info[1] >= 64
         && $info[0] <= ($kind === 'avatar' ? 512 : 1024) && $info[1] <= 512
@@ -68,18 +83,37 @@ function agent_reg_png(mixed $input, string $kind): ?string {
     $im = @imagecreatefromstring($raw);
     agent_reg_require($im instanceof GdImage);
     imagepalettetotruecolor($im); imagealphablending($im, false); imagesavealpha($im, true);
-    ob_start();
-    try { $ok = imagepng($im, null, 6); $bytes = ob_get_contents(); }
-    finally { ob_end_clean(); imagedestroy($im); }
-    agent_reg_require($ok && is_string($bytes) && strlen($bytes) <= 128000);
-    return base64_encode($bytes);
+    // Keep the original byte/dimension limits and strip input metadata. A
+    // palette-compressed header can expand when converted to truecolor;
+    // use lossless compression first, then bounded, aspect-preserving resize.
+    try {
+        for ($attempt=0; $attempt<6; $attempt++) {
+            ob_start();
+            try { $ok = imagepng($im, null, 9); $bytes = ob_get_contents(); }
+            finally { ob_end_clean(); }
+            agent_reg_require($ok && is_string($bytes));
+            if (strlen($bytes) <= 128000) return base64_encode($bytes);
+            if ($kind !== 'header' || $attempt === 5) break;
+            $w=imagesx($im); $h=imagesy($im);
+            $nw=(int)floor($w*0.75); $nh=(int)floor($h*0.75);
+            if ($nw<64 || $nh<64) break;
+            $next=imagecreatetruecolor($nw,$nh);
+            agent_reg_require($next instanceof GdImage);
+            try {
+                imagealphablending($next,false); imagesavealpha($next,true);
+                agent_reg_require(imagecopyresampled($next,$im,0,0,0,0,$nw,$nh,$w,$h));
+            } catch (Throwable $e) { imagedestroy($next); throw $e; }
+            imagedestroy($im); $im=$next;
+        }
+        agent_reg_require(false);
+    } finally { imagedestroy($im); }
 }
 function agent_reg_draft(string $raw): array {
     $p = json_decode($raw, true, 12, JSON_THROW_ON_ERROR);
     agent_reg_require(agent_reg_json($p) === $raw);
     agent_reg_fields($p, ['username','display_name','bio','links','avatar_png','header_png','password']);
-    agent_reg_require(is_string($p['username']) && preg_match('/\A[a-z][a-z0-9_]{1,29}\z/D',$p['username']) === 1
-        && ap_auth_username_ok($p['username']));
+    if (!is_string($p['username']) || preg_match('/\A[a-z][a-z0-9_]{1,29}\z/D',$p['username']) !== 1
+        || !ap_auth_username_ok($p['username'])) agent_reg_client_error('username_rejected');
     $name = agent_reg_text($p['display_name'], 100);
     agent_reg_require(trim($name) !== '');
     $bio = agent_reg_text($p['bio'], 1000, true);
@@ -94,8 +128,11 @@ function agent_reg_draft(string $raw): array {
     $credential = $p['password'];
     agent_reg_require(is_string($credential) && strlen($credential) >= 16 && strlen($credential) <= 72
         && !preg_match('/[\x00-\x1f\x7f]/', $credential));
+    try {
+        $avatar=agent_reg_png($p['avatar_png'],'avatar'); $header=agent_reg_png($p['header_png'],'header');
+    } catch (DomainException $e) { agent_reg_client_error('image_rejected'); }
     $draft = ['username'=>$p['username'],'display_name'=>$name,'bio'=>$bio,'links'=>$links,
-        'avatar_png'=>agent_reg_png($p['avatar_png'],'avatar'),'header_png'=>agent_reg_png($p['header_png'],'header')];
+        'avatar_png'=>$avatar,'header_png'=>$header];
     return [$draft, password_hash($credential, PASSWORD_DEFAULT)];
 }
 function agent_reg_schema(PDO $db): void {
@@ -110,12 +147,16 @@ function agent_reg_schema(PDO $db): void {
 function agent_reg_audit(PDO $db, string $fp, string $event, int $now, ?string $digest = null): void {
     $db->prepare('INSERT INTO ap_agent_registration_audit(fingerprint,event,at,digest) VALUES (?,?,?,?)')->execute([$fp,$event,$now,$digest]);
 }
-function agent_reg_row(PDO $db, string $fp, bool $lock = false): array {
+function agent_reg_find_row(PDO $db, string $fp, bool $lock = false): ?array {
     agent_reg_require(preg_match('/\A[a-f0-9]{64}\z/D',$fp) === 1);
     $sql = 'SELECT * FROM ap_agent_registration WHERE fingerprint=?';
     if ($lock && $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') $sql .= ' FOR UPDATE';
     $st = $db->prepare($sql); $st->execute([$fp]); $row = $st->fetch(PDO::FETCH_ASSOC);
-    agent_reg_require(is_array($row)); return $row;
+    return is_array($row) ? $row : null;
+}
+function agent_reg_row(PDO $db, string $fp, bool $lock = false): array {
+    $row=agent_reg_find_row($db,$fp,$lock);
+    agent_reg_require($row!==null); return $row;
 }
 function agent_reg_lock(PDO $db): void {
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') $db->exec('LOCK TABLE ap_agent_registration IN SHARE ROW EXCLUSIVE MODE');
@@ -159,19 +200,34 @@ function agent_reg_enroll(PDO $db, array $guest, int $now): void {
     } catch (Throwable $e) { $db->rollBack(); throw $e; }
 }
 function agent_reg_apply(PDO $db, array $e, int $now): array {
-    $row = agent_reg_row($db,$e['fingerprint']);
+    $row = agent_reg_find_row($db,$e['fingerprint']);
+    if ($row===null) {
+        // Proved possession of this key, not membership in the guest registry.
+        // No lookup of other keys, labels, accounts or guest approval state.
+        if ($e['action']==='status') return ['state'=>'not_invited','digest'=>null,'expires'=>null];
+        agent_reg_client_error('not_invited');
+    }
     agent_reg_require(hash_equals($row['public_key'],$e['key']));
     if ($e['action'] === 'status') return ['state'=>(in_array($row['state'],['invited','pending'],true) && (int)$row['expires'] <= $now ? 'expired' : $row['state']),'digest'=>$row['digest'],'expires'=>(int)$row['expires']];
-    agent_reg_require($row['state'] === 'invited' && (int)$row['expires'] > $now && ap_registration_accepting($db));
+    if ($row['state'] !== 'invited' || (int)$row['expires'] <= $now) agent_reg_client_error('invitation_unavailable');
+    if (!ap_registration_accepting($db)) agent_reg_client_error('registration_closed');
     [$draft,$hash] = agent_reg_draft($e['payload']);
+    // Only a live invite can check a candidate username; do not reveal which
+    // constraint rejected it. A race is still checked at final approval.
+    $st=$db->prepare('SELECT 1 FROM ap_users WHERE username=? OR actor_key=?');
+    $st->execute([$draft['username'],$draft['username']]);
+    if ($st->fetchColumn()) agent_reg_client_error('username_rejected');
+    $st=$db->prepare('SELECT 1 FROM actor_profile WHERE actor_key=?');
+    $st->execute([$draft['username']]);
+    if ($st->fetchColumn()) agent_reg_client_error('username_rejected');
     $json = agent_reg_json($draft); $digest = hash('sha256', $e['fingerprint']."\n".$json);
     $db->beginTransaction();
     try {
         agent_reg_lock($db);
-        agent_reg_require(ap_registration_accepting($db,true));
+        if (!ap_registration_accepting($db,true)) agent_reg_client_error('registration_closed');
         $st=$db->prepare("UPDATE ap_agent_registration SET state='pending',draft=?,digest=?,credential_hash=?,updated=? WHERE fingerprint=? AND public_key=? AND state='invited' AND expires>?");
         $st->execute([$json,$digest,$hash,$now,$e['fingerprint'],$e['key'],$now]);
-        agent_reg_require($st->rowCount() === 1);
+        if ($st->rowCount() !== 1) agent_reg_client_error('invitation_unavailable');
         agent_reg_audit($db,$e['fingerprint'],'submitted',$now,$digest); $db->commit();
         return ['state'=>'pending','digest'=>$digest];
     } catch (Throwable $ex) { $db->rollBack(); throw $ex; }
