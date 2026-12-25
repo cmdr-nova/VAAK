@@ -76,6 +76,36 @@ $add = static function (string $id, array $server, ?string $pem = null, string $
 
 $add('cavage-classic', $base + ['HTTP_SIGNATURE' => cavage($keyId, $classicHeaders, sig_sign($classic, $priv))]);
 
+// Check expectations too, so a matching rejection in both runtimes cannot pass.
+$queryCase = static function (string $id, array $server, ?string $expectedPath) use ($add, &$cases): void {
+    $add($id, $server);
+    $actual = $cases[array_key_last($cases)]['output'];
+    if ($actual['ok'] !== ($expectedPath !== null) || ($actual['path'] ?? null) !== $expectedPath) {
+        throw new RuntimeException("Unexpected signature verdict for {$id}");
+    }
+};
+$query = '?delivery=1&tag=%2f&tag=+&next=https://example.test/a?b';
+$signed = str_replace('post /inbox', 'post /inbox' . $query, $classic);
+$direct = array_merge($base, [
+    'REQUEST_URI' => '/inbox' . $query,
+    'HTTP_SIGNATURE' => cavage($keyId, $classicHeaders, sig_sign($signed, $priv)),
+]);
+$queryCase('query-direct', $direct, '/inbox');
+$queryCase('query-encoding-changed', array_merge($direct, [
+    'REQUEST_URI' => '/inbox' . str_replace('%2f', '%2F', $query),
+    'HTTP_X_ORIGINAL_URI' => '/inbox' . $query,
+]), null);
+$queryCase('query-removed', array_merge($direct, ['REQUEST_URI' => '/inbox']), null);
+$queryCase('query-added', array_merge($direct, [
+    'HTTP_SIGNATURE' => cavage($keyId, $classicHeaders, sig_sign($classic, $priv)),
+]), null);
+$proxyPath = '/users/river/inbox/';
+$proxyBase = str_replace('post /inbox', 'post ' . $proxyPath, $signed);
+$queryCase('query-proxy', $base + [
+    'HTTP_X_ORIGINAL_URL' => 'https://' . $host . $proxyPath . $query,
+    'HTTP_SIGNATURE' => cavage($keyId, $classicHeaders, sig_sign($proxyBase, $priv)),
+], $proxyPath);
+
 $mastodon = "host: {$host}\ndate: {$date}\ncontent-type: {$ct}\ndigest: {$digest}\n(request-target): post /inbox";
 $add('mastodon-port-host', array_merge($base, [
     'HTTP_HOST' => 'mkultra.monster:443',
@@ -147,6 +177,25 @@ $rfc = [
     'REQUEST_URI' => '/api/ap-inbox.php',
 ];
 $add('rfc9421-content-digest', $rfc + ['HTTP_SIGNATURE' => 'sig1=:' . sig_sign($rfcBase, $priv) . ':']);
+$rfcTarget = str_replace('/inbox', '/inbox' . $query, $rfcBase);
+$queryCase('rfc9421-query-target-uri', array_merge($rfc, [
+    'REQUEST_URI' => '/inbox' . $query,
+    'HTTP_SIGNATURE' => 'sig1=:' . sig_sign($rfcTarget, $priv) . ':',
+]), '/inbox');
+foreach ([$query, '', '?'] as $i => $suffix) {
+    $params = str_replace('"@target-uri"', '"@path" "@query" "@request-target"', $paramsRaw);
+    $components = '"@path": /inbox' . "\n" . '"@query": ' . ($suffix === '' ? '?' : $suffix)
+        . "\n" . '"@request-target": /inbox' . $suffix;
+    $message = "\"@method\": POST\n{$components}\n\"content-digest\": {$contentDigest}\n\"@signature-params\": {$params}";
+    $request = array_merge($rfc, [
+        'REQUEST_URI' => '/inbox' . $suffix,
+        'HTTP_SIGNATURE_INPUT' => 'sig1=' . $params,
+        'HTTP_SIGNATURE' => 'sig1=:' . sig_sign($message, $priv) . ':',
+    ]);
+    $queryCase("rfc9421-query-components-{$i}", $request, '/inbox');
+    $request['REQUEST_URI'] .= ($suffix === '' ? '?' : '&') . 'changed';
+    $queryCase("rfc9421-query-changed-{$i}", $request, null);
+}
 $add('rfc9421-wrong-key', $rfc + ['HTTP_SIGNATURE' => 'sig1=:' . sig_sign($rfcBase, $otherPriv) . ':']);
 $add('rfc9421-label-missing', $rfc + ['HTTP_SIGNATURE' => 'sig2=:' . sig_sign($rfcBase, $priv) . ':']);
 $oldParams = '("@method" "@target-uri" "content-digest");created=' . $stale . ';keyid="' . $keyId . '"';

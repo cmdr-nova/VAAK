@@ -2,6 +2,8 @@
 declare(strict_types=1);
 /** Declaration-only actual controller/helpers, SQLite, owned public XRPC replies; no live session/network. */
 ob_start();require __DIR__.'/migration-card-reference-capture.php';$corpus=json_decode((string)ob_get_clean(),true,512,JSON_THROW_ON_ERROR);
+require_once __DIR__ . '/bsky-handle-fixture.php';
+fixture_bsky_handle('alice.bsky.test', 'did:plc:fixture');
 define('AP_BSKY_PUBLIC_API','https://public.api.bsky.app');define('AP_BSKY_POST_TEXT_MAX',4000);
 function ap_bsky_xrpc(string $base,string $nsid,string $method,array $query=[],mixed $body=null,?string $bearer=null,int $timeout=8):array{
  $GLOBALS['thread_calls'][]=compact('base','nsid','method','query','bearer','timeout');
@@ -320,15 +322,15 @@ thread_check(!admin_direct_status_allowed($nestedLocal,1),'nested local note sti
 $nestedFedi=$nestedLocal;$nestedFedi['quote']=['quoted_status'=>['uri'=>'https://remote.test/users/alice/statuses/99','visibility'=>'public','source'=>'bluesky']];
 thread_check(!admin_direct_status_allowed($nestedFedi,1),'nested fediverse quote still needs a stored row');
 thread_check($outboxBefore===(int)ap_db()->query('SELECT COUNT(*) FROM outbox_notes')->fetchColumn(),'opening bluesky quotes does not write the outbox');
-// Notification Open links name the post by handle URL; the notification row
-// carries its at:// URI, so a cold open needs no handle lookup.
+// A historical notification is not evidence of current handle ownership.
 ap_db()->exec('CREATE TABLE IF NOT EXISTS mentions (id INTEGER PRIMARY KEY, owner_user_id INTEGER, activity_id TEXT, object_id TEXT)');
 foreach(['owner_user_id INTEGER','activity_id TEXT','object_id TEXT'] as $col){try{ap_db()->exec('ALTER TABLE mentions ADD COLUMN '.$col);}catch(Throwable $e){}}
 $handleUrl='https://bsky.app/profile/not-cached.example/post/focus';
 ap_db()->prepare('INSERT INTO mentions (owner_user_id, activity_id, object_id) VALUES (?,?,?)')->execute([admin_owner_user_id(),$focus['uri'],$handleUrl]);
 $before=count($GLOBALS['thread_calls']);
-thread_check(admin_bsky_thread_target_uri($handleUrl)===$focus['uri'],'notification row resolves handle URL');
-thread_check(count(array_filter(array_slice($GLOBALS['thread_calls'],$before),static fn($c)=>$c['nsid']==='com.atproto.identity.resolveHandle'))===0,'no handle lookup for a notified post');
+thread_check(admin_bsky_thread_target_uri($handleUrl,false)===null,'old notification cannot bind a reassigned handle');
+thread_check(count($GLOBALS['thread_calls'])===$before,'cache-only notification stays offline');
+thread_check(admin_bsky_thread_target_uri($handleUrl)===null,'unknown handle requires current evidence');
 thread_check(admin_bsky_thread_target_uri('https://bsky.app/profile/not-cached.example/post/other')===null,'notification row never answers for another rkey');
 ap_db()->exec('DELETE FROM mentions');
 echo "bsky-thread-fragment-smoke PASS $checks actual helper/controller checks; declaration fixture only\n";

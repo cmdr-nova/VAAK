@@ -19,7 +19,7 @@ function ap_db_last_insert_id(string $table): string { return ap_db()->lastInser
 function ap_masto_bookmark_add(string $status, ?string $object, int $owner): void { ap_db()->prepare('INSERT OR IGNORE INTO masto_bookmarks(owner_user_id,status_id,object_id,created_at) VALUES(?,?,?,?)')->execute([$owner,$status,$object,ap_db_now()]); }
 function verify(bool $condition, string $case): void { if (!$condition) throw new RuntimeException($case); $GLOBALS['checks']++; }
 $GLOBALS['checks'] = 0;
-reference_load(dirname(__DIR__) . '/ap-bookmark-folders.php', ['vaak_bookmark_folder_fedi_match_sql','vaak_bookmark_folder_saved_keys','vaak_bookmark_folders_ensure_schema','vaak_bookmark_folders_list','vaak_bookmark_folder_create','vaak_bookmark_folder_delete','vaak_bookmark_folder_add_status','vaak_bookmark_folder_remove_status','vaak_bookmark_folders_on_unbookmark']);
+reference_load(dirname(__DIR__) . '/ap-bookmark-folders.php', ['vaak_bookmark_folder_fedi_match_sql','vaak_bookmark_folder_saved_keys','vaak_bookmark_folders_ensure_schema','vaak_bookmark_folders_list','vaak_bookmark_folder_create','vaak_bookmark_folder_delete','vaak_bookmark_folder_add_status','vaak_bookmark_folder_remove_status','vaak_bookmark_folders_on_unbookmark','vaak_bookmark_folders_for_status']);
 verify(!vaak_bookmark_folder_create(0,'test')['ok'], 'missing owner rejected');
 verify(!vaak_bookmark_folder_create(1,' ')['ok'], 'empty title rejected');
 verify(!vaak_bookmark_folder_create(1,str_repeat('é',81))['ok'], 'Unicode title limit');
@@ -46,4 +46,22 @@ verify(vaak_bookmark_folder_delete($a['id'],1)['ok'] && ap_db()->query('SELECT C
 verify(ap_db()->query('SELECT COUNT(*) FROM masto_bookmarks WHERE owner_user_id=1')->fetchColumn() === 2, 'folder delete retains flat bookmarks');
 for ($i=0;$i<39;$i++) verify(vaak_bookmark_folder_create(1,'folder'.$i)['ok'], 'folder creation below cap');
 verify(!vaak_bookmark_folder_create(1,'overflow')['ok'], '40 folder cap');
+// The live picker reads memberships by owner even when two accounts save
+// the same local RSS or Bluesky identity. Folder removal keeps flat saves.
+reference_load(dirname(__DIR__) . '/ap-rss.php', ['ap_rss_local_status_id','ap_rss_parse_local_status_id']);
+$rss = ap_rss_local_status_id(37);
+verify($rss === 'rss:37' && ap_rss_parse_local_status_id($rss) === 37, 'local RSS identity');
+foreach ([$rss, 'at://did:plc:fixture/app.bsky.feed.post/abc'] as $key) {
+    foreach ([1 => $second['id'], 2 => $b['id']] as $owner => $folder) {
+        verify(vaak_bookmark_folder_add_status($folder, $key, $owner, $key)['ok'], 'save to own folder');
+        verify(vaak_bookmark_folders_for_status($key, $owner) === [$folder], 'owner picker membership');
+    }
+    verify(vaak_bookmark_folders_for_status($key, 0) === [], 'guest has no folder memberships');
+    verify(vaak_bookmark_folder_remove_status($second['id'], $key, 1)['ok'], 'remove membership');
+    verify(vaak_bookmark_folders_for_status($key, 1) === [], 'picker reflects removal');
+    verify(vaak_bookmark_folders_for_status($key, 2) === [$b['id']], 'other owner retains membership');
+    $saved = ap_db()->prepare('SELECT object_id FROM masto_bookmarks WHERE owner_user_id = 1 AND status_id = ?');
+    $saved->execute([$key]);
+    verify($saved->fetchColumn() === $key, 'flat bookmark retains original object identity');
+}
 echo 'migration-folder-reference: PASS (' . $GLOBALS['checks'] . " checks; actual PHP folder SQL effects in disposable SQLite)\n";

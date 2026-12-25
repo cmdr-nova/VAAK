@@ -158,7 +158,7 @@ pub async fn enqueue_from_pg(cfg: &Config, limit: usize) -> Result<WarmOnceRepor
             "SELECT owner_user_id, actor_ref FROM bsky_actor_refresh_queue
              WHERE status = 'pending'
                AND next_attempt_at <= $1
-               AND actor_ref NOT LIKE '__vaak_%'
+               AND NOT (actor_ref ^@ '__vaak_')
              ORDER BY queued_at
              LIMIT $2",
             &[&now, &limit],

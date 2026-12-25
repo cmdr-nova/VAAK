@@ -107,6 +107,11 @@ assemble() {
   [[ ! -e "${output}/api/bin/library-client-smoke.php" ]] || { echo "release leaked replay tooling" >&2; return 1; }
   [[ -f "${output}/api/bin/home-timeline-warm.php" ]] || { echo "missing production CLI" >&2; return 1; }
   [[ -f "${output}/vaak/index.php" ]] || { echo "missing vaak front controller" >&2; return 1; }
+  # agents.mkultra.monster advertises the separate VAAK registration endpoint.
+  # Keep both the signed gateway and its owner review center in the release.
+  for name in agent-registration.php ap-agent-registration.php agent-registration-center.php ap-agent-registration-center.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing agent registration file ${name}" >&2; return 1; }
+  done
   # Activation rsync --delete removes anything absent from the release.
   for name in vaak/sw.js vaak/manifest.webmanifest api/fediverse-comments.php api/fediverse-trends.php api/eternal-sightings.php; do
     [[ -f "${output}/${name}" ]] || { echo "missing public file ${name}" >&2; return 1; }

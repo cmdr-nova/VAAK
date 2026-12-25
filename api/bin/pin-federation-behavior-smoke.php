@@ -3,7 +3,7 @@
 declare(strict_types=1);
 // Actual storage/collection/queue producer functions; in-memory owned PDO and captured transport only.
 $source=file_get_contents(dirname(__DIR__).'/ap-db.php');
-foreach(['ap_masto_status_is_pinned','ap_masto_pinned_statuses','ap_masto_featured_note_ids','ap_masto_pin_is_federatable','ap_masto_pin_federate','ap_masto_status_pin','ap_masto_status_unpin'] as $name){
+foreach(['ap_outbox_prefix_pattern','ap_masto_status_is_pinned','ap_masto_pinned_statuses','ap_masto_featured_note_ids','ap_masto_pin_is_federatable','ap_masto_pin_federate','ap_masto_status_pin','ap_masto_status_unpin'] as $name){
  if(!preg_match('/^function '.preg_quote($name,'/').'\([^\n]*\).*?^\}/ms',$source,$m))throw new RuntimeException('missing '.$name);
  eval($m[0]);
 }

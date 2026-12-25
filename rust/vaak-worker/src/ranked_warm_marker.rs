@@ -520,7 +520,7 @@ const OWN_OUTBOX_SQL: &str = "SELECT COUNT(*)::bigint,
      FROM (
         SELECT id, published, content
         FROM outbox_notes
-        WHERE id LIKE $1
+        WHERE id ^@ $1
         ORDER BY published DESC
         LIMIT 40
      ) own";
@@ -953,7 +953,7 @@ pub async fn load_view_marker(
         return Ok(finish_marker(view, parts));
     }
     let slashed = format!("{actor}/");
-    let like = format!("{actor}/notes/%");
+    let note_prefix = format!("{actor}/notes/");
     let cutoff =
         (chrono::Utc::now() - chrono::Duration::seconds(HOME_FLOOR_FRESH_SECS)).to_rfc3339();
     let fresh_limit = HOME_FLOOR_MIN_FRESH as i64;
@@ -968,7 +968,7 @@ pub async fn load_view_marker(
     let follow_event_id: i64 = events.get(0);
     let fresh_actors: i64 = events.get(1);
     let own = db
-        .query_one(OWN_OUTBOX_SQL, &[&like])
+        .query_one(OWN_OUTBOX_SQL, &[&note_prefix])
         .await
         .context("ranked-warm marker own notes")?;
     let bsky_cutoff = head_window_cutoff_label(chrono::Utc::now().timestamp());
@@ -1319,7 +1319,7 @@ mod tests {
         assert!(FOLLOW_EVENTS_SQL.contains("actor_id IN (f.actor_id, f.actor_id || '/')"));
         assert!(FOLLOW_EVENTS_SQL.contains("ORDER BY created_at DESC, id DESC"));
         assert!(FOLLOW_EVENTS_SQL.contains("LIMIT 1"));
-        assert!(OWN_OUTBOX_SQL.contains("WHERE id LIKE $1"));
+        assert!(OWN_OUTBOX_SQL.contains("WHERE id ^@ $1"));
         assert!(OWN_OUTBOX_SQL.contains("ORDER BY published DESC"));
         assert!(OWN_OUTBOX_SQL.contains("LIMIT 40"));
         assert!(BSKY_WINDOW_SQL.contains("author_did = g.target_did"));

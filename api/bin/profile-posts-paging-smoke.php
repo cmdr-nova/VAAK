@@ -8,6 +8,7 @@ require_once __DIR__ . '/admin-shell-source.php';
  * No Postgres, Redis, or worker.
  */
 require_once __DIR__ . '/migration-reference-functions.php';
+require_once __DIR__ . '/classic-profile-page-reference.php';
 
 $root = dirname(__DIR__, 2);
 $failures = [];
@@ -39,6 +40,7 @@ function ap_db_driver(PDO $db): string
 function ap_db_owner_user_id_for_actor(string $actorKey): int
 {
     return match (strtolower($actorKey)) {
+        'a_b' => 6,
         'pinwalk' => 7,
         'guestflux' => 9,
         default => 0,
@@ -46,12 +48,14 @@ function ap_db_owner_user_id_for_actor(string $actorKey): int
 }
 
 reference_load($root . '/api/ap-db.php', [
+    'ap_outbox_prefix_pattern',
+    'ap_outbox_list',
+    'ap_outbox_list_page',
+    'ap_outbox_count_all_for_actor',
+    'ap_outbox_shared_count',
     'ap_outbox_note_is_reply',
     'ap_outbox_note_on_public_profile',
     'ap_outbox_profile_reply_predicate',
-    'ap_outbox_posts_list_page',
-    'ap_outbox_replies_list_page',
-    'ap_outbox_media_list_page',
     'ap_outbox_media_count',
     'ap_outbox_replies_count',
     'ap_outbox_self_replies_count',
@@ -70,6 +74,7 @@ reference_load($root . '/api/ap-db.php', [
     'ap_blog_tags_decode',
     'ap_blog_posts_list',
     'ap_blog_posts_count',
+    'ap_masto_statuses_recent',
     'ap_masto_pinned_statuses',
     'ap_masto_reblog_rows_for_html_profile',
     'ap_masto_reblog_count_for_html_profile',
@@ -85,11 +90,11 @@ reference_load($root . '/api/ap-featured.php', [
 
 $postsPredicate = ap_outbox_profile_reply_predicate(false);
 $repliesPredicate = ap_outbox_profile_reply_predicate(true);
-$check($postsPredicate === "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%'))", 'posts predicate keeps NULL and blank in_reply_to plus self-replies');
+$check($postsPredicate === "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%') ESCAPE '!')", 'posts predicate keeps NULL and blank in_reply_to plus self-replies');
 $check($repliesPredicate === "TRIM(COALESCE(in_reply_to, '')) <> ''", 'replies predicate is the public reply count rule');
 
 $php = (string) file_get_contents($root . '/api/ap-db.php');
-$check(str_contains($php, "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public' AND " . $repliesPredicate), 'reply count uses the replies page predicate');
+$check(str_contains($php, "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') = 'public' AND " . $repliesPredicate), 'reply count uses the replies page predicate');
 $check(!str_contains($php, 'btrim(in_reply_to)'), 'profile paging does not use a separate btrim rule');
 
 $rustSource = (string) file_get_contents($root . '/rust/vaak-worker/src/profile_source.rs');
@@ -102,7 +107,7 @@ $rustConst = static function (string $source, string $name): string {
 };
 $check(str_replace('$1', '?', $rustConst($rustSource, 'PROFILE_POSTS_REPLY_SQL')) === $postsPredicate, 'Rust posts page uses the PHP posts predicate');
 $check(str_contains($rustHtml, "AND " . str_replace('?', '$1', $postsPredicate)), 'Rust profile HTML posts query uses the shared posts predicate');
-$check(str_contains($php, "AND " . $postsPredicate), 'PHP in-app posts page uses the shared posts predicate');
+$check(str_contains($php, "ap_outbox_profile_reply_predicate(\$tab === 'replies')"), 'PHP in-app posts page uses the shared posts predicate');
 $check($rustConst($rustSource, 'PROFILE_REPLIES_REPLY_SQL') === $repliesPredicate, 'Rust replies page uses the PHP replies predicate');
 $check(str_contains($rustSource, 'PROFILE_POSTS_REPLY_SQL') && str_contains($rustSource, 'PROFILE_REPLIES_REPLY_SQL'), 'Rust profile source selects with the shared predicates');
 $check(str_contains($rustHtml, 'PROFILE_POSTS_REPLY_SQL') && str_contains($rustHtml, 'PROFILE_REPLIES_REPLY_SQL'), 'Rust profile HTML selects with the shared predicates');
@@ -140,6 +145,27 @@ $GLOBALS['db']->exec('CREATE TABLE outbox_notes (
     published TEXT
 )');
 $insert = $GLOBALS['db']->prepare('INSERT INTO outbox_notes (id, content, in_reply_to, visibility, raw_create_json, published) VALUES (?, ?, ?, ?, ?, ?)');
+
+// An underscore in a local key is literal even for the private owner outbox.
+$ownerBase = 'https://mkultra.monster/users/a_b/notes/';
+$otherBase = 'https://mkultra.monster/users/axb/notes/';
+foreach ([$ownerBase, $otherBase] as $base) {
+    $insert->execute([$base . 'post', 'post', null, 'public', '{"attachment":[]}', $stamp(1)]);
+    $insert->execute([$base . 'reply', 'reply', $otherBase . 'post', 'public', '{}', $stamp(2)]);
+    $insert->execute([$base . 'private', 'private', null, 'private', '{}', $stamp(3)]);
+}
+$owned = [$ownerBase . 'private', $ownerBase . 'reply', $ownerBase . 'post'];
+$check(array_column(ap_outbox_list(20, 'a_b'), 'id') === $owned, 'owner list excludes lookalike private notes');
+$check(array_column(ap_outbox_list_page(20, 0, 'a_b'), 'id') === $owned, 'owner page excludes lookalike private notes');
+$check(ap_outbox_count_all_for_actor('a_b') === 3 && ap_outbox_count_for_actor('a_b') === 2, 'literal owner counts');
+$check(ap_outbox_replies_count('a_b') === 1 && ap_outbox_self_replies_count('a_b') === 0, 'lookalike is not a self reply');
+$check(ap_outbox_media_count('a_b') === 1, 'literal media count');
+$check(ap_outbox_shared_count('a_b') === 2 && array_column(ap_outbox_shared_list_page('a_b'), 'id') === array_slice($owned, 1), 'literal shared feed');
+foreach (['posts' => 'post', 'media' => 'post', 'replies' => 'reply'] as $tab => $suffix) {
+    $literalPage = ap_local_profile_tab_page('a_b', '', $tab, 1, 0);
+    $check(!$literalPage['has_more'] && array_column($literalPage['items'], 'id') === [$ownerBase . $suffix], 'literal actor page ' . $tab);
+}
+$GLOBALS['db']->exec('DELETE FROM outbox_notes');
 
 $posts = [];
 $replies = [];
@@ -235,15 +261,15 @@ $check($seenPosts[0] === $prefix . 'post-0', 'older posts still load when newer 
 
 $listed = array_map(
     static fn(array $row): string => (string) $row['id'],
-    ap_outbox_posts_list_page($actor, $pageSize, $pageSize)
+    classic_profile_page_reference('posts', $actor, $pageSize, $pageSize)
 );
 $check($listed === array_slice($expectedPosts, $pageSize, $pageSize), 'posts list offset skips replies instead of notes');
 $listedReplies = array_map(
     static fn(array $row): string => (string) $row['id'],
-    ap_outbox_replies_list_page($actor, $pageSize, 0)
+    classic_profile_page_reference('replies', $actor, $pageSize, 0)
 );
 $check($listedReplies === array_slice($expectedReplies, 0, $pageSize), 'replies list offset starts at the newest real replies');
-$check(ap_outbox_posts_list_page('', 3, 0) === [] && ap_outbox_replies_list_page(' ', 3, 0) === [], 'blank actor pages are empty');
+$check(classic_profile_page_reference('posts', '', 3, 0) === [] && classic_profile_page_reference('replies', ' ', 3, 0) === [], 'blank actor pages are empty');
 
 $head = 'posthead';
 $headPrefix = 'https://mkultra.monster/users/' . $head . '/notes/';
@@ -279,7 +305,7 @@ $check($headFirstIds !== array_slice($headPosts, $headPageSize, $headPageSize), 
 $check($headFirst['has_more'] === true && $headFirst['next_offset'] === $headPageSize, 'first page cursor is the next post, not the page start');
 $headListed = array_map(
     static fn(array $row): string => (string) $row['id'],
-    ap_outbox_posts_list_page($head, $headPageSize, 0)
+    classic_profile_page_reference('posts', $head, $headPageSize, 0)
 );
 $check($headListed === $headFirstIds, 'posts list offset 0 is the same first page');
 $headSeen = $walk('posts', $headPageSize, $head);
@@ -328,7 +354,7 @@ $check(count($threadReplies) === 4 && in_array($threadPrefix . 'part-2', $thread
 $check(ap_outbox_self_replies_count($thread) === 2, 'self-reply count is the two public continuations');
 $check(ap_profile_tab_total($thread, 'posts') === 3, 'Posts total counts the root and both continuations');
 $check(ap_profile_tab_total($thread, 'replies') === 4, 'Replies total is unchanged');
-$check(array_map(static fn(array $row): string => (string) $row['id'], ap_outbox_posts_list_page($thread, 12, 0)) === [$threadPrefix . 'root'], 'the /users/ HTML Posts list stays top-level only');
+$check(array_map(static fn(array $row): string => (string) $row['id'], classic_profile_page_reference('posts', $thread, 12, 0)) === [$threadPrefix . 'root'], 'the /users/ HTML Posts list stays top-level only');
 
 $actorKeyMissing = false;
 try {
@@ -399,7 +425,7 @@ $mediaFirst = ap_local_profile_tab_page($mediaActor, 'https://mkultra.monster/us
 $mediaFirstIds = array_map(static fn(array $row): string => (string) $row['id'], $mediaFirst['items']);
 $mediaListed = array_map(
     static fn(array $row): string => (string) $row['id'],
-    ap_outbox_media_list_page($mediaActor, $mediaPageSize, 0)
+    classic_profile_page_reference('media', $mediaActor, $mediaPageSize, 0)
 );
 $check($mediaFirstIds === array_slice($mediaExpected, 0, $mediaPageSize), 'media first page starts at the newest public attachment');
 $check($mediaFirstIds === $mediaListed, 'classic media list matches the in-app media page');
@@ -412,7 +438,7 @@ $mediaClassic = [];
 while ($mediaOffset < 20) {
     $pageIds = array_map(
         static fn(array $row): string => (string) $row['id'],
-        ap_outbox_media_list_page($mediaActor, $mediaPageSize, $mediaOffset)
+        classic_profile_page_reference('media', $mediaActor, $mediaPageSize, $mediaOffset)
     );
     foreach ($pageIds as $pageId) {
         $check(!in_array($pageId, $mediaClassic, true), 'classic media page does not repeat ' . $pageId);
@@ -426,7 +452,7 @@ while ($mediaOffset < 20) {
 $check($mediaSeen === $mediaExpected, 'walking media returns every public attachment once, newest first');
 $check($mediaClassic === $mediaExpected, 'walking the classic media list returns the same attachments');
 $check(ap_outbox_media_count($mediaActor) === count($mediaExpected), 'media count matches the walked public attachments');
-$check(substr_count($php, "COALESCE(visibility, \\'public\\') = \\'public\\' AND raw_create_json LIKE \\'%\"attachment\"%\\'") === 2, 'media count and list share the public attachment predicate');
+$check(substr_count(stripslashes($php), "raw_create_json LIKE '%\"attachment\"%'") >= 2, 'media count and list share the attachment predicate');
 $admin = vaak_admin_shell_source($root . '/api/ap-admin.php');
 $headerRust = (string) file_get_contents($root . '/rust/vaak-worker/src/profile_header.rs');
 $check(str_contains($headerRust, 'vaak:profile:media-count:v2:') && !str_contains($headerRust, 'media-count:v1:'), 'Rust media count uses the public v2 cache key');
@@ -525,9 +551,17 @@ $check(str_contains($php, 'SELECT DISTINCT ON (object_id)'), 'in-app boosts coll
 $check(str_contains($admin, '$profileOffset = max(0, (int) ($_GET[\'offset\'] ?? 0));'), 'profile scroll starts at offset 0 when the request omits it');
 
 $GLOBALS['db']->exec('CREATE TABLE masto_pins (status_local_id INTEGER, owner_user_id INTEGER, pinned_at TEXT)');
-$GLOBALS['db']->exec('CREATE TABLE masto_statuses (local_id INTEGER PRIMARY KEY, note_id TEXT, content TEXT)');
+$GLOBALS['db']->exec('CREATE TABLE masto_statuses (local_id INTEGER PRIMARY KEY, note_id TEXT, content TEXT, published TEXT)');
 $pinInsert = $GLOBALS['db']->prepare('INSERT INTO masto_pins (status_local_id, owner_user_id, pinned_at) VALUES (?, 7, ?)');
 $statusInsert = $GLOBALS['db']->prepare('INSERT INTO masto_statuses (local_id, note_id, content) VALUES (?, ?, ?)');
+foreach ([-2 => $ownerBase, -1 => $otherBase] as $id => $base) {
+    $statusInsert->execute([$id, $base . 'post', 'literal actor']);
+    $GLOBALS['db']->prepare('INSERT INTO masto_pins VALUES (?, 6, ?)')->execute([$id, $stamp(1)]);
+}
+$check(array_column(ap_masto_pinned_statuses(5, 'a_b'), 'note_id') === [$ownerBase . 'post'], 'literal pin owner');
+$check(array_column(ap_masto_statuses_recent(10, null, null, 'a_b'), 'note_id') === [$ownerBase . 'post'], 'literal Mastodon account owner');
+$GLOBALS['db']->exec('DELETE FROM masto_pins WHERE owner_user_id = 6');
+$GLOBALS['db']->exec('DELETE FROM masto_statuses WHERE local_id < 0');
 $pinExpected = [];
 for ($i = 0; $i < 7; $i++) {
     $note = 'https://mkultra.monster/users/pinwalk/notes/pin-' . $i;
@@ -700,7 +734,7 @@ $classicSeen = [];
 $classicPageNo = 1;
 while ($classicPageNo < 20) {
     $window = min(5000, max($classicPage, $classicPageNo * $classicPage));
-    $rows = ap_outbox_posts_list_page($classicActor, $window, 0);
+    $rows = classic_profile_page_reference('posts', $classicActor, $window, 0);
     $slice = array_slice($rows, ($classicPageNo - 1) * $classicPage, $classicPage);
     $ids = array_map(static fn(array $row): string => (string) $row['id'], $slice);
     foreach ($ids as $id) {
@@ -718,7 +752,7 @@ $check($classicPageNo > 5, 'public HTML posts walk uses more than five pages');
 $classicReplies = [];
 $classicReplyOffset = 0;
 while (count($classicReplies) < 20) {
-    $rows = ap_outbox_replies_list_page($guest, 2, $classicReplyOffset);
+    $rows = classic_profile_page_reference('replies', $guest, 2, $classicReplyOffset);
     if ($rows === []) {
         break;
     }
@@ -731,7 +765,7 @@ $check($classicReplies === $guestReplies, 'public HTML replies walk matches the 
 $classicMedia = [];
 $classicMediaOffset = 0;
 while (count($classicMedia) < 20) {
-    $rows = ap_outbox_media_list_page($guest, 2, $classicMediaOffset);
+    $rows = classic_profile_page_reference('media', $guest, 2, $classicMediaOffset);
     if ($rows === []) {
         break;
     }

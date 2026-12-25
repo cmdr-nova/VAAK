@@ -115,12 +115,12 @@ async fn memories(cfg: &crate::config::Config, owner: i64, today: NaiveDate, tz:
             "SELECT o.id, o.published, o.content, COALESCE(o.in_reply_to,''), COALESCE(o.visibility,'public')
                FROM outbox_notes o
                JOIN unnest($3::text[], $4::text[]) AS r(lo, hi) ON o.published >= r.lo AND o.published < r.hi
-              WHERE (o.id LIKE $1 OR o.id LIKE $2)
+              WHERE (o.id ^@ $1 OR o.id ^@ $2)
                 AND COALESCE(o.kind,'compose') <> 'blog'
                 AND COALESCE(o.visibility,'public') <> 'direct'
               ORDER BY o.published DESC
               LIMIT 60",
-            &[&format!("{actor}/notes/%"), &format!("{actor}/statuses/%"), &lo, &hi],
+            &[&format!("{actor}/notes/"), &format!("{actor}/statuses/"), &lo, &hi],
         )
         .await?;
     let out: Vec<Memory> = rows

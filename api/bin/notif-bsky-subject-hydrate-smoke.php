@@ -26,6 +26,9 @@ $GLOBALS['pdo']->exec('CREATE TABLE bsky_posts (bsky_uri TEXT PRIMARY KEY, autho
 
 $GLOBALS['xrpc'] = [];
 $GLOBALS['imported'] = [];
+require_once __DIR__ . '/bsky-handle-fixture.php';
+fixture_bsky_handle('me.test', 'did:plc:me');
+fixture_bsky_handle('bob.test', 'did:plc:bob');
 $self = 'did:plc:me';
 $GLOBALS['remote'] = [
     'at://did:plc:me/app.bsky.feed.post/ownreply' => ['uri' => 'at://did:plc:me/app.bsky.feed.post/ownreply', 'author' => ['did' => $self, 'handle' => 'me.test'], 'record' => ['text' => 'my appview reply']],
@@ -72,6 +75,7 @@ function ap_bsky_actor_profile_url(string $h): string { return 'https://bsky.app
 reference_load($api . '/ap-bsky.php', [
     'ap_bsky_session_did',
     'ap_bsky_notification_subjects_warm',
+    'ap_bsky_at_uri_from_https',
     'ap_bsky_cached_at_uri_for_web_url',
 ]);
 reference_load($api . '/ap-masto-entities.php', ['ap_masto_notif_bsky_subject_enrich', 'ap_masto_bsky_media_attachments', 'ap_masto_bsky_trend_status']);

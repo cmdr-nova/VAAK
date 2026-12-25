@@ -288,7 +288,8 @@ function ap_fail(string $message, int $code): void
         throw new ApInboxSpoolReject($message, $code);
     }
     $detail = (string) ($GLOBALS['ap_inbox_reject_detail'] ?? '');
-    $uri = (string) ($_SERVER['REQUEST_URI'] ?? '');
+    // Query values belong in the signature base, not the rejection journal.
+    $uri = explode('?', (string) ($_SERVER['REQUEST_URI'] ?? ''), 2)[0];
     $host = (string) ($_SERVER['HTTP_HOST'] ?? ap_header('Host'));
     $ua = ap_header('User-Agent');
     $safe = static function (string $value, int $max = 80): string {
@@ -528,6 +529,35 @@ function ap_parse_signature(string $hdr): ?array
 }
 
 /**
+ * Claude: mirror request_query in inbox_sig_shadow.rs. Bind one raw query to
+ * every signed target, never to actor lookup, verdict paths or spool routing.
+ * Only recover a missing query from proxy metadata after a script rewrite.
+ */
+function ap_inbox_request_query(): string
+{
+    $uri = (string) ($_SERVER['REQUEST_URI'] ?? '');
+    $path = (string) parse_url($uri, PHP_URL_PATH);
+    $query = parse_url($uri, PHP_URL_QUERY);
+    if (is_string($query)) {
+        return '?' . $query;
+    }
+    if ($path !== '' && !str_contains($path, '.php')) {
+        return '';
+    }
+    foreach (['AP_ORIGINAL_PATH', 'HTTP_X_ORIGINAL_URI', 'HTTP_X_ORIGINAL_URL', 'HTTP_X_FORWARDED_URI', 'HTTP_X_REWRITE_URL', 'REDIRECT_URI'] as $key) {
+        $original = $key === 'AP_ORIGINAL_PATH' ? getenv($key) : ($_SERVER[$key] ?? '');
+        if (!is_string($original) || $original === '') {
+            continue;
+        }
+        $query = parse_url($original, PHP_URL_QUERY);
+        if (is_string($query)) {
+            return '?' . $query;
+        }
+    }
+    return '';
+}
+
+/**
  * Candidate URL paths for (request-target). Caddy rewrites both /inbox and
  * /users/cmdr_nova/inbox → /api/ap-inbox.php, so we cannot trust REQUEST_URI alone.
  * Mastodon Follows usually hit the actor inbox; shared-inbox Creates hit /inbox.
@@ -542,12 +572,7 @@ function ap_request_target_path_candidates(): array
         if ($p === '' || !str_starts_with($p, '/')) {
             return;
         }
-        $query = '';
-        $qpos = strpos($p, '?');
-        if ($qpos !== false) {
-            $query = substr($p, $qpos);
-            $p = substr($p, 0, $qpos);
-        }
+        $p = substr($p, 0, strcspn($p, '?#'));
         // Ignore rewritten PHP script path
         if ($p === '' || str_contains($p, '.php')) {
             return;
@@ -562,12 +587,6 @@ function ap_request_target_path_candidates(): array
             }
             if (!in_array($variant, $paths, true)) {
                 $paths[] = $variant;
-            }
-            if ($query !== '') {
-                $withQuery = $variant . $query;
-                if (!in_array($withQuery, $paths, true)) {
-                    $paths[] = $withQuery;
-                }
             }
         }
     };
@@ -613,6 +632,9 @@ function ap_request_target_path_candidates(): array
 }
 
 /**
+ * Claude migration note: Rust can forward deliveries here. Keep path-aware
+ * verification for both shared and per-user inboxes behind proxy rewrites.
+ *
  * @param array{host?:string,created?:?string,expires?:?string,header_overrides?:array<string,string>} $sigParams
  */
 function ap_signing_string_for_path(string $headersList, string $requestPath, array $sigParams = []): ?string
@@ -645,12 +667,6 @@ function ap_signing_string_for_path(string $headersList, string $requestPath, ar
         $parts[] = $h . ': ' . $val;
     }
     return implode("\n", $parts);
-}
-
-/** @deprecated use ap_verify_http_signature */
-function ap_signing_string(string $headersList, string $body): ?string
-{
-    return ap_signing_string_for_path($headersList, '/inbox');
 }
 
 /**
@@ -712,17 +728,19 @@ function ap_verify_http_signature(string $headersList, string $body, string $sig
     $hosts = ap_inbox_host_candidates();
     $contentType = ap_header('Content-Type');
     $strippedType = trim((string) (preg_replace('/\s*;\s*charset\s*=\s*[^;]+/i', '', $contentType) ?? $contentType));
+    $query = ap_inbox_request_query();
     foreach (ap_request_target_path_candidates() as $path) {
+        $requestTarget = $path . $query;
         foreach ($hosts as $host) {
             $params = $sigParams;
             $params['host'] = $host;
-            $signingString = ap_signing_string_for_path($headersList, $path, $params);
+            $signingString = ap_signing_string_for_path($headersList, $requestTarget, $params);
             if ($signingString !== null && openssl_verify($signingString, $sigRaw, $pem, OPENSSL_ALGO_SHA256) === 1) {
                 return $path;
             }
             if ($strippedType !== '' && $strippedType !== $contentType && str_contains($headersList, 'content-type')) {
                 $params['header_overrides'] = ['content-type' => $strippedType];
-                $signingString = ap_signing_string_for_path($headersList, $path, $params);
+                $signingString = ap_signing_string_for_path($headersList, $requestTarget, $params);
                 if ($signingString !== null && openssl_verify($signingString, $sigRaw, $pem, OPENSSL_ALGO_SHA256) === 1) {
                     return $path;
                 }
@@ -1153,10 +1171,12 @@ function ap_inbox_verify_rfc9421_base(array $parsed, string $sigRaw, $pem, strin
         return null;
     }
     $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'POST'));
+    $query = ap_inbox_request_query();
+    $paths = ap_request_target_path_candidates();
     foreach (ap_inbox_host_candidates() as $host) {
         $authority = $host;
-        foreach (ap_request_target_path_candidates() as $path) {
-            $target = 'https://' . $host . $path;
+        foreach ($paths as $path) {
+            $target = 'https://' . $host . $path . $query;
             $lines = [];
             $ok = true;
             foreach ($parsed['components'] as $component) {
@@ -1167,7 +1187,11 @@ function ap_inbox_verify_rfc9421_base(array $parsed, string $sigRaw, $pem, strin
                     $lines[] = '"@target-uri": ' . $target;
                 } elseif ($name === '@authority') {
                     $lines[] = '"@authority": ' . $authority;
-                } elseif ($name === '@path' || $name === '@request-target') {
+                } elseif ($name === '@request-target') {
+                    $lines[] = '"@request-target": ' . $path . $query;
+                } elseif ($name === '@query') {
+                    $lines[] = '"@query": ' . ($query === '' ? '?' : $query);
+                } elseif ($name === '@path') {
                     $lines[] = '"' . $name . '": ' . $path;
                 } elseif ($name === 'content-digest') {
                     if ($contentDigest === '') {
@@ -1764,11 +1788,6 @@ function ap_rate_limit(string $ip, int $max = AP_INBOX_RATE_MAX, int $window = A
     }
 }
 
-function ap_is_public_ip(string $ip): bool
-{
-    return ap_net_ip_is_public($ip);
-}
-
 /**
  * @return list<string>
  */
@@ -1892,29 +1911,6 @@ function ap_local_private_key()
     $key = openssl_pkey_get_private($pem);
     $GLOBALS['ap_local_priv_key_cache'] = ['path' => $path, 'key' => $key ?: null];
     return $key ?: null;
-}
-
-/** True when PHP's $http_response_header status line is 2xx. */
-function ap_http_response_ok(?array $responseHeaders): bool
-{
-    if ($responseHeaders === null || $responseHeaders === [] || !isset($responseHeaders[0])) {
-        return false;
-    }
-    return (bool) preg_match('/\s(200|201|202|203|204)\s/', (string) $responseHeaders[0]);
-}
-
-/**
- * Parse HTTP status from PHP $http_response_header[0].
- */
-function ap_http_response_status(?array $responseHeaders): int
-{
-    if ($responseHeaders === null || $responseHeaders === [] || !isset($responseHeaders[0])) {
-        return 0;
-    }
-    if (preg_match('/\s(\d{3})\s/', (string) $responseHeaders[0], $m)) {
-        return (int) $m[1];
-    }
-    return 0;
 }
 
 /**
@@ -3859,34 +3855,6 @@ function ap_misskey_note_as2_from_url(string $url): ?array
         $doc['tag'] = $emojiTags;
     }
     return $doc;
-}
-
-function ap_object_targets_actor($object, string $actorId): bool
-{
-    $actorId = rtrim($actorId, '/');
-    if (is_string($object)) {
-        return rtrim($object, '/') === $actorId;
-    }
-    if (!is_array($object)) {
-        return false;
-    }
-    // Unwrap ["https://…/cmdr_nova"] from Bridgy Fed / JSON-LD
-    if (array_is_list($object) && count($object) === 1) {
-        return ap_object_targets_actor($object[0], $actorId);
-    }
-    $id = ap_as_id($object);
-    if ($id && rtrim($id, '/') === $actorId) {
-        return true;
-    }
-    if (($object['type'] ?? '') === 'Follow') {
-        return ap_object_targets_actor($object['object'] ?? null, $actorId);
-    }
-    return false;
-}
-
-function ap_object_targets_cmdr($object): bool
-{
-    return ap_object_targets_actor($object, CMDR_NOVA_ACTOR);
 }
 
 function ap_audience_values(array $activity): array
@@ -7232,15 +7200,13 @@ function ap_deliver_action_via_rust(array $activity, array $inboxes, string $key
 }
 
 /**
- * Queue remaining inbox deliveries in a background PHP worker so admin compose
- * can return to "Your posts" immediately after priority (followers) fan-out.
- *
- * Uses nohup + CLI php so jobs survive FPM request end (media/poll Creates
- * previously jammed here when PHP_BINARY pointed at php-fpm).
+ * Queue inbox deliveries for the Rust worker or the PHP worker during migration.
  *
  * @param list<string> $inboxUrls
+ * @param bool $requireDurable Only report success for a new queue row. Never
+ *                             use the legacy file fallback in this mode.
  */
-function ap_deliver_fanout_background(array $activity, array $inboxUrls, string $keyId, string $privPath, ?int $priorityOverride = null): bool
+function ap_deliver_fanout_background(array $activity, array $inboxUrls, string $keyId, string $privPath, ?int $priorityOverride = null, bool $requireDurable = false): bool
 {
     $inboxUrls = array_values(array_unique(array_filter($inboxUrls, static fn($u) => is_string($u) && str_starts_with($u, 'https://'))));
     if (!$inboxUrls) {
@@ -7284,11 +7250,18 @@ function ap_deliver_fanout_background(array $activity, array $inboxUrls, string 
                 continue;
             }
             if ($decision === 'probe') {
-                $queued++;
+                // A health probe may reuse an unrelated activity for this inbox.
+                if (!$requireDurable) {
+                    $queued++;
+                }
                 continue;
             }
             $st->execute([$activityKey, $inbox, $json, $keyId, $privPath, $priority, $now, $now, $now]);
             $queued += $st->rowCount();
+        }
+        // A manual refresh must distinguish a host-policy skip from a queued job.
+        if ($requireDurable && !$queued) {
+            return false;
         }
         if ($queued > 0 && function_exists('ap_redis_queue_push')) {
             ap_redis_queue_push('fanout-delivery', $activityKey);
@@ -7307,6 +7280,9 @@ function ap_deliver_fanout_background(array $activity, array $inboxUrls, string 
     } catch (Throwable $e) {
         // During rollout, older schemas use the legacy ephemeral fallback.
         ap_log('deliver_durable_unavailable ' . $e->getMessage());
+        if ($requireDurable) {
+            return !empty($queued);
+        }
     }
     $dir = '/tmp/ap-deliver-jobs';
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -10356,20 +10332,76 @@ function ap_dm_send(
 }
 
 /**
- * Fan out Person Update so remotes refresh @cmdr_nova (clears stale movedTo).
- *
- * @return array{ok:bool,delivered?:int,error?:string,update_id?:string,targets?:int}
+ * Claude / Rust migration: resolve locally, never discover an inbox from form input.
+ * Only the current owner's followers and the configured Wafrn directory qualify.
  */
+function ap_profile_refresh_inbox(string $host, string $actorId, int $ownerId): ?string
+{
+    if (strlen($host) > 253 || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+        || !preg_match('/\.[a-z][a-z0-9-]*$/D', $host)
+        || preg_match('/(?:^|\.)(?:mkultra\.monster|vaak\.monster|localhost|internal|local|home\.arpa|onion|invalid|test)$/D', $host)
+        || ap_fanout_host_is_suspended_host($host)
+        || ap_fanout_host_is_bluesky_host($host)
+        || ap_actor_is_content_blocked(null, $host, $ownerId)
+        || ap_is_globally_muted_actor(null, $host)) {
+        return null;
+    }
+    $prefix = 'https://' . $host . '/';
+    $eligible = static fn(string $url): bool => str_starts_with($url, $prefix)
+        && strlen($url) <= 2048 && preg_match('~^https://[^/]+/[a-zA-Z0-9_./-]+$~D', $url)
+        && !preg_match('~/(?:\.{1,2})(?:/|$)~', $url)
+        && !ap_is_blocked_inbox($url);
+    $st = ap_db()->prepare("SELECT actor_id, shared_inbox FROM followers
+        WHERE owner_actor_id = ? AND host = ? AND shared_inbox IS NOT NULL
+        ORDER BY followed_at DESC LIMIT 16");
+    $st->execute([$actorId, $host]);
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $remote = (string) $row['actor_id'];
+        $url = (string) $row['shared_inbox'];
+        if (str_starts_with($remote, $prefix) && $eligible($url)
+            && !ap_actor_is_content_blocked($remote, $host, $ownerId)
+            && !ap_is_globally_muted_actor($remote, $host)
+            && !ap_is_muted_actor($remote, $ownerId)) {
+            return $url;
+        }
+    }
+    foreach (ap_wafrn_friend_inboxes(40) as $url) {
+        if ($eligible($url)) {
+            return $url;
+        }
+    }
+    return null;
+}
+
 /**
  * Fan out ActivityPub Update(Person) for a local actor.
  * Defaults to the VAAK/OAuth session actor (not hard-coded cmdr_nova).
  *
  * @param bool $background Queue delivery in the detached worker instead of
  *                         waiting on remote inboxes (used by profile saves).
+ * @param ?string $targetHost A non-null hostname forces single-inbox durable delivery.
+ * @param int $ownerId Authenticated user ID required for targeted requests.
  * @return array{ok:bool,error?:string,delivered?:int,queued?:int,update_id?:string,targets?:int}
  */
-function ap_publish_profile_update(?string $actorKey = null, bool $background = false): array
+function ap_publish_profile_update(?string $actorKey = null, bool $background = false, ?string $targetHost = null, int $ownerId = 0): array
 {
+    // Null alone selects normal fan-out. A blank or invalid targeted POST must fail closed.
+    if ($targetHost !== null) {
+        $expected = 'https://mkultra.monster/users/' . $actorKey;
+        if ($ownerId < 1 || !preg_match('/^[a-z0-9_]+$/D', (string) $actorKey)
+            || ap_db_owner_actor_id_for_user_id($ownerId) !== $expected
+            || !function_exists('ap_actor_as2_document')) {
+            return ['ok' => false, 'error' => 'Cannot verify profile ownership.'];
+        }
+        if (!ap_rate_limit('profile_refresh_' . $ownerId, 6, 600)) {
+            return ['ok' => false, 'error' => 'Too many refresh requests. Try again in 10 minutes.'];
+        }
+        $targetHost = strtolower(trim($targetHost));
+        $inbox = ap_profile_refresh_inbox($targetHost, $expected, $ownerId);
+        if ($inbox === null) {
+            return ['ok' => false, 'error' => 'No eligible shared inbox for that instance. Enter a known server hostname only.'];
+        }
+    }
     $actorKey = strtolower(trim((string) $actorKey));
     $actorKey = preg_replace('/[^a-z0-9_]/', '', $actorKey) ?? '';
     if ($actorKey === '') {
@@ -10434,6 +10466,20 @@ function ap_publish_profile_update(?string $actorKey = null, bool $background = 
             ],
             'object' => $actor,
         ];
+
+        if ($targetHost !== null) {
+            if ($actorId !== $expected || $keyId !== $expected . '#main-key' || $priv !== $paths['private']) {
+                return ['ok' => false, 'error' => 'Profile signing identity mismatch.'];
+            }
+            // Public Update, without a followers collection for forwarding.
+            $update['to'] = ['https://www.w3.org/ns/activitystreams#Public'];
+            $queued = ap_deliver_fanout_background($update, [$inbox], $keyId, $priv, null, true);
+            if (!$queued) {
+                return ['ok' => false, 'error' => 'The instance is unavailable or the refresh could not be queued.'];
+            }
+            ap_log("profile_refresh actor=$actorKey id=$updateId host=$targetHost queued=1");
+            return ['ok' => true, 'delivered' => 0, 'queued' => 1, 'targets' => 1, 'update_id' => $updateId, 'host' => $targetHost];
+        }
 
         $targets = ap_delivery_targets_filtered(
             ap_followers_list($actorId),

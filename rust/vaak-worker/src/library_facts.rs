@@ -73,7 +73,7 @@ fn reply_seeds(status: &Value, owner_actor: &str, owner_key: &str) -> Vec<String
     let mut out = Vec::new();
     for (actor,hint) in candidates {
         if actor.trim_end_matches('/') == owner_actor.trim_end_matches('/') { continue; }
-        let value = super::actions::reply_mention_handle(&actor,&hint,owner_actor);
+        let value = super::actions::reply_mention_seed(&actor,&hint,owner_actor);
         let lower = value.trim_start_matches('@').to_lowercase();
         let owner = owner_key.trim_start_matches('@').to_lowercase();
         // Self on any local host alias (vaak.monster mentions name us too).

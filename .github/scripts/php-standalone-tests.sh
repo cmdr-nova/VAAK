@@ -104,6 +104,7 @@ php_tests=(
   api/bin/bite-ingest-notify-smoke.php
   api/bin/notif-push-id-smoke.php
   api/bin/webpush-browser-subs-smoke.php
+  api/bin/post-subscription-owner-smoke.php
   api/bin/deprioritize-queue-smoke.php
   api/bin/bg-saves-smoke.php
   api/bin/masto-context-no-as2-smoke.php
@@ -181,6 +182,8 @@ php_tests=(
   api/bin/nostr-smoke.php
   api/bin/home-bsky-index-smoke.php
   api/bin/bsky-feed-pin-uri-smoke.php
+  api/bin/bsky-pin-split-root-smoke.php
+  api/bin/bsky-profile-snapshot-smoke.php
   api/bin/signal-bsky-actor-smoke.php
   api/bin/home-signal-batch-smoke.php
   api/bin/list-picker-moderation-smoke.php
@@ -219,6 +222,10 @@ php_tests=(
   api/bin/masto-local-acct-smoke.php
   api/bin/notif-list-epoch-smoke.php
   api/bin/notif-page-speed-smoke.php
+  api/bin/notif-embed-audience-smoke.php
+  api/bin/profile-instance-refresh-smoke.php
+  api/bin/literal-account-isolation-smoke.php
+  api/bin/bsky-record-owner-smoke.php
   api/bin/notif-db-page-parity-smoke.php
   api/bin/notif-reply-content-smoke.php
   api/bin/notif-reply-preview-smoke.php
@@ -234,6 +241,7 @@ php_tests=(
   api/bin/pin-federation-behavior-smoke.php
   api/bin/public-doc-cache-smoke.php
   api/bin/pluraldawn-decode-smoke.php
+  api/bin/menu-owner-reads-smoke.php
   api/bin/post-single-overflow-smoke.php
   api/bin/privacy-moderation-smoke.php
   api/bin/profile-native-first-paint-empty-test.php
@@ -241,6 +249,7 @@ php_tests=(
   api/bin/profile-complete-fallback-cache-smoke.php
   api/bin/profile-reply-split-smoke.php
   api/bin/profile-posts-paging-smoke.php
+  api/bin/profile-public-audience-smoke.php
   api/bin/quote-avatar-behavior-smoke.php
   api/bin/quote-target-count-smoke.php
   api/bin/recommendations-behavior-smoke.php

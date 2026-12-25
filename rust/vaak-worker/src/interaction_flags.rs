@@ -246,42 +246,15 @@ fn twin_lookup_keys(object_ids: &HashSet<String>) -> (Vec<String>, Vec<String>) 
 /// Handle permalinks (`bsky.app/profile/name.example/post/rkey`) to at://
 /// URIs, from cached posts. Uses the bsky_posts rkey expression index.
 async fn load_handle_permalinks(db: &Client, object_ids: &HashSet<String>, twins: &mut Twins) -> Vec<String> {
-    let mut wanted: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for key in object_ids {
-        let key = trim_slash(key);
-        if let Some((actor, rkey)) = bsky_permalink(key) {
-            if !actor.starts_with("did:") {
-                wanted.entry(rkey).or_default().push((actor, key.to_string()));
-            }
-        }
-    }
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    let rkeys: Vec<String> = wanted.keys().cloned().collect();
-    let Ok(rows) = db
-        .query(
-            "SELECT bsky_uri, lower(COALESCE(author_handle, '')) FROM bsky_posts
-             WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ANY($1)",
-            &[&rkeys],
-        )
-        .await
-    else {
-        return Vec::new();
-    };
+    let wanted: Vec<_> = object_ids.iter().map(|key| trim_slash(key))
+        .filter(|key| bsky_permalink(key).is_some_and(|(actor, _)| !actor.starts_with("did:")))
+        .map(str::to_owned).collect();
     let mut found = Vec::new();
-    for row in rows {
-        let uri: String = row.get(0);
-        let handle: String = row.get(1);
-        let Some(rkey) = uri.split("/app.bsky.feed.post/").nth(1) else { continue };
-        let Some(links) = wanted.get(rkey) else { continue };
-        for (actor, permalink) in links {
-            if !handle.is_empty() && handle == *actor {
-                remember_twin(twins, permalink, &uri);
-                remember_twin(twins, &uri, permalink);
-                found.push(uri.clone());
-            }
-        }
+    let resolved = crate::home_hydrate_ranked::resolve_bsky_targets(db, &wanted).await.unwrap_or_default();
+    for (permalink, uri) in resolved {
+        remember_twin(twins, &permalink, &uri);
+        remember_twin(twins, &uri, &permalink);
+        found.push(uri);
     }
     found
 }

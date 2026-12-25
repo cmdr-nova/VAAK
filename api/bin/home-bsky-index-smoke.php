@@ -89,8 +89,10 @@ $check(str_contains($hydrate, 'WHERE {BSKY_POST_RKEY_SQL} = ANY($1)'), 'Home rke
 $check(str_contains($hydrate, 'WHERE {BSKY_POST_RKEY_SQL} = ANY($2)'), 'Home link facets use the same rkey expression');
 $check(str_contains($hydrate, 'UNION ALL'), 'link facets do not OR the primary key with the expression');
 $check(str_contains($bsky, "split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ?"), 'PHP permalink lookup uses the rkey expression');
-$check(str_contains($admin, "split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ?"), 'PHP thread target lookup uses the rkey expression');
-$check(str_contains($quote, "split_part(bsky_uri, '/app.bsky.feed.post/', 2) = \$1"), 'Rust quote warm uses the rkey expression');
+$check(str_contains($admin, 'ap_bsky_at_uri_from_https($object,0,false)'), 'PHP thread uses the confirmed indexed lookup');
+$check(str_contains($quote, '::resolve_bsky_targets(')
+    && str_contains($hydrate, 'db.query(&bsky_posts_by_rkey_sql()')
+    && !str_contains($quote, 'FROM bsky_crossposts WHERE'), 'Rust quote warm uses the shared indexed owner lookup');
 $check(
     str_contains($facts, 'FROM bsky_posts r WHERE bsky_uri=ANY($3::text[])'),
     'search final facts still reads bsky posts by primary key'

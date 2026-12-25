@@ -3452,106 +3452,62 @@ fn bsky_posts_by_rkey_sql() -> String {
     format!(
         "SELECT bsky_uri, COALESCE(author_handle, '') \
          FROM bsky_posts \
-         WHERE {BSKY_POST_RKEY_SQL} = ANY($1)"
+         WHERE {BSKY_POST_RKEY_SQL} = ANY($1) AND lower(author_handle) = ANY($2)"
     )
 }
 
 fn bsky_link_facet_sql() -> String {
     format!(
-        "SELECT bsky_uri, COALESCE(text,''), COALESCE(raw_json,'') \
+        "SELECT bsky_uri, COALESCE(text,''), COALESCE(raw_json,''), COALESCE(author_handle,'') \
          FROM bsky_posts \
          WHERE bsky_uri = ANY($1) \
          UNION ALL \
-         SELECT bsky_uri, COALESCE(text,''), COALESCE(raw_json,'') \
+         SELECT bsky_uri, COALESCE(text,''), COALESCE(raw_json,''), COALESCE(author_handle,'') \
          FROM bsky_posts \
-         WHERE {BSKY_POST_RKEY_SQL} = ANY($2)"
+         WHERE {BSKY_POST_RKEY_SQL} = ANY($2) AND lower(author_handle) = ANY($3)"
     )
 }
 
-fn bsky_post_rkey(url: &str) -> Option<String> {
-    let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        return None;
-    }
-    let at_marker = "/app.bsky.feed.post/";
-    if let Some(pos) = url.find(at_marker) {
-        let rkey = url[pos + at_marker.len()..]
-            .split(['?', '#', '/'])
-            .next()
-            .unwrap_or("");
-        if !rkey.is_empty() {
-            return Some(rkey.to_string());
-        }
-    }
-    if url.contains("bsky.app/profile/") {
-        if let Some(pos) = url.rfind("/post/") {
-            let rkey = url[pos + "/post/".len()..]
-                .split(['?', '#', '/'])
-                .next()
-                .unwrap_or("");
-            if !rkey.is_empty() {
-                return Some(rkey.to_string());
-            }
-        }
-    }
-    None
+// A canonical URI outranks any display URL, including on a cache miss.
+fn facet_target(st: &Value) -> Option<&str> {
+    let urls = ["vaak_bsky_uri", "uri", "url"].into_iter()
+        .filter_map(|field| st.get(field)?.as_str()).map(str::trim);
+    urls.clone().find(|url| url.starts_with("at://") && url.contains("/app.bsky.feed.post/"))
+        .or_else(|| urls.into_iter().find(|url| crate::bsky_post_identity::parts(url).is_some()))
 }
 
-fn bsky_at_post_uri(st: &Value) -> Option<String> {
-    for key in ["vaak_bsky_uri", "uri", "url"] {
-        let raw = st.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
-        if raw.starts_with("at://") && raw.contains("/app.bsky.feed.post/") {
-            return Some(raw.trim_end_matches('/').to_string());
-        }
-    }
-    None
-}
-
-fn collect_bsky_link_keys(st: &Value, at_uris: &mut Vec<String>, rkeys: &mut Vec<String>) {
+fn collect_bsky_link_keys(st: &Value, at_uris: &mut Vec<String>, rkeys: &mut Vec<String>, handles: &mut Vec<String>) {
     if !st.is_object() {
         return;
     }
-    if let Some(at) = bsky_at_post_uri(st) {
-        at_uris.push(at);
-    }
-    for key in ["vaak_bsky_uri", "uri", "url"] {
-        if let Some(raw) = st.get(key).and_then(|v| v.as_str()) {
-            if let Some(rkey) = bsky_post_rkey(raw) {
-                rkeys.push(rkey);
-            }
+    if let Some(url) = facet_target(st) {
+        if let Some(uri) = crate::bsky_post_identity::Owners::default().resolve(url) {
+            at_uris.push(uri);
+        } else if let Some((handle, key)) = crate::bsky_post_identity::parts(url) {
+            handles.push(handle);
+            rkeys.push(key);
         }
     }
     if let Some(reblog) = st.get("reblog") {
-        collect_bsky_link_keys(reblog, at_uris, rkeys);
+        collect_bsky_link_keys(reblog, at_uris, rkeys, handles);
     }
     if let Some(quoted) = st.get("quote").and_then(|q| q.get("quoted_status")) {
-        collect_bsky_link_keys(quoted, at_uris, rkeys);
+        collect_bsky_link_keys(quoted, at_uris, rkeys, handles);
     }
     if let Some(preview) = st.get("vaak_quote_preview") {
-        collect_bsky_link_keys(preview, at_uris, rkeys);
+        collect_bsky_link_keys(preview, at_uris, rkeys, handles);
     }
 }
 
 fn stamp_bsky_link_facets(
     st: &mut Value,
     by_uri: &HashMap<String, (String, Value)>,
-    by_rkey: &HashMap<String, (String, Value)>,
+    owners: &crate::bsky_post_identity::Owners,
 ) {
     if !st.is_object() {
         return;
     }
-    let found = bsky_at_post_uri(st).and_then(|at| by_uri.get(&at).cloned()).or_else(|| {
-        for key in ["vaak_bsky_uri", "uri", "url"] {
-            if let Some(raw) = st.get(key).and_then(|v| v.as_str()) {
-                if let Some(rkey) = bsky_post_rkey(raw) {
-                    if let Some(hit) = by_rkey.get(&rkey) {
-                        return Some(hit.clone());
-                    }
-                }
-            }
-        }
-        None
-    });
+    let found = facet_target(st).and_then(|url| owners.resolve(url)).and_then(|uri| by_uri.get(&uri).cloned());
     if let Some((text, facets)) = found {
         if let Some(obj) = st.as_object_mut() {
             obj.insert("vaak_bsky_text".into(), json!(text));
@@ -3559,16 +3515,16 @@ fn stamp_bsky_link_facets(
         }
     }
     if let Some(reblog) = st.get_mut("reblog") {
-        stamp_bsky_link_facets(reblog, by_uri, by_rkey);
+        stamp_bsky_link_facets(reblog, by_uri, owners);
     }
     if let Some(quoted) = st
         .get_mut("quote")
         .and_then(|q| q.get_mut("quoted_status"))
     {
-        stamp_bsky_link_facets(quoted, by_uri, by_rkey);
+        stamp_bsky_link_facets(quoted, by_uri, owners);
     }
     if let Some(preview) = st.get_mut("vaak_quote_preview") {
-        stamp_bsky_link_facets(preview, by_uri, by_rkey);
+        stamp_bsky_link_facets(preview, by_uri, owners);
     }
 }
 
@@ -3579,8 +3535,9 @@ fn stamp_bsky_link_facets(
 pub async fn attach_bsky_link_facets(db: &Client, statuses: &mut [Value]) -> Result<()> {
     let mut at_uris = Vec::new();
     let mut rkeys = Vec::new();
+    let mut handles = Vec::new();
     for st in statuses.iter() {
-        collect_bsky_link_keys(st, &mut at_uris, &mut rkeys);
+        collect_bsky_link_keys(st, &mut at_uris, &mut rkeys, &mut handles);
     }
     at_uris.sort();
     at_uris.dedup();
@@ -3592,13 +3549,14 @@ pub async fn attach_bsky_link_facets(db: &Client, statuses: &mut [Value]) -> Res
     // Two indexable arms (primary key, then the rkey expression). An OR of
     // those predicates was a sequential scan of bsky_posts on Home.
     let rows = db
-        .query(&bsky_link_facet_sql(), &[&at_uris, &rkeys])
+        .query(&bsky_link_facet_sql(), &[&at_uris, &rkeys, &handles])
         .await
         .context("select bsky link facets")?;
     let mut by_uri: HashMap<String, (String, Value)> = HashMap::new();
-    let mut by_rkey: HashMap<String, (String, Value)> = HashMap::new();
+    let mut owners = crate::bsky_post_identity::Owners::default();
     for row in rows {
         let uri: String = row.get(0);
+        owners.observe(&uri, row.get(3));
         let col_text: String = row.get(1);
         let raw_s: String = row.get(2);
         let raw: Value = serde_json::from_str(&raw_s).unwrap_or(Value::Null);
@@ -3619,17 +3577,14 @@ pub async fn attach_bsky_link_facets(db: &Client, statuses: &mut [Value]) -> Res
         if text.is_empty() {
             continue;
         }
-        let packed = (text, facets);
-        if let Some(rkey) = bsky_post_rkey(&uri) {
-            by_rkey.insert(rkey, packed.clone());
-        }
-        by_uri.insert(uri, packed);
+        by_uri.insert(uri, (text, facets));
     }
-    if by_uri.is_empty() && by_rkey.is_empty() {
+    if by_uri.is_empty() {
         return Ok(());
     }
+    if !handles.is_empty() { owners.confirm(db).await; }
     for st in statuses.iter_mut() {
-        stamp_bsky_link_facets(st, &by_uri, &by_rkey);
+        stamp_bsky_link_facets(st, &by_uri, &owners);
     }
     Ok(())
 }
@@ -3660,93 +3615,35 @@ async fn fetch_bsky_profile_handles(db: &Client, dids: &[String]) -> Result<Hash
     Ok(out)
 }
 
+/// Resolve a whole page locally. Direct DIDs do not need an identity query.
+/// Keep the rkey expression index and never scan crossposts for a suffix.
+pub(crate) async fn resolve_bsky_targets(db: &Client, targets: &[String]) -> Result<HashMap<String, String>> {
+    let mut owners = crate::bsky_post_identity::Owners::default();
+    let (handles, mut keys): (Vec<_>, Vec<_>) = targets.iter()
+        .filter_map(|target| crate::bsky_post_identity::parts(target))
+        .filter(|(actor, _)| !actor.starts_with("did:"))
+        .unzip();
+    keys.sort();
+    keys.dedup();
+    if !keys.is_empty() {
+        for row in db.query(&bsky_posts_by_rkey_sql(), &[&keys, &handles]).await? {
+            owners.observe(row.get(0), row.get(1));
+        }
+    }
+    owners.confirm(db).await;
+    Ok(targets.iter().filter_map(|target| Some((target.clone(), owners.resolve(target)?))).collect())
+}
+
 pub(crate) async fn fetch_bsky_map_for_targets(
     db: &Client,
     targets: &[String],
 ) -> Result<HashMap<String, BskyRow>> {
-    let direct: Vec<String> = targets
-        .iter()
-        .filter(|target| target.starts_with("at://"))
-        .cloned()
-        .collect();
-    let canonical = fetch_bsky_map(db, &direct).await?;
-    let mut out = HashMap::new();
-    for target in &direct {
-        if let Some(row) = canonical.get(target) {
-            out.insert(target.clone(), row.clone());
-        }
-    }
-    // One scan for the whole page. A leading-wildcard LIKE per boost was a
-    // sequential read of bsky_posts (~100ms each). A 40-boost page then blew
-    // the 2.5s profile fetch and the tab painted as "End of profile".
-    let mut wanted: Vec<(String, String, String)> = Vec::new();
-    for target in targets
-        .iter()
-        .filter(|target| target.starts_with("https://bsky.app/profile/"))
-    {
-        let Some(rest) = target.strip_prefix("https://bsky.app/profile/") else {
-            continue;
-        };
-        let Some((actor, rkey)) = rest.split_once("/post/") else {
-            continue;
-        };
-        let rkey = rkey.split(['?', '#']).next().unwrap_or("").trim();
-        if actor.is_empty() || rkey.is_empty() {
-            continue;
-        }
-        wanted.push((target.clone(), actor.to_string(), rkey.to_string()));
-    }
-    if wanted.is_empty() {
-        return Ok(out);
-    }
-    let mut rkeys: Vec<String> = wanted.iter().map(|(_, _, rkey)| rkey.clone()).collect();
-    rkeys.sort();
-    rkeys.dedup();
-    let rows = db
-        .query(&bsky_posts_by_rkey_sql(), &[&rkeys])
-        .await
-        .context("select bsky posts by rkey")?;
-    let mut by_rkey: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for row in rows {
-        let uri: String = row.get(0);
-        let handle: String = row.get(1);
-        let Some(rkey) = uri.rsplit('/').next() else {
-            continue;
-        };
-        if rkey.is_empty() {
-            continue;
-        }
-        by_rkey
-            .entry(rkey.to_string())
-            .or_default()
-            .push((uri, handle));
-    }
-    let mut chosen: Vec<String> = Vec::new();
-    let mut target_uri: Vec<(String, String)> = Vec::new();
-    for (target, actor, rkey) in &wanted {
-        let Some(cands) = by_rkey.get(rkey) else {
-            continue;
-        };
-        let Some(uri) = cands
-            .iter()
-            .find(|(_, handle)| handle.eq_ignore_ascii_case(actor))
-            .or_else(|| cands.first())
-            .map(|(uri, _)| uri.clone())
-        else {
-            continue;
-        };
-        target_uri.push((target.clone(), uri.clone()));
-        chosen.push(uri);
-    }
+    let resolved = resolve_bsky_targets(db, targets).await?;
+    let mut chosen: Vec<_> = resolved.values().cloned().collect();
     chosen.sort();
     chosen.dedup();
     let fetched = fetch_bsky_map(db, &chosen).await?;
-    for (target, uri) in target_uri {
-        if let Some(post) = fetched.get(&uri) {
-            out.insert(target, post.clone());
-        }
-    }
-    Ok(out)
+    Ok(resolved.into_iter().filter_map(|(target, uri)| Some((target, fetched.get(&uri)?.clone()))).collect())
 }
 
 async fn fetch_events_map(db: &Client, ids: &[i64]) -> Result<HashMap<i64, EventRow>> {

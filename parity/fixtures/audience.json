@@ -108,7 +108,7 @@
     },
     {
       "id": "nested-private-quote-author-discovery",
-      "note": "Discovery vs author grant. PHP public_status ignores the viewer. Rust Local still grants the quote author on a nested private post.",
+      "note": "Public discovery excludes a private quote even when the viewer authored it.",
       "mode": "public_status",
       "surface": "local",
       "owner": 3,
@@ -193,7 +193,7 @@
     },
     {
       "id": "local-private-author-profile",
-      "note": "Profile/Local/Federated roots are public-only in Rust, including for the author. PHP's durable recheck still allows the author.",
+      "note": "A stale public card must leave the public profile after the author makes it private.",
       "mode": "audience_allowed",
       "surface": "profile",
       "owner": 1,
@@ -211,6 +211,94 @@
       "db": {
         "users": [[1, "https://mkultra.monster/users/alice"]],
         "outbox": [["https://mkultra.monster/users/alice/notes/1", "private", "[]", "[]"]]
+      }
+    },
+    {
+      "id": "local-private-guest-profile",
+      "note": "Guests cannot see a private note cached as public.",
+      "mode": "audience_allowed",
+      "surface": "profile",
+      "owner": 0,
+      "viewer": "",
+      "following": [],
+      "status": {"uri": "https://mkultra.monster/users/alice/notes/1", "visibility": "public", "account": {"uri": "https://mkultra.monster/users/alice"}},
+      "records": {
+        "https://mkultra.monster/users/alice/notes/1": {
+          "visibility": "private",
+          "author": "https://mkultra.monster/users/alice",
+          "recipients": [],
+          "denied": false
+        }
+      },
+      "db": {
+        "users": [[1, "https://mkultra.monster/users/alice"]],
+        "outbox": [["https://mkultra.monster/users/alice/notes/1", "private", "[]", "[]"]]
+      }
+    },
+    {
+      "id": "local-private-author-direct-read",
+      "note": "The author can still open the private note directly.",
+      "mode": "audience_allowed",
+      "surface": "direct",
+      "owner": 1,
+      "viewer": "https://mkultra.monster/users/alice",
+      "following": [],
+      "status": {"uri": "https://mkultra.monster/users/alice/notes/1", "visibility": "public", "account": {"uri": "https://mkultra.monster/users/alice"}},
+      "records": {
+        "https://mkultra.monster/users/alice/notes/1": {
+          "visibility": "private",
+          "author": "https://mkultra.monster/users/alice",
+          "recipients": [],
+          "denied": false
+        }
+      },
+      "db": {
+        "users": [[1, "https://mkultra.monster/users/alice"]],
+        "outbox": [["https://mkultra.monster/users/alice/notes/1", "private", "[]", "[]"]]
+      }
+    },
+    {
+      "id": "local-private-guest-direct-read",
+      "note": "A direct lookup does not grant guests access.",
+      "mode": "audience_allowed",
+      "surface": "direct",
+      "owner": 0,
+      "viewer": "",
+      "following": [],
+      "status": {"uri": "https://mkultra.monster/users/alice/notes/1", "visibility": "public", "account": {"uri": "https://mkultra.monster/users/alice"}},
+      "records": {
+        "https://mkultra.monster/users/alice/notes/1": {
+          "visibility": "private",
+          "author": "https://mkultra.monster/users/alice",
+          "recipients": [],
+          "denied": false
+        }
+      },
+      "db": {
+        "users": [[1, "https://mkultra.monster/users/alice"]],
+        "outbox": [["https://mkultra.monster/users/alice/notes/1", "private", "[]", "[]"]]
+      }
+    },
+    {
+      "id": "local-public-guest-profile",
+      "note": "The same profile shows an actually public note to guests.",
+      "mode": "audience_allowed",
+      "surface": "profile",
+      "owner": 0,
+      "viewer": "",
+      "following": [],
+      "status": {"uri": "https://mkultra.monster/users/alice/notes/1", "visibility": "public", "account": {"uri": "https://mkultra.monster/users/alice"}},
+      "records": {
+        "https://mkultra.monster/users/alice/notes/1": {
+          "visibility": "public",
+          "author": "https://mkultra.monster/users/alice",
+          "recipients": [],
+          "denied": false
+        }
+      },
+      "db": {
+        "users": [[1, "https://mkultra.monster/users/alice"]],
+        "outbox": [["https://mkultra.monster/users/alice/notes/1", "public", "[]", "[]"]]
       }
     },
     {

@@ -1109,10 +1109,9 @@ function ap_bsky_crosspost_by_note_id(string $noteId): ?array
 function ap_bsky_crosspost_by_uri(string $bskyUri, bool $allowOutboxScan = false): ?array
 {
     $bskyUri = trim($bskyUri);
-    // Accept bsky.app HTTPS and normalize to at:// when possible via map table scan of https… no —
-    // callers should normalize first. Also accept our stored at://.
+    // Outbox repair permission does not enable a remote handle lookup.
     if (str_starts_with($bskyUri, 'https://bsky.app/')) {
-        $resolved = ap_bsky_at_uri_from_https($bskyUri);
+        $resolved = ap_bsky_at_uri_from_https($bskyUri, 0, false);
         if ($resolved !== null) {
             $bskyUri = $resolved;
         }
@@ -1143,11 +1142,11 @@ function ap_bsky_crosspost_by_uri(string $bskyUri, bool $allowOutboxScan = false
     try {
         $st = ap_db()->prepare(
             "SELECT id, raw_create_json FROM outbox_notes
-             WHERE raw_create_json LIKE ?
+             WHERE raw_create_json LIKE ? ESCAPE '!'
              ORDER BY published DESC
              LIMIT 5"
         );
-        $st->execute(['%' . $bskyUri . '%']);
+        $st->execute(['%' . ap_outbox_prefix_pattern($bskyUri)]);
         while ($row = $st->fetch()) {
             $raw = (string) ($row['raw_create_json'] ?? '');
             $j = json_decode($raw, true);
@@ -1183,115 +1182,87 @@ function ap_bsky_cached_at_uri_for_web_url(string $url): ?string
     if (str_starts_with($url, 'at://')) {
         return $url;
     }
-    if (!preg_match('~^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)~i', trim($url), $m)) {
-        return null;
-    }
-    $actor = rawurldecode($m[1]);
-    $rkey = rawurldecode($m[2]);
-    if (str_starts_with($actor, 'did:')) {
-        return 'at://' . $actor . '/app.bsky.feed.post/' . $rkey;
-    }
+    return ap_bsky_at_uri_from_https($url, 0, false);
+}
+
+/**
+ * Post rows and old notifications preserve historical handles. Confirm the
+ * alias against the public profile cache, never owner-scoped viewer state.
+ * Keep this in sync with bsky_post_identity::Owners::confirm in the worker.
+ */
+function ap_bsky_post_handle_confirmed(string $handle, string $uri): bool
+{
+    if (!preg_match('~^at://(did:[^/\s?#]+)/app\.bsky\.feed\.post/[^/]+$~D', $uri, $m)) return false;
+    $did = $m[1];
+    $handle = strtolower($handle);
+    $base = 'https://bsky.app/profile/';
     try {
-        $pg = ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
-        $st = ap_db()->prepare($pg
-            ? "SELECT bsky_uri FROM bsky_posts
-               WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ? AND lower(author_handle) = lower(?) LIMIT 1"
-            : 'SELECT bsky_uri FROM bsky_posts WHERE bsky_uri LIKE ? AND lower(author_handle) = lower(?) LIMIT 1');
-        $st->execute([$pg ? $rkey : ('%/app.bsky.feed.post/' . $rkey), $actor]);
-        $uri = $st->fetchColumn();
-        return is_string($uri) && str_starts_with($uri, 'at://') ? $uri : null;
+        $st = ap_db()->prepare('SELECT did, profile_json, updated_at FROM bsky_actor_profiles WHERE actor_ref IN (?,?,?,?)');
+        $st->execute([$handle, $base . $handle, $did, $base . $did]);
+        $now = time();
+        $confirmed = false;
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $stamp = (string) $row['updated_at'];
+            if (!preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/D', $stamp)) return false;
+            $at = strtotime($stamp);
+            if ($at === false || $at > $now + 60) return false;
+            if ($at < $now - 86400) continue;
+            $profile = json_decode((string) $row['profile_json'], true);
+            if ($row['did'] !== $did || ($profile['did'] ?? null) !== $did
+                || !is_string($profile['handle'] ?? null) || strtolower($profile['handle']) !== $handle) return false;
+            $confirmed = true;
+        }
+        return $confirmed;
     } catch (Throwable $e) {
-        return null;
+        return false;
     }
 }
 
 /**
- * Convert https://bsky.app/profile/{actor}/post/{rkey} → at://did…/app.bsky.feed.post/{rkey}.
- * Resolves handles via identity.resolveHandle when needed.
+ * Record keys are repository-local. Match a single handle + full key, or
+ * resolve the requested handle in callers that explicitly permit network IO.
+ * Never infer the author from a crosspost suffix or the first same-key row.
  */
-function ap_bsky_at_uri_from_https(string $url, int $ownerUserId = 0): ?string
+function ap_bsky_at_uri_from_https(string $url, int $ownerUserId = 0, bool $allowResolve = true): ?string
 {
-    $url = trim($url);
-    if (!preg_match('~^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)~i', $url, $m)) {
+    if (!preg_match('#^https://bsky\.app/profile/([^/?\#]+)/post/([^/?\#]+)/?(?:[?\#].*)?$#iD', trim($url), $m)) {
         return null;
     }
     $actor = rawurldecode($m[1]);
     $rkey = rawurldecode($m[2]);
+    if (!preg_match('#^[A-Za-z0-9._~:-]{1,512}$#D', $rkey) || $rkey === '.' || $rkey === '..') {
+        return null;
+    }
+    $suffix = '/app.bsky.feed.post/' . $rkey;
     if (str_starts_with($actor, 'did:')) {
-        return 'at://' . $actor . '/app.bsky.feed.post/' . $rkey;
+        return preg_match('~^did:[^/\s?#]+$~D', $actor) ? 'at://' . $actor . $suffix : null;
     }
-    // Handle → look up our crossposts by rkey first (cheap, no network).
-    ap_bsky_crossposts_migrate();
+    if (!preg_match('/^[a-z0-9._-]+$/iD', $actor)) {
+        return null;
+    }
     try {
-        $st = ap_db()->prepare('SELECT * FROM bsky_crossposts WHERE bsky_uri LIKE ? LIMIT 1');
-        $st->execute(['%/app.bsky.feed.post/' . $rkey]);
-        $row = $st->fetch();
-        if (is_array($row) && !empty($row['bsky_uri'])) {
-            return (string) $row['bsky_uri'];
+        // Keep the PostgreSQL expression index used by Rust and Ice Cubes.
+        $pg = ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+        $st = ap_db()->prepare($pg
+            ? "SELECT bsky_uri FROM bsky_posts
+               WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ? AND lower(author_handle) = lower(?) LIMIT 2"
+            : "SELECT bsky_uri FROM bsky_posts
+               WHERE substr(bsky_uri, -length(?)) = ? AND lower(author_handle) = lower(?) LIMIT 2");
+        $st->execute($pg ? [$rkey, $actor] : [$suffix, $suffix, $actor]);
+        $matches = $st->fetchAll(PDO::FETCH_COLUMN);
+        if (count($matches) === 1 && is_string($matches[0]) && str_ends_with($matches[0], $suffix)
+            && ap_bsky_post_handle_confirmed($actor, $matches[0])) {
+            return $matches[0];
         }
     } catch (Throwable $e) {
-        // ignore
+        // Missing cache data never authorizes a different actor.
     }
-    // Quote objects frequently retain the bsky.app web permalink even when
-    // the post exists only in the shared bsky_posts cache. Resolve by handle
-    // and rkey before attempting identity resolution or a network fetch.
-    try {
-        if (ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
-            // Same expression as idx_bsky_posts_post_rkey. One lookup for this
-            // permalink; Home batches many rkeys with = ANY($1).
-            $st = ap_db()->prepare(
-                "SELECT bsky_uri, COALESCE(author_handle, '')
-                 FROM bsky_posts
-                 WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ?"
-            );
-            $st->execute([$rkey]);
-            $fallback = null;
-            foreach ($st->fetchAll() ?: [] as $row) {
-                if (!is_array($row)) {
-                    continue;
-                }
-                $cachedUri = (string) ($row['bsky_uri'] ?? '');
-                if (!str_starts_with($cachedUri, 'at://')) {
-                    continue;
-                }
-                $handle = (string) ($row['author_handle'] ?? '');
-                if ($handle !== '' && strcasecmp($handle, $actor) === 0) {
-                    return $cachedUri;
-                }
-                if ($fallback === null) {
-                    $fallback = $cachedUri;
-                }
-            }
-            if (is_string($fallback)) {
-                return $fallback;
-            }
-        } else {
-            $st = ap_db()->prepare(
-                'SELECT bsky_uri FROM bsky_posts
-                 WHERE bsky_uri LIKE ? AND lower(author_handle) = lower(?)
-                 LIMIT 1'
-            );
-            $st->execute(['%/' . $rkey, $actor]);
-            $cachedUri = $st->fetchColumn();
-            if (is_string($cachedUri) && str_starts_with($cachedUri, 'at://')) {
-                return $cachedUri;
-            }
-            $st = ap_db()->prepare('SELECT bsky_uri FROM bsky_posts WHERE bsky_uri LIKE ? LIMIT 1');
-            $st->execute(['%/' . $rkey]);
-            $cachedUri = $st->fetchColumn();
-            if (is_string($cachedUri) && str_starts_with($cachedUri, 'at://')) {
-                return $cachedUri;
-            }
-        }
-    } catch (Throwable $e) {
-        // ignore cache lookup failures; identity resolution remains the fallback
+    if (!$allowResolve) {
+        return null;
     }
-    // Resolve handle → DID (uses existing ap_bsky_resolve_handle_did later in this file).
-    $did = ap_bsky_resolve_handle_did($actor, $ownerUserId);
-    if ($did !== null && str_starts_with($did, 'did:')) {
-        return 'at://' . $did . '/app.bsky.feed.post/' . $rkey;
-    }
-    return null;
+    // A saved login may still name the previous holder of this handle.
+    $did = ap_bsky_resolve_handle_did($actor, $ownerUserId, false);
+    return is_string($did) && preg_match('~^did:[^/\s?#]+$~D', $did) ? 'at://' . $did . $suffix : null;
 }
 
 /**
@@ -1302,7 +1273,7 @@ function ap_bsky_local_note_id_for_at_uri(string $atUri, int $ownerUserId = 0, b
     $atUri = trim($atUri);
     if (!str_starts_with($atUri, 'at://')) {
         if (str_starts_with($atUri, 'https://bsky.app/')) {
-            $converted = ap_bsky_at_uri_from_https($atUri);
+            $converted = ap_bsky_at_uri_from_https($atUri, $ownerUserId, $allowFetch);
             if ($converted === null) {
                 return null;
             }
@@ -1375,73 +1346,6 @@ function ap_bsky_local_note_id_for_at_uri(string $atUri, int $ownerUserId = 0, b
         return $memo[$memoKey] = $fedi;
     }
     return $memo[$memoKey] = null;
-}
-
-/**
- * Cache-only Bluesky bookmarks for a set of AT/https object refs (folder tabs).
- *
- * @param list<string> $objectIds
- * @return array{ok:bool,bookmarks:list<array<string,mixed>>}
- */
-function ap_bsky_get_bookmarks_for_uris(int $ownerUserId, array $objectIds, int $limit = 80): array
-{
-    if ($ownerUserId < 1 || !ap_bsky_bookmark_cache_migrate()) {
-        return ['ok' => true, 'bookmarks' => []];
-    }
-    $want = [];
-    foreach ($objectIds as $oid) {
-        $oid = trim((string) $oid);
-        if ($oid === '') {
-            continue;
-        }
-        if (str_starts_with($oid, 'at://')) {
-            $want[$oid] = true;
-            continue;
-        }
-        if (str_starts_with($oid, 'https://bsky.app/') && function_exists('ap_bsky_at_uri_from_any_url')) {
-            $at = ap_bsky_at_uri_from_any_url($oid);
-            if (is_string($at) && str_starts_with($at, 'at://')) {
-                $want[$at] = true;
-            }
-        }
-    }
-    if ($want === []) {
-        return ['ok' => true, 'bookmarks' => []];
-    }
-    $limit = max(1, min(200, $limit));
-    $uris = array_keys($want);
-    $out = [];
-    try {
-        foreach (array_chunk($uris, 100) as $chunk) {
-            $ph = implode(',', array_fill(0, count($chunk), '?'));
-            $st = ap_db()->prepare(
-                "SELECT post_json, bookmarked_at, bookmark_uri FROM bsky_bookmark_cache
-                 WHERE owner_user_id = ? AND bookmark_uri IN ($ph)
-                 ORDER BY bookmarked_at DESC, bookmark_uri DESC"
-            );
-            $st->execute(array_merge([$ownerUserId], $chunk));
-            foreach ($st->fetchAll() ?: [] as $row) {
-                $item = json_decode((string) ($row['post_json'] ?? ''), true);
-                if (!is_array($item) || !is_array($item['post'] ?? null)) {
-                    continue;
-                }
-                $item['post']['viewer'] = is_array($item['post']['viewer'] ?? null) ? $item['post']['viewer'] : [];
-                $item['post']['viewer']['bookmarked'] = true;
-                if ((string) ($item['post']['uri'] ?? '') === (string) ($row['bookmark_uri'] ?? '')) {
-                    ap_bsky_bookmark_owner_state_set((string) $row['bookmark_uri'], $ownerUserId, true);
-                }
-                $item['_vaak_bookmarked_at'] = (string) ($row['bookmarked_at'] ?? '');
-                $out[] = $item;
-                if (count($out) >= $limit) {
-                    return ['ok' => true, 'bookmarks' => $out];
-                }
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] bookmarks_for_uris failed');
-        return ['ok' => true, 'bookmarks' => []];
-    }
-    return ['ok' => true, 'bookmarks' => $out];
 }
 
 /**
@@ -2794,9 +2698,11 @@ function ap_bsky_own_posts_backfill_maybe_enqueue(int $ownerUserId, string $did)
     try {
         $st = ap_db()->prepare(
             "SELECT 1 FROM bsky_actor_refresh_queue
-             WHERE owner_user_id = ? AND actor_ref LIKE ? LIMIT 1"
+             WHERE owner_user_id = ? AND (actor_ref = ? OR actor_ref LIKE ? ESCAPE '!') LIMIT 1"
         );
-        $st->execute([$ownerUserId, '__vaak_own_posts__:' . $did . '%']);
+        // The queue marker itself contains underscores. Require a full DID or its cursor delimiter.
+        $ref = '__vaak_own_posts__:' . $did;
+        $st->execute([$ownerUserId, $ref, ap_outbox_prefix_pattern($ref . ':')]);
         if ($st->fetchColumn() === false) {
             ap_bsky_own_posts_backfill_enqueue($ownerUserId, $did);
         }
@@ -7364,46 +7270,9 @@ function ap_bsky_graph_sync_list(int $ownerUserId, string $kind): array
     }
 }
 
-/** Local Bluesky graph edge count (Wafrn-style durable counts; no AppView). */
-function ap_bsky_graph_sync_count(int $ownerUserId, string $kind): int
-{
-    if ($ownerUserId < 1 || $kind === '') {
-        return 0;
-    }
-    ap_bsky_graph_sync_migrate();
-    try {
-        $st = ap_db()->prepare(
-            'SELECT COUNT(*) FROM bsky_graph_sync WHERE owner_user_id = ? AND kind = ?'
-        );
-        $st->execute([$ownerUserId, $kind]);
-        return max(0, (int) $st->fetchColumn());
-    } catch (Throwable $e) {
-        return 0;
-    }
-}
-
 /**
- * True when a Bluesky follow/follower backfill has landed at least once.
- * Meta row kind=meta target_did=graph_sync_v1 is written by the sync worker.
- */
-function ap_bsky_graph_sync_ready(int $ownerUserId): bool
-{
-    if ($ownerUserId < 1) {
-        return false;
-    }
-    ap_bsky_graph_sync_migrate();
-    try {
-        $st = ap_db()->prepare(
-            "SELECT 1 FROM bsky_graph_sync WHERE owner_user_id = ? AND kind = 'meta' AND target_did = 'graph_sync_v1' LIMIT 1"
-        );
-        $st->execute([$ownerUserId]);
-        return (bool) $st->fetchColumn();
-    } catch (Throwable $e) {
-        return false;
-    }
-}
-
-/**
+ * Claude: keep this owner-scoped snapshot aligned with profile_header_cache.rs.
+ * A missing snapshot must stay distinct from zero counts. No live edge scans.
  * @return array{ok:bool,followers:int,following:int,edge_followers:int,edge_following:int,synced_at?:string}|null
  */
 function ap_bsky_graph_sync_profile_counts(int $ownerUserId): ?array
@@ -9842,18 +9711,25 @@ function ap_bsky_quote_preview(array $post): ?array
 /**
  * Extract an AT-URI post from bsky.app / Bridgy Fed / raw at:// URLs.
  */
-function ap_bsky_at_uri_from_any_url(string $url): ?string
+function ap_bsky_at_uri_from_any_url(string $url, bool $allowResolve = true, int $ownerUserId = 0): ?string
 {
     $url = trim($url);
     if ($url === '') {
         return null;
     }
     if (str_starts_with($url, 'at://')) {
-        return preg_match('~^at://[^/]+/app\.bsky\.feed\.post/[A-Za-z0-9]+~', $url) ? $url : null;
+        return preg_match('~^at://[^/]+/app\.bsky\.feed\.post/[A-Za-z0-9._:\~-]{1,512}(?:[/?#]|$)~', $url) ? $url : null;
+    }
+    if (str_starts_with($url, 'https://bsky.app/')) {
+        return ap_bsky_at_uri_from_https($url, $ownerUserId, $allowResolve);
+    }
+    // Bridgy redirect wrapper → bsky.app
+    if (preg_match('#^https://bsky\.brid\.gy/r/(https://bsky\.app/.+)$#i', $url, $m)) {
+        return ap_bsky_at_uri_from_https($m[1], $ownerUserId, $allowResolve);
     }
     // Bridgy: https://bsky.brid.gy/convert/ap/at://did:…/app.bsky.feed.post/rkey
     if (preg_match(
-        '~(?:^|/)(?:convert/ap/)?at://(did:[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)(?:[/?#]|$)~i',
+        '~(?:^|/)(?:convert/ap/)?at://(did:[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:\~-]{1,512})(?:[/?#]|$)~i',
         $url,
         $m
     )) {
@@ -9861,19 +9737,12 @@ function ap_bsky_at_uri_from_any_url(string $url): ?string
     }
     // URL-encoded at:// inside a Bridgy path
     if (preg_match(
-        '~at%3A%2F%2F(did%3A[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)~i',
+        '~at%3A%2F%2F(did%3A[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:\~-]{1,512})(?:[/?#]|$)~i',
         $url,
         $m
     )) {
         $did = rawurldecode($m[1]);
         return 'at://' . $did . '/app.bsky.feed.post/' . $m[2];
-    }
-    if (str_starts_with($url, 'https://bsky.app/')) {
-        return ap_bsky_at_uri_from_https($url);
-    }
-    // Bridgy redirect wrapper → bsky.app
-    if (preg_match('#^https://bsky\.brid\.gy/r/(https://bsky\.app/.+)$#i', $url, $m)) {
-        return ap_bsky_at_uri_from_https($m[1]);
     }
     return null;
 }
@@ -9965,7 +9834,7 @@ function ap_bsky_post_as_quote_preview(array $post): ?array
  */
 function ap_bsky_post_preview_from_url(string $url, int $ownerUserId = 0, bool $allowFetch = false): ?array
 {
-    $atUri = ap_bsky_at_uri_from_any_url($url);
+    $atUri = ap_bsky_at_uri_from_any_url($url, $allowFetch, $ownerUserId);
     if ($atUri === null) {
         return null;
     }
@@ -10009,7 +9878,7 @@ function ap_bsky_post_preview_from_url(string $url, int $ownerUserId = 0, bool $
  */
 function ap_bsky_post_preview_warm_enqueue(string $url, int $ownerUserId = 0): bool
 {
-    $atUri = function_exists('ap_bsky_at_uri_from_any_url') ? ap_bsky_at_uri_from_any_url($url) : null;
+    $atUri = function_exists('ap_bsky_at_uri_from_any_url') ? ap_bsky_at_uri_from_any_url($url, false) : null;
     if (!is_string($atUri) || !str_starts_with($atUri, 'at://')) {
         return false;
     }
@@ -10076,10 +9945,7 @@ function ap_bsky_feed_item_from_any_url(string $url, int $ownerUserId = 0, bool 
     if ($hash !== false) {
         $url = substr($url, 0, $hash);
     }
-    $atUri = function_exists('ap_bsky_at_uri_from_any_url') ? ap_bsky_at_uri_from_any_url($url) : null;
-    if ($atUri === null && str_starts_with($url, 'https://bsky.app/') && function_exists('ap_bsky_at_uri_from_https')) {
-        $atUri = ap_bsky_at_uri_from_https($url, $ownerUserId);
-    }
+    $atUri = ap_bsky_at_uri_from_any_url($url, $allowFetch, $ownerUserId);
     if (!is_string($atUri) || !str_starts_with($atUri, 'at://')) {
         return null;
     }
@@ -11435,22 +11301,25 @@ function ap_bsky_resolve_target_did(string $actorOrHandle, int $ownerUserId = 0)
     return null;
 }
 
-function ap_bsky_resolve_handle_did(string $handle, int $ownerUserId = 0): ?string
+function ap_bsky_resolve_handle_did(string $handle, int $ownerUserId = 0, bool $allowSession = true): ?string
 {
     $handle = ltrim(trim($handle), '@');
     if ($handle === '') {
         return null;
     }
-    // VAAK's own connected accounts: no network at all.
-    try {
-        $st = ap_db()->prepare('SELECT did FROM bsky_sessions WHERE lower(handle) = lower(?) LIMIT 1');
-        $st->execute([$handle]);
-        $own = trim((string) ($st->fetchColumn() ?: ''));
-        if (str_starts_with($own, 'did:')) {
-            return $own;
+    if ($allowSession) {
+        // VAAK's own connected accounts: no network at all.
+        try {
+            $st = ap_db()->prepare('SELECT DISTINCT did FROM bsky_sessions WHERE lower(handle) = lower(?) LIMIT 2');
+            $st->execute([$handle]);
+            $dids = $st->fetchAll(PDO::FETCH_COLUMN);
+            $own = count($dids) === 1 ? trim((string) $dids[0]) : '';
+            if (str_starts_with($own, 'did:')) {
+                return $own;
+            }
+        } catch (Throwable $e) {
+            // fall through to the network
         }
-    } catch (Throwable $e) {
-        // fall through to the network
     }
     $tok = null;
     $pds = AP_BSKY_PUBLIC_API;
@@ -12644,7 +12513,7 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
         $db->prepare("UPDATE bsky_actor_refresh_queue SET status = ?, attempts = ?, next_attempt_at = ?, locked_at = NULL, last_error = 'Worker lease expired' WHERE owner_user_id = ? AND actor_ref = ? AND status = 'processing'")
             ->execute([$dead ? 'failed' : 'pending', $attempt, gmdate('c', time() + $delay), $owner, $actorRef]);
     }
-    $st = $db->prepare("SELECT owner_user_id, actor_ref FROM bsky_actor_refresh_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY CASE WHEN actor_ref LIKE '__vaak_sync__:%' THEN 0 ELSE 1 END, queued_at LIMIT ?");
+    $st = $db->prepare("SELECT owner_user_id, actor_ref FROM bsky_actor_refresh_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY CASE WHEN actor_ref LIKE '!_!_vaak!_sync!_!_:%' ESCAPE '!' THEN 0 ELSE 1 END, queued_at LIMIT ?");
     $st->bindValue(1, $now);
     $st->bindValue(2, $limit, PDO::PARAM_INT);
     $st->execute();
@@ -14683,17 +14552,54 @@ function ap_bsky_profile_links_from_fields($attachment): array
     return $out;
 }
 
+/** AT Protocol CIDv1, SHA-256, lower-case base32 without padding. */
+function ap_bsky_profile_cid(string $bytes, int $codec): string
+{
+    $binary = "\x01" . chr($codec) . "\x12\x20" . hash('sha256', $bytes, true);
+    $alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+    $out = 'b';
+    $bits = $acc = 0;
+    foreach (unpack('C*', $binary) as $byte) {
+        $acc = ($acc << 8) | $byte;
+        $bits += 8;
+        while ($bits >= 5) {
+            $bits -= 5;
+            $out .= $alphabet[($acc >> $bits) & 31];
+        }
+        $acc &= (1 << $bits) - 1;
+    }
+    return $bits ? $out . $alphabet[$acc << (5 - $bits)] : $out;
+}
+
+/** Only for the small, flat UTF-8 link records built below. No general CBOR input. */
+function ap_bsky_profile_link_cid(array $value): string
+{
+    $text = static function (string $s): string {
+        $n = strlen($s);
+        if ($n > 65535) throw new LengthException('Profile link field too long');
+        return ($n < 24 ? chr(0x60 + $n) : ($n < 256 ? "\x78" . chr($n) : "\x79" . pack('n', $n))) . $s;
+    };
+    // DRISL / DAG-CBOR sorts encoded keys by length and then by bytes.
+    $bytes = chr(0xa0 + count($value));
+    foreach (['url', '$type', 'title', 'createdAt'] as $key) {
+        if (isset($value[$key])) {
+            $bytes .= $text($key) . $text($value[$key]);
+        }
+    }
+    return ap_bsky_profile_cid($bytes, 0x71);
+}
+
 /**
- * Make the linked Bluesky account's app.bsky.actor.link records match the
+ * Plan changes without writing remote records. Match the linked account to the
  * VAAK profile's link fields and return the profile's new `links` order:
- * VAAK's links first, then links added on Bluesky itself (kept, never
- * deleted) while there is room. Records VAAK made for links since removed
+ * VAAK's links first, then links added on Bluesky itself. Leave the list
+ * intact if both sets cannot fit. Records VAAK made for links since removed
  * from VAAK come back in `stale`, to delete once the profile no longer
  * points at them. `links` is null when nothing should change.
  *
  * @param list<array{url:string,title:string}> $wanted
  * @param mixed $currentLinks the profile record's links field now
- * @return array{links:?list<array{uri:string,cid:string}>,stale:list<string>,error?:string}
+ * @return array{links:?list<array{uri:string,cid:string}>,stale:array<string,string>,creates?:list<array>,error?:string}
  */
 function ap_bsky_profile_links_sync(
     int $ownerUserId,
@@ -14706,10 +14612,10 @@ function ap_bsky_profile_links_sync(
     ap_bsky_profile_links_migrate();
     $owned = [];
     try {
-        $st = ap_db()->prepare('SELECT bsky_uri FROM bsky_profile_links WHERE owner_user_id = ?');
+        $st = ap_db()->prepare('SELECT bsky_uri, url FROM bsky_profile_links WHERE owner_user_id = ?');
         $st->execute([$ownerUserId]);
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $u) {
-            $owned[(string) $u] = true;
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $owned[$row['bsky_uri']] = $row['url'];
         }
     } catch (Throwable $e) {
         return ['links' => null, 'stale' => [], 'error' => 'Link history lookup failed'];
@@ -14722,39 +14628,58 @@ function ap_bsky_profile_links_sync(
     // Every link record in the repo, by URI.
     $records = [];
     $cursor = null;
+    $incomplete = ['links' => null, 'stale' => [], 'error' => 'Incomplete Bluesky link list'];
     for ($page = 0; $page < 3; $page++) {
         $q = ['repo' => $did, 'collection' => 'app.bsky.actor.link', 'limit' => 100];
         if ($cursor !== null) {
             $q['cursor'] = $cursor;
         }
         $list = ap_bsky_xrpc($pds, 'com.atproto.repo.listRecords', 'GET', $q, null, $access, 10);
-        if (empty($list['ok'])) {
-            return ['links' => null, 'stale' => [], 'error' => (string) ($list['error'] ?? 'listRecords failed')];
+        $pageRecords = $list['json']['records'] ?? null;
+        if (empty($list['ok']) || !is_array($pageRecords) || !array_is_list($pageRecords)) {
+            return $incomplete;
         }
-        foreach ((array) ($list['json']['records'] ?? []) as $r) {
-            if (is_array($r) && is_string($r['uri'] ?? null) && is_string($r['cid'] ?? null) && is_array($r['value'] ?? null)) {
-                $records[$r['uri']] = $r;
+        foreach ($pageRecords as $r) {
+            $uri = $r['uri'] ?? null;
+            if (!is_string($uri) || !str_starts_with($uri, 'at://' . $did . '/app.bsky.actor.link/')
+                || !is_string($r['cid'] ?? null) || $r['cid'] === '' || !is_string($r['value']['url'] ?? null)) {
+                return $incomplete;
+            }
+            $records[$uri] = $r;
+            // A link repurposed on Bluesky no longer belongs to this sync.
+            if (isset($owned[$uri]) && $owned[$uri] !== $r['value']['url']) {
+                unset($owned[$uri]);
             }
         }
-        $cursor = isset($list['json']['cursor']) && is_string($list['json']['cursor']) ? $list['json']['cursor'] : null;
-        if ($cursor === null) {
+        $cursor = $list['json']['cursor'] ?? null;
+        if ($cursor === null || $cursor === '') {
             break;
+        }
+        if (!is_string($cursor) || $page === 2) {
+            return $incomplete;
+        }
+    }
+    if ($currentLinks !== null && (!is_array($currentLinks) || !array_is_list($currentLinks))) {
+        return $incomplete;
+    }
+    foreach ($currentLinks ?? [] as $ref) {
+        if (!is_string($ref['uri'] ?? null) || !isset($records[$ref['uri']])
+            || ($ref['cid'] ?? null) !== $records[$ref['uri']]['cid']) {
+            return $incomplete;
         }
     }
 
+    $pending = [];
     $refs = [];
     $used = [];
-    $remember = ap_db()->prepare(
-        'INSERT INTO bsky_profile_links (bsky_uri, owner_user_id, url, created_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (bsky_uri) DO UPDATE SET url = excluded.url'
-    );
     foreach ($wanted as $w) {
         $match = null;
         // Reuse a record for the same URL, VAAK's own first.
         foreach ([true, false] as $preferOwned) {
             foreach ($records as $u => $r) {
                 if (!isset($used[$u]) && isset($owned[$u]) === $preferOwned
-                    && (string) ($r['value']['url'] ?? '') === $w['url']) {
+                    && (string) ($r['value']['url'] ?? '') === $w['url']
+                    && (!$preferOwned || (string) ($r['value']['title'] ?? '') === $w['title'])) {
                     $match = $r;
                     break 2;
                 }
@@ -14763,31 +14688,34 @@ function ap_bsky_profile_links_sync(
         if ($match !== null) {
             $u = (string) $match['uri'];
             $ref = ['uri' => $u, 'cid' => (string) $match['cid']];
-            $title = (string) ($match['value']['title'] ?? '');
-            if (isset($owned[$u]) && $title !== $w['title']) {
-                $value = $match['value'];
-                $value['$type'] = 'app.bsky.actor.link';
-                if ($w['title'] !== '') {
-                    $value['title'] = $w['title'];
-                } else {
-                    unset($value['title']);
-                }
-                $rkey = substr($u, strrpos($u, '/') + 1);
-                $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-                    'repo' => $did,
-                    'collection' => 'app.bsky.actor.link',
-                    'rkey' => $rkey,
-                    'record' => $value,
-                    'swapRecord' => (string) $match['cid'],
-                ], $access, 10);
-                if (!empty($put['ok']) && is_string($put['json']['cid'] ?? null)) {
-                    $ref['cid'] = (string) $put['json']['cid'];
-                }
-            }
             $used[$u] = true;
             $refs[] = $ref;
             continue;
         }
+        $pending[count($refs)] = $w;
+        $refs[] = null;
+    }
+
+    // Never silently evict a native link when both sets exceed the limit.
+    if (is_array($currentLinks)) {
+        foreach ($currentLinks as $ref) {
+            $u = is_array($ref) ? (string) ($ref['uri'] ?? '') : '';
+            if ($u === '' || isset($used[$u]) || isset($owned[$u]) || !isset($records[$u])) {
+                continue;
+            }
+            if (count($refs) >= AP_BSKY_PROFILE_LINKS_MAX) {
+                return ['links' => null, 'stale' => [], 'error' => 'Combined profile links exceed the limit'];
+            }
+            $used[$u] = true;
+            $refs[] = ['uri' => $u, 'cid' => (string) $records[$u]['cid']];
+        }
+    }
+
+    // Claude: no remote staging. Build the strong references locally and
+    // commit these creates and the profile together with swapCommit.
+    $creates = [];
+    if ($pending && !function_exists('ap_action_queue_make_tid')) require_once __DIR__ . '/ap-action-queue.php';
+    foreach ($pending as $position => $w) {
         $value = [
             '$type' => 'app.bsky.actor.link',
             'url' => $w['url'],
@@ -14796,63 +14724,37 @@ function ap_bsky_profile_links_sync(
         if ($w['title'] !== '') {
             $value['title'] = $w['title'];
         }
-        $made = ap_bsky_xrpc($pds, 'com.atproto.repo.createRecord', 'POST', null, [
-            'repo' => $did,
-            'collection' => 'app.bsky.actor.link',
-            'record' => $value,
-        ], $access, 10);
-        $u = (string) ($made['json']['uri'] ?? '');
-        $c = (string) ($made['json']['cid'] ?? '');
-        if (empty($made['ok']) || $u === '' || $c === '') {
-            return ['links' => null, 'stale' => [], 'error' => (string) ($made['error'] ?? 'Could not create profile link')];
-        }
-        try {
-            $remember->execute([$u, $ownerUserId, $w['url'], gmdate('c')]);
-        } catch (Throwable $e) {
-            error_log('[ap-bsky] profile_links remember: ' . $e->getMessage());
-        }
-        $owned[$u] = true;
-        $used[$u] = true;
-        $refs[] = ['uri' => $u, 'cid' => $c];
-    }
-
-    // Links added on Bluesky itself stay, after VAAK's, while there is room.
-    if (is_array($currentLinks)) {
-        foreach ($currentLinks as $ref) {
-            $u = is_array($ref) ? (string) ($ref['uri'] ?? '') : '';
-            if ($u === '' || isset($used[$u]) || isset($owned[$u]) || !isset($records[$u])) {
-                continue;
-            }
-            if (count($refs) >= AP_BSKY_PROFILE_LINKS_MAX) {
-                break;
-            }
-            $used[$u] = true;
-            $refs[] = ['uri' => $u, 'cid' => (string) $records[$u]['cid']];
-        }
+        $key = ap_action_queue_make_tid(random_int(0, 1023));
+        $uri = 'at://' . $did . '/app.bsky.actor.link/' . $key;
+        $refs[$position] = ['uri' => $uri, 'cid' => ap_bsky_profile_link_cid($value)];
+        $creates[] = [
+            '$type' => 'com.atproto.repo.applyWrites#create', 'collection' => 'app.bsky.actor.link',
+            'rkey' => $key, 'value' => $value,
+        ];
     }
 
     $stale = [];
     foreach (array_keys($owned) as $u) {
-        if (!isset($used[$u])) {
-            $stale[] = (string) $u;
+        if (!isset($used[$u]) && isset($records[$u])) {
+            $stale[$u] = $records[$u]['cid'];
         }
     }
-    return ['links' => $refs, 'stale' => $stale];
+    return ['links' => $refs, 'stale' => $stale, 'creates' => $creates];
 }
 
 /** Delete VAAK-made link records the profile no longer shows. */
 function ap_bsky_profile_links_delete_stale(int $ownerUserId, string $pds, string $did, string $access, array $stale): void
 {
     $prefix = 'at://' . $did . '/app.bsky.actor.link/';
-    foreach ($stale as $u) {
-        $u = (string) $u;
-        if (!str_starts_with($u, $prefix)) {
+    foreach ($stale as $u => $cid) {
+        if (!is_string($u) || !str_starts_with($u, $prefix) || !is_string($cid) || $cid === '') {
             continue;
         }
         $del = ap_bsky_xrpc($pds, 'com.atproto.repo.deleteRecord', 'POST', null, [
             'repo' => $did,
             'collection' => 'app.bsky.actor.link',
             'rkey' => substr($u, strlen($prefix)),
+            'swapRecord' => $cid,
         ], $access, 10);
         if (!empty($del['ok']) || (int) ($del['status'] ?? 0) === 404) {
             try {
@@ -14866,11 +14768,103 @@ function ap_bsky_profile_links_delete_stale(int $ownerUserId, string $pds, strin
 }
 
 /**
+ * Claude: keep the editor and pin writer on the same read/modify/write contract
+ * when moving to Rust. Only explicit absence permits createRecord(self).
+ * @return array{ok:bool,record?:array,cid?:?string,error?:string}
+ */
+function ap_bsky_profile_read_for_update(string $pds, string $did, string $access, int $timeout): array
+{
+    $existing = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
+        'repo' => $did, 'collection' => 'app.bsky.actor.profile', 'rkey' => 'self',
+    ], null, $access, $timeout);
+    $json = $existing['json'] ?? null;
+    if (empty($existing['ok']) && ($existing['status'] ?? 0) === 400 && ($json['error'] ?? '') === 'RecordNotFound') {
+        return ['ok' => true, 'record' => ['$type' => 'app.bsky.actor.profile'], 'cid' => null];
+    }
+    $record = $json['value'] ?? null;
+    $cid = $json['cid'] ?? null;
+    if (empty($existing['ok']) || !is_array($record) || ($record['$type'] ?? '') !== 'app.bsky.actor.profile'
+        || !is_string($cid) || trim($cid) === ''
+        || ($json['uri'] ?? '') !== 'at://' . $did . '/app.bsky.actor.profile/self') {
+        return ['ok' => false, 'error' => 'Could not safely read the Bluesky profile. Please retry.'];
+    }
+    return ['ok' => true, 'record' => $record, 'cid' => $cid];
+}
+
+/** Keep the same version guard on the single token refresh. Never retry a conflict blindly. */
+function ap_bsky_profile_write(int $ownerUserId, string $pds, string $did, string &$access, array $record, ?string $cid, array $creates = [], ?string $commit = null): array
+{
+    $payload = [
+        'repo' => $did, 'collection' => 'app.bsky.actor.profile', 'rkey' => 'self', 'record' => $record,
+    ];
+    $method = $cid === null ? 'com.atproto.repo.createRecord' : 'com.atproto.repo.putRecord';
+    if ($cid !== null) {
+        $payload['swapRecord'] = $cid;
+    }
+    if ($creates) {
+        if (!$commit) return ['ok' => false, 'error' => 'Missing Bluesky repository version'];
+        $method = 'com.atproto.repo.applyWrites';
+        $writes = $creates;
+        $writes[] = [
+            '$type' => 'com.atproto.repo.applyWrites#' . ($cid === null ? 'create' : 'update'),
+            'collection' => 'app.bsky.actor.profile', 'rkey' => 'self', 'value' => $record,
+        ];
+        $payload = ['repo' => $did, 'swapCommit' => $commit, 'writes' => $writes];
+    }
+    $put = ap_bsky_xrpc($pds, $method, 'POST', null, $payload, $access, 20);
+    if (empty($put['ok']) && ($put['status'] ?? 0) === 401) {
+        $tok = ap_bsky_access_token($ownerUserId, true);
+        if (!empty($tok['ok'])) {
+            $access = (string) $tok['access'];
+            $put = ap_bsky_xrpc($pds, $method, 'POST', null, $payload, $access, 20);
+        }
+    }
+    if (empty($put['ok'])) {
+        return ['ok' => false, 'error' => ($put['json']['error'] ?? '') === 'InvalidSwap'
+            ? 'Bluesky profile changed during sync. Review it before retrying.'
+            : (string) ($put['error'] ?? 'Bluesky profile write failed')];
+    }
+    if ($creates) {
+        $results = $put['json']['results'] ?? null;
+        if (!is_array($results) || count($results) !== count($writes)) {
+            return ['ok' => false, 'error' => 'Could not confirm the Bluesky profile transaction.'];
+        }
+        foreach ($creates as $index => $create) {
+            $uri = 'at://' . $did . '/app.bsky.actor.link/' . $create['rkey'];
+            if (($results[$index]['uri'] ?? '') !== $uri
+                || ($results[$index]['cid'] ?? '') !== ap_bsky_profile_link_cid($create['value'])) {
+                return ['ok' => false, 'error' => 'Could not confirm the Bluesky link transaction.'];
+            }
+        }
+        $put['json'] = $results[count($creates)];
+    }
+    if (($put['json']['uri'] ?? '') !== 'at://' . $did . '/app.bsky.actor.profile/self'
+        || !is_string($put['json']['cid'] ?? null) || trim($put['json']['cid']) === '') {
+        return ['ok' => false, 'error' => 'Could not confirm the Bluesky profile update.'];
+    }
+    if ($creates) {
+        try {
+            $remember = ap_db()->prepare(
+                'INSERT INTO bsky_profile_links (bsky_uri, owner_user_id, url, created_at) VALUES (?, ?, ?, ?)
+                 ON CONFLICT (bsky_uri) DO NOTHING'
+            );
+            foreach ($creates as $index => $create) {
+                $remember->execute([$results[$index]['uri'], $ownerUserId, $create['value']['url'], gmdate('c')]);
+            }
+        } catch (Throwable $e) {
+            // Already committed. Untracked links are treated as native and never deleted.
+            error_log('[ap-bsky] Could not record ownership of committed profile links');
+        }
+    }
+    return ['ok' => true];
+}
+
+/**
  * Push VAAK actor_profile (name, summary, icon, banner) onto the linked Bluesky
  * app.bsky.actor.profile record. Bio truncated to 256 graphemes with a link to
  * the full HTML profile when needed.
  *
- * @return array{ok:bool,error?:string,truncated?:bool}
+ * @return array{ok:bool,error?:string,truncated?:bool,partial?:bool,links?:?int}
  */
 function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = null): array
 {
@@ -14878,25 +14872,22 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
     if ($row === null) {
         return ['ok' => false, 'error' => 'Bluesky not connected'];
     }
-    if ($actorKey === null || $actorKey === '') {
-        try {
-            $st = ap_db()->prepare('SELECT actor_key, username FROM ap_users WHERE id = ? LIMIT 1');
-            $st->execute([$ownerUserId]);
-            $u = $st->fetch();
-            $actorKey = is_array($u)
-                ? (string) ($u['actor_key'] ?? $u['username'] ?? '')
-                : '';
-        } catch (Throwable $e) {
-            $actorKey = '';
-        }
+    // Do not export another actor or cached defaults over a linked profile.
+    try {
+        $st = ap_db()->prepare("SELECT COALESCE(NULLIF(u.actor_key, ''), u.username) AS owner_key,
+            p.actor_key, p.name, p.summary, p.attachment_json, p.icon_url, p.image_url
+            FROM ap_users u LEFT JOIN actor_profile p
+            ON p.actor_key = COALESCE(NULLIF(u.actor_key, ''), u.username) WHERE u.id = ? LIMIT 1");
+        $st->execute([$ownerUserId]);
+        $owner = $st->fetch(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        return ['ok' => false, 'error' => 'Could not load the VAAK profile owner'];
     }
-    if ($actorKey === '') {
-        return ['ok' => false, 'error' => 'Missing VAAK actor key'];
+    $key = (string) ($owner['owner_key'] ?? '');
+    if ($key === '' || ($actorKey !== null && $actorKey !== '' && $actorKey !== $key)) {
+        return ['ok' => false, 'error' => 'Could not verify the VAAK profile owner'];
     }
-    if (!function_exists('ap_profile_get')) {
-        return ['ok' => false, 'error' => 'Profile helpers unavailable'];
-    }
-    $prof = ap_profile_get($actorKey);
+    $actorKey = $key;
     $tok = ap_bsky_access_token($ownerUserId, false);
     if (empty($tok['ok'])) {
         return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'No access token')];
@@ -14908,6 +14899,43 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
         return ['ok' => false, 'error' => 'Missing DID'];
     }
 
+    if ($owner['actor_key'] === null) {
+        if (!function_exists('ap_profile_defaults')) {
+            return ['ok' => false, 'error' => 'Save your VAAK profile before replacing an existing Bluesky profile.'];
+        }
+        $prof = ap_profile_defaults($actorKey);
+    } else {
+        $prof = $owner;
+        $fields = trim((string) $owner['attachment_json']);
+        $prof['attachment'] = str_starts_with($fields, '[') ? json_decode($fields, true) : null;
+    }
+    if (($prof['actor_key'] ?? '') !== $actorKey || !isset($prof['name'], $prof['summary'])
+        || !is_array($prof['attachment']) || !mb_check_encoding([$prof['name'], $prof['summary']], 'UTF-8')) {
+        return ['ok' => false, 'error' => 'Could not safely load the VAAK profile'];
+    }
+    foreach ($prof['attachment'] as $field) {
+        if (!is_string($field['value'] ?? null) || !is_string($field['name'] ?? '')) {
+            return ['ok' => false, 'error' => 'Could not safely load VAAK profile fields'];
+        }
+    }
+    $linksEnabled = ap_bsky_profile_links_enabled();
+    $wanted = $linksEnabled ? ap_bsky_profile_links_from_fields($prof['attachment']) : [];
+    // Read the repo version BEFORE the profile. A later head could mask a concurrent edit.
+    $commit = null;
+    if ($wanted) {
+        $head = ap_bsky_xrpc($pds, 'com.atproto.sync.getLatestCommit', 'GET', ['did' => $did], null, $access, 10);
+        if (!empty($head['ok']) && is_string($head['json']['cid'] ?? null)) {
+            $commit = trim($head['json']['cid']);
+        }
+    }
+    $snapshot = ap_bsky_profile_read_for_update($pds, $did, $access, 10);
+    if (!$snapshot['ok']) {
+        return $snapshot;
+    }
+    if ($owner['actor_key'] === null && $snapshot['cid'] !== null) {
+        return ['ok' => false, 'error' => 'Save your VAAK profile before replacing an existing Bluesky profile.'];
+    }
+    $record = $snapshot['record'];
     $profileUrl = 'https://mkultra.monster/vaak/users/' . rawurlencode($actorKey);
     $bio = ap_bsky_bio_from_vaak_summary((string) ($prof['summary'] ?? ''), $profileUrl);
     $displayName = trim((string) ($prof['name'] ?? ''));
@@ -14915,70 +14943,24 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
         $displayName = mb_substr($displayName, 0, 64);
     }
 
-    $avatarBlob = null;
-    $bannerBlob = null;
-    $iconUrl = (string) ($prof['icon_url'] ?? '');
-    $imageUrl = (string) ($prof['image_url'] ?? '');
-    if ($iconUrl !== '') {
-        $img = ap_bsky_fetch_image_bytes($iconUrl);
-        if (!empty($img['ok'])) {
-            $up = ap_bsky_upload_blob($pds, $access, (string) $img['bytes'], (string) $img['mime']);
-            if (!empty($up['ok'])) {
-                $avatarBlob = $up['blob'];
-            } elseif (($up['status'] ?? 0) === 401 || str_contains((string) ($up['error'] ?? ''), 'Expired')) {
-                $tok = ap_bsky_access_token($ownerUserId, true);
-                if (!empty($tok['ok'])) {
-                    $access = (string) $tok['access'];
-                    $up = ap_bsky_upload_blob($pds, $access, (string) $img['bytes'], (string) $img['mime']);
-                    if (!empty($up['ok'])) {
-                        $avatarBlob = $up['blob'];
-                    }
-                }
-            }
-        }
-    }
-    if ($imageUrl !== '') {
-        $img = ap_bsky_fetch_image_bytes($imageUrl);
-        if (!empty($img['ok'])) {
-            $up = ap_bsky_upload_blob($pds, $access, (string) $img['bytes'], (string) $img['mime']);
-            if (!empty($up['ok'])) {
-                $bannerBlob = $up['blob'];
-            }
-        }
-    }
-
-    // Preserve existing profile fields we don't manage (e.g. createdAt) when present
-    $existing = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
-        'repo' => $did,
-        'collection' => 'app.bsky.actor.profile',
-        'rkey' => 'self',
-    ], null, $access, 10);
-    $record = ['$type' => 'app.bsky.actor.profile'];
-    if (!empty($existing['ok']) && is_array($existing['json']['value'] ?? null)) {
-        $record = $existing['json']['value'];
-        $record['$type'] = 'app.bsky.actor.profile';
-    }
     if ($displayName !== '') {
         $record['displayName'] = $displayName;
     }
     $record['description'] = (string) ($bio['description'] ?? '');
-    if (is_array($avatarBlob)) {
-        $record['avatar'] = $avatarBlob;
-    }
-    if (is_array($bannerBlob)) {
-        $record['banner'] = $bannerBlob;
-    }
     // Profile links: VAAK fields that hold a link become Bluesky profile links.
     $linkSync = null;
-    if (ap_bsky_profile_links_enabled()) {
+    if ($linksEnabled) {
         $linkSync = ap_bsky_profile_links_sync(
             $ownerUserId,
             $pds,
             $did,
             $access,
-            ap_bsky_profile_links_from_fields($prof['attachment'] ?? []),
+            $wanted,
             $record['links'] ?? null
         );
+        if (!empty($linkSync['creates']) && !$commit) {
+            $linkSync = ['error' => 'Cannot safely commit new links without a repository version'];
+        }
         if (is_array($linkSync['links'] ?? null)) {
             if ($linkSync['links'] !== []) {
                 $record['links'] = $linkSync['links'];
@@ -14994,29 +14976,51 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
     $pinRef = ap_bsky_pinned_strong_ref_from_vaak($ownerUserId);
     if ($pinRef !== null) {
         $record['pinnedPost'] = $pinRef;
-    } else {
-        // A routine VAAK profile update must not erase a valid Bluesky pin.
-        // Explicit unpin actions use ap_bsky_sync_pin_to_bluesky(), which is
-        // responsible for clearing pinnedPost after the user unpins locally.
     }
 
-    $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-        'repo' => $did,
-        'collection' => 'app.bsky.actor.profile',
-        'rkey' => 'self',
-        'record' => $record,
-    ], $access, 20);
-    if (empty($put['ok']) && (($put['status'] ?? 0) === 401)) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-        if (!empty($tok['ok'])) {
-            $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-                'repo' => $did,
-                'collection' => 'app.bsky.actor.profile',
-                'rkey' => 'self',
-                'record' => $record,
-            ], (string) $tok['access'], 20);
+    $partial = false;
+    $refreshed = false;
+    // Reuse attached blobs by exact bytes. Never persist temporary upload handles
+    // across requests or try to delete a blob another record may still use.
+    $blobs = [];
+    foreach (['avatar', 'banner'] as $field) {
+        $blob = $record[$field] ?? null;
+        $blobCid = ap_bsky_blob_cid($blob);
+        if ($blobCid !== null) $blobs[$blobCid] = $blob;
+    }
+    foreach (['avatar' => 'icon_url', 'banner' => 'image_url'] as $field => $source) {
+        $url = (string) ($prof[$source] ?? '');
+        if ($url === '') {
+            continue;
+        }
+        $image = ap_bsky_fetch_image_bytes($url);
+        if (empty($image['ok'])) {
+            $partial = true;
+            continue;
+        }
+        $imageCid = ap_bsky_profile_cid($image['bytes'], 0x55);
+        if (isset($blobs[$imageCid])) {
+            $record[$field] = $blobs[$imageCid];
+            continue;
+        }
+        $upload = ap_bsky_upload_blob($pds, $access, $image['bytes'], $image['mime']);
+        if (!$refreshed && empty($upload['ok']) && (($upload['status'] ?? 0) === 401
+            || str_contains((string) ($upload['error'] ?? ''), 'Expired'))) {
+            $refreshed = true;
+            $tok = ap_bsky_access_token($ownerUserId, true);
+            if (!empty($tok['ok'])) {
+                $access = (string) $tok['access'];
+                $upload = ap_bsky_upload_blob($pds, $access, $image['bytes'], $image['mime']);
+            }
+        }
+        if (!empty($upload['ok']) && ap_bsky_blob_cid($upload['blob'] ?? null) === $imageCid) {
+            $record[$field] = $blobs[$imageCid] = $upload['blob'];
+        } else {
+            $partial = true;
         }
     }
+    $put = ap_bsky_profile_write($ownerUserId, $pds, $did, $access, $record, $snapshot['cid'],
+        $linkSync['creates'] ?? [], $commit);
     if (empty($put['ok'])) {
         return ['ok' => false, 'error' => (string) ($put['error'] ?? 'putRecord failed'), 'truncated' => !empty($bio['truncated'])];
     }
@@ -15027,6 +15031,7 @@ function ap_bsky_sync_profile_from_vaak(int $ownerUserId, ?string $actorKey = nu
         'ok' => true,
         'truncated' => !empty($bio['truncated']),
         'links' => is_array($linkSync['links'] ?? null) ? count($linkSync['links']) : null,
+        'partial' => $partial || !empty($linkSync['error']),
     ];
 }
 
@@ -15213,64 +15218,6 @@ function ap_bsky_get_profile_pinned_post(int $ownerUserId): ?array
 }
 
 /**
- * Remove pinnedPost from the linked Bluesky actor profile.
- *
- * @return array{ok:bool,error?:string}
- */
-function ap_bsky_clear_profile_pinned_post(int $ownerUserId): array
-{
-    $row = ap_bsky_session_row($ownerUserId);
-    if ($row === null) {
-        return ['ok' => false, 'error' => 'Bluesky not connected'];
-    }
-    $tok = ap_bsky_access_token($ownerUserId, false);
-    if (empty($tok['ok'])) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-    }
-    if (empty($tok['ok'])) {
-        return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'No access token')];
-    }
-    $access = (string) $tok['access'];
-    $pds = rtrim((string) ($row['pds_host'] ?? AP_BSKY_DEFAULT_PDS), '/');
-    $did = (string) ($row['did'] ?? '');
-    if ($did === '') {
-        return ['ok' => false, 'error' => 'Missing DID'];
-    }
-    $existing = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
-        'repo' => $did,
-        'collection' => 'app.bsky.actor.profile',
-        'rkey' => 'self',
-    ], null, $access, 12);
-    $record = ['$type' => 'app.bsky.actor.profile'];
-    if (!empty($existing['ok']) && is_array($existing['json']['value'] ?? null)) {
-        $record = $existing['json']['value'];
-        $record['$type'] = 'app.bsky.actor.profile';
-    }
-    unset($record['pinnedPost']);
-    $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-        'repo' => $did,
-        'collection' => 'app.bsky.actor.profile',
-        'rkey' => 'self',
-        'record' => $record,
-    ], $access, 20);
-    if (empty($put['ok']) && (($put['status'] ?? 0) === 401)) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-        if (!empty($tok['ok'])) {
-            $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-                'repo' => $did,
-                'collection' => 'app.bsky.actor.profile',
-                'rkey' => 'self',
-                'record' => $record,
-            ], (string) $tok['access'], 20);
-        }
-    }
-    if (empty($put['ok'])) {
-        return ['ok' => false, 'error' => (string) ($put['error'] ?? 'putRecord failed')];
-    }
-    return ['ok' => true];
-}
-
-/**
  * After a Bluesky mirror lands for a note already pinned in VAAK, push pinnedPost.
  * Covers the race where Pin runs before crosspost finishes.
  */
@@ -15355,15 +15302,13 @@ function ap_bsky_sync_pin_to_bluesky(int $ownerUserId, bool $allowClear = false)
             'error' => 'No Bluesky twin for pinned post yet',
         ];
     }
-    $existing = ap_bsky_xrpc($pds, 'com.atproto.repo.getRecord', 'GET', [
-        'repo' => $did,
-        'collection' => 'app.bsky.actor.profile',
-        'rkey' => 'self',
-    ], null, $access, 12);
-    $record = ['$type' => 'app.bsky.actor.profile'];
-    if (!empty($existing['ok']) && is_array($existing['json']['value'] ?? null)) {
-        $record = $existing['json']['value'];
-        $record['$type'] = 'app.bsky.actor.profile';
+    $snapshot = ap_bsky_profile_read_for_update($pds, $did, $access, 12);
+    if (!$snapshot['ok']) {
+        return $snapshot;
+    }
+    $record = $snapshot['record'];
+    if ($pinRef === null && !array_key_exists('pinnedPost', $record)) {
+        return ['ok' => true, 'uri' => null, 'cleared' => true, 'skipped' => true];
     }
     // Already pinned to the same strongRef — treat as done (no putRecord / no retry).
     if ($pinRef !== null) {
@@ -15387,25 +15332,9 @@ function ap_bsky_sync_pin_to_bluesky(int $ownerUserId, bool $allowClear = false)
     } else {
         unset($record['pinnedPost']);
     }
-    $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-        'repo' => $did,
-        'collection' => 'app.bsky.actor.profile',
-        'rkey' => 'self',
-        'record' => $record,
-    ], $access, 20);
-    if (empty($put['ok']) && (($put['status'] ?? 0) === 401)) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-        if (!empty($tok['ok'])) {
-            $put = ap_bsky_xrpc($pds, 'com.atproto.repo.putRecord', 'POST', null, [
-                'repo' => $did,
-                'collection' => 'app.bsky.actor.profile',
-                'rkey' => 'self',
-                'record' => $record,
-            ], (string) $tok['access'], 20);
-        }
-    }
-    if (empty($put['ok'])) {
-        return ['ok' => false, 'error' => (string) ($put['error'] ?? 'putRecord failed')];
+    $put = ap_bsky_profile_write($ownerUserId, $pds, $did, $access, $record, $snapshot['cid']);
+    if (!$put['ok']) {
+        return $put;
     }
     return [
         'ok' => true,
@@ -17316,15 +17245,15 @@ function ap_bsky_subject_post_preview_text(string $subjectAtOrUrl, int $ownerUse
     $at = $subjectAtOrUrl;
     if (!str_starts_with($at, 'at://')) {
         $resolved = function_exists('ap_bsky_at_uri_from_any_url')
-            ? ap_bsky_at_uri_from_any_url($subjectAtOrUrl)
-            : (function_exists('ap_bsky_at_uri_from_https') ? ap_bsky_at_uri_from_https($subjectAtOrUrl, $ownerUserId) : null);
+            ? ap_bsky_at_uri_from_any_url($subjectAtOrUrl, false, $ownerUserId)
+            : (function_exists('ap_bsky_at_uri_from_https') ? ap_bsky_at_uri_from_https($subjectAtOrUrl, $ownerUserId, false) : null);
         if (is_string($resolved) && str_starts_with($resolved, 'at://')) {
             $at = $resolved;
         }
     }
     // Local twin (dual-publish or Bluesky→VAAK import).
     if ($ownerUserId > 0 && str_starts_with($at, 'at://')) {
-        $noteId = ap_bsky_local_note_id_for_at_uri($at, $ownerUserId);
+        $noteId = ap_bsky_local_note_id_for_at_uri($at, $ownerUserId, false);
         if (is_string($noteId) && str_starts_with($noteId, 'https://')
             && function_exists('ap_masto_status_by_note_id')) {
             $local = ap_masto_status_by_note_id($noteId);
@@ -17543,7 +17472,7 @@ function ap_bsky_interaction_is_twin_echo(
              WHERE owner_user_id = ?
                AND deleted_at IS NULL
                AND (actor_id = ? OR actor_id = ?)
-               AND object_id LIKE ?
+               AND object_id LIKE ? ESCAPE '!'
                AND (
                  lower(coalesce(activity_type, '')) IN ('like', 'announce', 'emojireact')
                  OR lower(coalesce(type, '')) IN ('like', 'announce', 'emojireact')
@@ -17554,7 +17483,7 @@ function ap_bsky_interaction_is_twin_echo(
             $ownerUserId,
             $localActor,
             $localActor . '/',
-            $localNoteId . '#' . $kind . '-%',
+            ap_outbox_prefix_pattern($localNoteId . '#' . $kind . '-'),
         ]);
         return (bool) $st->fetchColumn();
     } catch (Throwable $e) {

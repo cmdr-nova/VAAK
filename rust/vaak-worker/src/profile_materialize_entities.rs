@@ -165,7 +165,41 @@ mod tests{
   assert!(proof.require_current(&db).await.is_err(),"a changed cached actor must reject the admitted discovery");
   db.batch_execute(&format!("SET search_path TO public;DROP SCHEMA {schema} CASCADE")).await.unwrap();
  }
- #[test]fn actual_canonical_entity_helpers(){let reference:Value=serde_json::from_slice(&std::fs::read("/tmp/vaak-profile-entity-helper-reference.json").unwrap()).unwrap();let cases=reference["captures"].as_array().unwrap();assert_eq!(cases.len(),28);let mut counts=std::collections::HashMap::<String,usize>::new();for row in cases{*counts.entry(s(row,"helper").into()).or_default()+=1;let output=match s(row,"helper"){"plain_pack"=>plain_pack(s(row,"input")).unwrap(),"escaped_tags"=>{let(html,tags)=escaped_tags(s(row,"input"));json!([html,tags])},"html_tags"=>{let(html,tags)=html_tags(s(row,"input"));json!({"html":html,"tags":tags})},_=>panic!("unknown actual entity helper")};assert_eq!(output,row["expected"],"{} {:?}",row["helper"],row["input"]);}assert_eq!(counts.get("plain_pack"),Some(&11));assert_eq!(counts.get("escaped_tags"),Some(&11));assert_eq!(counts.get("html_tags"),Some(&6));}
+ #[test]
+ fn actual_canonical_entity_helpers() {
+     // Use this checkout's PHP output, never a stale capture from another build.
+     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/bin");
+     let output = std::process::Command::new(bin.join("php-policy-test"))
+         .arg(bin.join("local-profile-entity-helper-reference.php"))
+         .arg("-")
+         .output()
+         .expect("run PHP entity reference");
+     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+     let reference: Value = serde_json::from_slice(&output.stdout).unwrap();
+     let cases = reference["captures"].as_array().unwrap();
+     assert_eq!(cases.len(), 28);
+     let mut counts = std::collections::HashMap::<String, usize>::new();
+     for row in cases {
+         *counts.entry(s(row, "helper").into()).or_default() += 1;
+         let input = s(row, "input");
+         let actual = match s(row, "helper") {
+             "plain_pack" => plain_pack(input).unwrap(),
+             "escaped_tags" => {
+                 let (html, tags) = escaped_tags(input);
+                 json!([html, tags])
+             }
+             "html_tags" => {
+                 let (html, tags) = html_tags(input);
+                 json!({"html": html, "tags": tags})
+             }
+             _ => panic!("unknown actual entity helper"),
+         };
+         assert_eq!(actual, row["expected"], "{} {:?}", row["helper"], row["input"]);
+     }
+     assert_eq!(counts.get("plain_pack"), Some(&11));
+     assert_eq!(counts.get("escaped_tags"), Some(&11));
+     assert_eq!(counts.get("html_tags"), Some(&6));
+ }
  #[test]
  fn digit_only_hashtags_stay_plain_text() {
   // Ice Cubes embeds GET /statuses/842 for any same-server link ending in digits.

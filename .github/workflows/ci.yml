@@ -154,15 +154,12 @@ jobs:
       - name: Clippy
         working-directory: rust
         run: cargo clippy --workspace --locked --all-targets
-      # actual_canonical_entity_helpers reads /tmp/vaak-profile-entity-helper-reference.json,
-      # a machine-local oracle that is not in the repo and is not #[ignore].
-      # Every other non-ignored test runs.
       - name: Test
         working-directory: rust
         env:
           # Disposable DB. redis_util's integration test no-ops without this.
           VAAK_TEST_REDIS_URL: redis://127.0.0.1:6379/15
-        run: cargo test --workspace --locked -- --skip profile_materialize::entities::tests::actual_canonical_entity_helpers
+        run: cargo test --workspace --locked
 
   php-rust-parity:
     name: PHP vs Rust parity

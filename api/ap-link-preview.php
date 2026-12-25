@@ -867,10 +867,10 @@ function ap_link_preview_url_in_site_notes(string $url, int $scan = 100): bool
     }
     $st = ap_db()->prepare(
         "SELECT content FROM outbox_notes
-         WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public'
+         WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') = 'public'
          ORDER BY published DESC LIMIT " . max(1, min(500, $scan))
     );
-    $st->execute(['https://mkultra.monster/users/cmdr_nova/notes/%']);
+    $st->execute([ap_outbox_prefix_pattern('https://mkultra.monster/users/cmdr_nova/notes/')]);
     foreach ($st->fetchAll() as $row) {
         if (in_array($want, ap_link_preview_extract_all_urls((string) ($row['content'] ?? ''), false), true)) {
             return true;

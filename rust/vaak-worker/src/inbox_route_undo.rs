@@ -155,6 +155,8 @@ fn result_for(kind: &str) -> &'static str {
     }
 }
 
+const LEGACY_OR_STABLE: &str = "deleted_at IS NULL AND (object_id = $1 OR ((actor_id = $2 OR actor_id = $3) AND object_id ^@ $4))";
+
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     db: &mut Client,
@@ -195,15 +197,16 @@ async fn apply(
         if !actor.is_empty() && !target.is_empty() {
             let stable = stable_interaction_id(target, actor, plan.kind);
             let slash = format!("{actor}/");
-            // Not escaped, as in PHP.
-            let like = format!("{target}#{}-%", plan.kind);
-            let filter = "deleted_at IS NULL AND (object_id = $1 OR ((actor_id = $2 OR actor_id = $3) AND object_id LIKE $4))";
+            // Legacy interaction IDs have a suffix. Match the target literally,
+            // including underscores in local handles and remote object keys.
+            let prefix = format!("{target}#{}-", plan.kind);
+            let filter = LEGACY_OR_STABLE;
             owner_rows(
-                tx.query(&format!("SELECT DISTINCT owner_user_id::bigint FROM mentions WHERE {filter}"), &[&stable, &actor, &slash, &like])
+                tx.query(&format!("SELECT DISTINCT owner_user_id::bigint FROM mentions WHERE {filter}"), &[&stable, &actor, &slash, &prefix])
                     .await?,
             );
             touched += tx
-                .execute(&format!("UPDATE mentions SET deleted_at = $5 WHERE {filter}"), &[&stable, &actor, &slash, &like, &now])
+                .execute(&format!("UPDATE mentions SET deleted_at = $5 WHERE {filter}"), &[&stable, &actor, &slash, &prefix, &now])
                 .await? as i64;
         }
         // ap_events_mark_interaction_undone($innerType, $who, $target, $innerId).
@@ -245,6 +248,23 @@ async fn apply(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "requires PROFILE_TEST_DATABASE_URL for temporary tables"]
+    async fn literal_interaction_undo() -> anyhow::Result<()> {
+        let url = std::env::var("PROFILE_TEST_DATABASE_URL")?;
+        let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        db.batch_execute("CREATE TEMP TABLE mentions(actor_id text, object_id text, deleted_at text);
+            INSERT INTO mentions VALUES ('actor','a_b/50%#like-old',NULL),
+                                        ('actor','axb/50%#like-old',NULL),
+                                        ('actor','a_b/500#like-old',NULL),
+                                        ('other','a_b/50%#like-old',NULL)").await?;
+        let sql = format!("UPDATE mentions SET deleted_at = 'now' WHERE {} RETURNING object_id", super::LEGACY_OR_STABLE);
+        let row = db.query_one(&sql, &[&"stable", &"actor", &"actor/", &"a_b/50%#like-"]).await?;
+        assert_eq!(row.get::<_, String>(0), "a_b/50%#like-old");
+        Ok(())
+    }
 
     #[test]
     fn stable_id_matches_php() {

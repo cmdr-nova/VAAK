@@ -50,12 +50,12 @@ pub(crate) fn status_shape(raw:&str)->bool{
  captures(r"(?i)/(?:statuses|posts|notes|objects|notice|activity|videos/watch|w)/[A-Za-z0-9_-]+",path).is_some()||captures(r"/@[^/]+/[0-9A-Za-z_-]+$",path).is_some()||captures(r"/post/[0-9]+",path).is_some()||(host.contains("threads.net")&&path.contains("/post/"))
 }
 pub(crate) fn direct_at_uri(raw:&str)->Option<String>{
- let url=crate::library::card::php_trim(raw);
- if url.starts_with("at://"){return captures(r"^at://[^/]+/app\.bsky\.feed\.post/[A-Za-z0-9]+",url).map(|_|url.into())}
- if let Some(c)=captures(r"(?i)(?:^|/)(?:convert/ap/)?at://(did:[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)(?:[/?#]|$)",url){return Some(format!("at://{}/app.bsky.feed.post/{}",c[0],c[1]))}
- if let Some(c)=captures(r"(?i)at%3A%2F%2F(did%3A[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)",url){return Some(format!("at://{}/app.bsky.feed.post/{}",crate::hidden::raw_percent_decode(&c[0]),c[1]))}
- let web=if url.starts_with("https://bsky.app/"){url.to_owned()}else if let Some(c)=captures(r"(?i)^https://bsky\.brid\.gy/r/(https://bsky\.app/.+)$",url){c[0].clone()}else{return None};
- let c=captures(r"(?i)^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)",&web)?;let actor=crate::hidden::raw_percent_decode(&c[0]);let key=crate::hidden::raw_percent_decode(&c[1]);actor.starts_with("did:").then(||format!("at://{actor}/app.bsky.feed.post/{key}"))
+ let url = crate::library::card::php_trim(raw);
+ let owners = crate::bsky_post_identity::Owners::default();
+ if let Some(encoded) = url.strip_prefix("https://bsky.brid.gy/convert/ap/at%3A%2F%2F") {
+     return owners.resolve(&format!("at://{}", crate::hidden::raw_percent_decode(encoded)));
+ }
+ owners.resolve(url)
 }
 struct BudgetBoundGrant<'a>{current:&'a dyn CurrentQuoteGrant,deadline:Option<f64>}
 impl CurrentQuoteGrant for BudgetBoundGrant<'_>{fn require_current(&self)->GrantFuture<'_>{self.current.require_current()}fn bsky_budget_remaining(&self)->Option<f64>{self.deadline.map(|deadline|deadline-std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|v|v.as_secs_f64()).unwrap_or(0.0)).or_else(||self.current.bsky_budget_remaining())}}
@@ -92,9 +92,16 @@ impl QuoteWarmContext{
  }
  async fn at_uri(&self,db:&Client,url:&str,grant:&dyn CurrentQuoteGrant)->Result<Option<String>>{
   if let Some(uri)=direct_at_uri(url){return Ok(Some(uri))}
-  let web=if url.starts_with("https://bsky.app/"){url.to_owned()}else if let Some(c)=captures(r"(?i)^https://bsky\.brid\.gy/r/(https://bsky\.app/.+)$",url){c[0].clone()}else{return Ok(None)};
-  let Some(c)=captures(r"(?i)^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)",&web)else{return Ok(None)};let actor=crate::hidden::raw_percent_decode(&c[0]);let key=crate::hidden::raw_percent_decode(&c[1]);
-  for(sql,params)in [("SELECT bsky_uri FROM bsky_crossposts WHERE bsky_uri LIKE $1 LIMIT 1",vec![format!("%/app.bsky.feed.post/{key}")]),("SELECT bsky_uri, COALESCE(author_handle, '') FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = $1 AND lower(author_handle)=lower($2) LIMIT 1",vec![key.clone(),actor.clone()]),("SELECT bsky_uri, COALESCE(author_handle, '') FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = $1 LIMIT 1",vec![key.clone()])]{grant.require_current().await?;let refs=params.iter().map(|v|v as &(dyn tokio_postgres::types::ToSql+Sync)).collect::<Vec<_>>();let row=db.query_opt(sql,&refs).await;grant.require_current().await?;if let Some(row)=row.ok().flatten(){if let Some(uri)=row.get::<_,Option<String>>(0).filter(|s|!s.is_empty()&&s!="0"){if sql.contains("crossposts")||uri.starts_with("at://"){return Ok(Some(uri))}}}}
+  let web = url.to_owned();
+  let Some((actor, key)) = crate::bsky_post_identity::parts(&web) else { return Ok(None) };
+  grant.require_current().await?;
+  let matched = crate::home_hydrate_ranked::resolve_bsky_targets(db, std::slice::from_ref(&web)).await;
+  grant.require_current().await?;
+  if let Ok(mut hits) = matched {
+      if let Some(uri) = hits.remove(&web) {
+          return Ok(Some(uri));
+      }
+  }
   grant.require_current().await?;anyhow::ensure!(self.bsky_budget_deadline.is_none_or(f64::is_finite),"invalid server-bound Bluesky budget deadline");let bound=BudgetBoundGrant{current:grant,deadline:self.bsky_budget_deadline};let did=self.transport.resolve_handle(&actor,&bound).await?;grant.require_current().await?;Ok(did.filter(|s|s.starts_with("did:")).map(|s|format!("at://{s}/app.bsky.feed.post/{key}")))
  }
  pub(crate) async fn warm(&self,db:&Client,raw:&str,owner:i64,now:i64,grant:&dyn CurrentQuoteGrant)->Result<QuoteWarmEffects>{crate::profile_bridge::timed(crate::profile_bridge::Stage::Warm,self.warm_untimed(db,raw,owner,now,grant)).await}
@@ -174,6 +181,8 @@ impl QuoteWarmTransport for ProcessQuoteTransport{
  }
  #[tokio::test]#[ignore="actual PHP cache resolver and disposable PostgreSQL"]async fn actual_quote_handle_cache_reference()->Result<()>{
   let reference:serde_json::Value=serde_json::from_slice(&std::fs::read("/tmp/vaak-profile-quote-handle-cache-reference.json")?)?;let(db,connection)=tokio_postgres::connect(&std::env::var("PROFILE_FIXTURE_DB").unwrap_or_else(|_|"host=/tmp/vaak-library-facts-pg-socket user=postgres dbname=postgres".into()),tokio_postgres::NoTls).await?;let task=tokio::spawn(async move{connection.await.unwrap()});let schema=format!("profile_quote_handle_{}",std::process::id());db.batch_execute(&format!("CREATE SCHEMA {schema};SET search_path={schema};CREATE TABLE bsky_crossposts(bsky_uri TEXT);CREATE TABLE bsky_posts(bsky_uri TEXT,author_handle TEXT)")).await?;
+  db.batch_execute("CREATE TEMP TABLE bsky_actor_profiles(actor_ref text primary key, did text, profile_json text, updated_at text)").await?;
+  db.execute(r#"INSERT INTO bsky_actor_profiles VALUES ('alice.test','did:plc:cached','{"did":"did:plc:cached","handle":"alice.test"}',$1)"#, &[&chrono::Utc::now().to_rfc3339()]).await?;
   struct Resolver{calls:std::sync::Mutex<Vec<serde_json::Value>>}impl QuoteWarmTransport for Resolver{fn quote_process<'a>(&'a self,_:&'a str,_:&'a dyn CurrentQuoteGrant)->EffectFuture<'a>{Box::pin(async{panic!("cache lookup must not dispatch")})}fn bsky_warm<'a>(&'a self,_:&'a str,_:i64,_:i64,_:&'a dyn CurrentQuoteGrant)->EffectFuture<'a>{Box::pin(async{panic!("cache lookup must not enqueue")})}fn resolve_handle<'a>(&'a self,handle:&'a str,grant:&'a dyn CurrentQuoteGrant)->Pin<Box<dyn Future<Output=Result<Option<String>>>+Send+'a>>{Box::pin(async move{grant.require_current().await?;self.calls.lock().unwrap().push(serde_json::json!({"handle":handle,"owner":0}));Ok(Some("did:plc:network".into()))})}}
   let mut captures=Vec::new();for case in reference["captures"].as_array().unwrap(){db.batch_execute("DELETE FROM bsky_crossposts;DELETE FROM bsky_posts").await?;if let Some(uri)=case["crosspost"].as_str(){db.execute("INSERT INTO bsky_crossposts VALUES($1)",&[&uri]).await?;}if let Some(uri)=case["cached"].as_str(){db.execute("INSERT INTO bsky_posts VALUES($1,$2)",&[&uri,&case["author"].as_str()]).await?;}let transport=std::sync::Arc::new(Resolver{calls:Default::default()});let context=QuoteWarmContext::new(transport.clone());let result=context.at_uri(&db,case["url"].as_str().unwrap(),&Allowed).await?;assert_eq!(serde_json::to_value(&result)?,case["result"]);let calls=transport.calls.lock().unwrap().clone();assert_eq!(serde_json::to_value(&calls)?,case["resolve"]);captures.push(serde_json::json!({"case":case["case"],"result":result,"resolve":calls}));}db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).await?;drop(db);task.abort();std::fs::write("/tmp/vaak-profile-quote-handle-cache-native.json",serde_json::to_vec_pretty(&serde_json::json!({"captures":captures}))?)?;assert_eq!(captures.len(),6);Ok(())
  }

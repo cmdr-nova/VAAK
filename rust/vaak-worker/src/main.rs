@@ -88,6 +88,7 @@ mod self_thread;
 mod actor_warm;
 mod bsky_gone;
 mod bsky_observations;
+mod bsky_post_identity;
 mod thin_media;
 mod thin_media_warm;
 mod timeline;

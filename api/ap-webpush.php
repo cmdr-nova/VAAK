@@ -779,28 +779,3 @@ function ap_webpush_browser_unsubscribe(int $userId, string $endpoint): bool
         ->execute([ap_db_now(), $tokenId]);
     return true;
 }
-
-/**
- * Whether this user currently has any active browser/app push subscription.
- */
-function ap_webpush_user_has_subscription(int $userId): bool
-{
-    if ($userId < 1) {
-        return false;
-    }
-    try {
-        ap_webpush_migrate();
-        $cmdrId = function_exists('ap_db_cmdr_nova_user_id') ? ap_db_cmdr_nova_user_id() : 1;
-        $st = ap_db()->prepare(
-            'SELECT 1 FROM push_subscriptions s
-             INNER JOIN oauth_tokens t ON t.id = s.token_id
-             WHERE t.revoked_at IS NULL
-               AND (t.user_id = ? OR (t.user_id IS NULL AND ? = ?))
-             LIMIT 1'
-        );
-        $st->execute([$userId, $userId, $cmdrId]);
-        return (bool) $st->fetchColumn();
-    } catch (Throwable $e) {
-        return false;
-    }
-}

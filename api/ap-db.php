@@ -7004,30 +7004,6 @@ function ap_mention_store(array $row): void
 }
 
 /**
- * Mentions for one local account (newest first).
- *
- * @return list<array<string,mixed>>
- */
-function ap_mentions_list(int $limit = 120, ?int $ownerUserId = null): array
-{
-    $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
-    if ($ownerUserId < 1) {
-        return [];
-    }
-    $limit = max(1, min(250, $limit));
-    try {
-        $st = ap_db()->prepare(
-            'SELECT * FROM mentions WHERE owner_user_id = ? AND deleted_at IS NULL
-             ORDER BY id DESC LIMIT ?'
-        );
-        $st->execute([$ownerUserId, $limit]);
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
-    }
-}
-
-/**
  * Soft-delete a mention by exact object_id, and any suffix rows (e.g. #quote- / #like-).
  *
  * @return int number of rows soft-deleted
@@ -8214,12 +8190,12 @@ function ap_mention_soft_delete_interaction(string $actorId, string $targetObjec
 
     if ($actorId !== '' && $targetObjectId !== '' && in_array($kind, ['like', 'reblog', 'quote', 'update'], true)) {
         $stableId = ap_mention_interaction_object_id($targetObjectId, $actorId, $kind);
-        $likePattern = $targetObjectId . '#' . $kind . '-%';
+        $likePattern = ap_outbox_prefix_pattern($targetObjectId . '#' . $kind . '-');
         if (function_exists('ap_mention_active_owner_ids')) {
             $owners = array_merge($owners, ap_mention_active_owner_ids(
                 'SELECT DISTINCT owner_user_id FROM mentions WHERE deleted_at IS NULL AND (
                    object_id = ?
-                   OR ((actor_id = ? OR actor_id = ?) AND object_id LIKE ?)
+                   OR ((actor_id = ? OR actor_id = ?) AND object_id LIKE ? ESCAPE \'!\')
                  )',
                 [$stableId, $actorId, $actorId . '/', $likePattern]
             ));
@@ -8229,7 +8205,7 @@ function ap_mention_soft_delete_interaction(string $actorId, string $targetObjec
             'UPDATE mentions SET deleted_at = ?
              WHERE deleted_at IS NULL AND (
                object_id = ?
-               OR ((actor_id = ? OR actor_id = ?) AND object_id LIKE ?)
+               OR ((actor_id = ? OR actor_id = ?) AND object_id LIKE ? ESCAPE \'!\')
              )'
         );
         $st->execute([$now, $stableId, $actorId, $actorId . '/', $likePattern]);
@@ -8324,9 +8300,9 @@ function ap_mention_soft_delete_linked_bsky_twin_echo(
                  WHERE owner_user_id = ?
                    AND deleted_at IS NULL
                    AND (actor_id = ? OR actor_id = ?)
-                   AND object_id LIKE ?'
+                   AND object_id LIKE ? ESCAPE \'!\''
             );
-            $st->execute([$now, $ownerUserId, $bskyActor, $bskyActor . '/', $localNoteId . '#' . $kind . '-%']);
+            $st->execute([$now, $ownerUserId, $bskyActor, $bskyActor . '/', ap_outbox_prefix_pattern($localNoteId . '#' . $kind . '-')]);
             $touched += $st->rowCount();
         }
     } catch (Throwable $e) {
@@ -8555,41 +8531,28 @@ function ap_blog_posts_list(string $actorKey, bool $publishedOnly = true, int $l
 }
 
 /**
- * Cursor variant for public profile infinite scroll. The published timestamp
- * plus numeric row id provides a stable tie-breaker when new posts arrive.
- * @return list<array<string,mixed>>
+ * Claude: the web rail only displays up to 99+. Keep this local count separate
+ * from Rust you.rs draft hydration and the public profile's published count.
  */
-function ap_blog_posts_list_after(string $actorKey, bool $publishedOnly, int $limit, string $beforePublished, int $beforeId): array
+function ap_blog_draft_badge_count(int $ownerUserId, string $actorKey): int
 {
-    $actorKey = strtolower(preg_replace('/[^a-z0-9_]/', '', $actorKey) ?? '');
-    $beforePublished = trim($beforePublished);
-    if ($actorKey === '' || $beforePublished === '' || $beforeId < 1) {
-        return [];
+    $actorKey = strtolower(trim($actorKey));
+    if ($ownerUserId < 1 || $actorKey === '') {
+        return 0;
     }
-    $limit = max(1, min(200, $limit));
     try {
-        $sql = 'SELECT * FROM vaak_blog_posts WHERE actor_key = ?';
-        $params = [$actorKey];
-        if ($publishedOnly) {
-            $sql .= " AND status = 'published'";
-        }
-        $sql .= ' AND (COALESCE(published_at, updated_at) < ?'
-            . ' OR (COALESCE(published_at, updated_at) = ? AND id < ?))'
-            . ' ORDER BY COALESCE(published_at, updated_at) DESC, id DESC LIMIT ' . $limit;
-        $params[] = $beforePublished;
-        $params[] = $beforePublished;
-        $params[] = $beforeId;
-        $st = ap_db()->prepare($sql);
-        $st->execute($params);
-        $rows = $st->fetchAll() ?: [];
-        foreach ($rows as &$row) {
-            $row['tags'] = ap_blog_tags_decode($row['tags_json'] ?? '[]');
-        }
-        unset($row);
-        return $rows;
+        $st = ap_db()->prepare(
+            "SELECT COUNT(*) FROM (
+                SELECT 1 FROM vaak_blog_posts
+                WHERE actor_key = ? AND owner_user_id = ? AND status = 'draft'
+                LIMIT 100
+            ) AS badge_drafts"
+        );
+        $st->execute([$actorKey, $ownerUserId]);
+        return (int) $st->fetchColumn();
     } catch (Throwable $e) {
-        error_log('[ap-db] blog cursor list: ' . $e->getMessage());
-        return [];
+        error_log('[ap-db] blog draft badge: ' . $e->getMessage());
+        return 0;
     }
 }
 
@@ -8679,26 +8642,6 @@ function ap_blog_create(
         return ap_blog_post_get($actorKey, $slug, false);
     } catch (Throwable $e) {
         error_log('[ap-db] blog create: ' . $e->getMessage());
-        return null;
-    }
-}
-
-/** @param list<string> $tags */
-function ap_blog_update_draft(int $ownerUserId, string $actorKey, string $slug, string $title, string $category, array $tags, string $body, string $excerpt): ?array
-{
-    if ($ownerUserId < 1 || $actorKey === '' || $slug === '' || trim($title) === '' || trim($body) === '') {
-        return null;
-    }
-    try {
-        $st = ap_db()->prepare(
-            "UPDATE vaak_blog_posts
-             SET title = ?, category = ?, tags_json = ?, body_markdown = ?, excerpt = ?, updated_at = ?
-             WHERE owner_user_id = ? AND actor_key = ? AND slug = ? AND status = 'draft'"
-        );
-        $st->execute([$title, $category, json_encode(array_values($tags), JSON_UNESCAPED_UNICODE), $body, $excerpt, ap_db_now(), $ownerUserId, $actorKey, $slug]);
-        return ap_blog_post_get($actorKey, $slug, false);
-    } catch (Throwable $e) {
-        error_log('[ap-db] blog draft update: ' . $e->getMessage());
         return null;
     }
 }
@@ -8839,28 +8782,10 @@ function ap_blog_scheduled_rows(int $limit = 50): array
     }
 }
 
-/** Latest public outbox notes, optionally excluding kinds (e.g. blog shares). */
-function ap_outbox_list_public(int $limit = 20, array $excludeKinds = ['blog'], string $actorKey = 'cmdr_nova'): array
+/** Literal prefix for LIKE ? ESCAPE '!'. Match Rust profile_source and keep escapes out of IDs. */
+function ap_outbox_prefix_pattern(string $prefix): string
 {
-    $limit = max(1, min(50, $limit));
-    $rows = ap_outbox_list(80, $actorKey);
-    $out = [];
-    foreach ($rows as $row) {
-        $kind = (string) ($row['kind'] ?? 'compose');
-        // Back-compat: detect blog shares by content marker
-        if ($kind === 'compose' && is_string($row['content'] ?? null)
-            && (str_contains($row['content'], 'Read on mkultra.monster') || str_contains($row['content'], 'Today on NovaLandia:'))) {
-            $kind = 'blog';
-        }
-        if (in_array($kind, $excludeKinds, true)) {
-            continue;
-        }
-        $out[] = $row;
-        if (count($out) >= $limit) {
-            break;
-        }
-    }
-    return $out;
+    return strtr($prefix, ['!' => '!!', '_' => '!_', '%' => '!%']) . '%';
 }
 
 function ap_outbox_list(int $limit = 50, ?string $actorKey = null): array
@@ -8870,9 +8795,9 @@ function ap_outbox_list(int $limit = 50, ?string $actorKey = null): array
         $actorKey = strtolower(trim($actorKey));
         $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
         $stmt = ap_db()->prepare(
-            'SELECT * FROM outbox_notes WHERE id LIKE ? ORDER BY published DESC LIMIT ?'
+            "SELECT * FROM outbox_notes WHERE id LIKE ? ESCAPE '!' ORDER BY published DESC LIMIT ?"
         );
-        $stmt->execute([$prefix . '%', $limit]);
+        $stmt->execute([ap_outbox_prefix_pattern($prefix), $limit]);
         return $stmt->fetchAll() ?: [];
     }
     $stmt = ap_db()->prepare('SELECT * FROM outbox_notes ORDER BY published DESC LIMIT ?');
@@ -8887,8 +8812,8 @@ function ap_outbox_list_page(int $limit = 40, int $offset = 0, ?string $actorKey
     $offset = max(0, $offset);
     if ($actorKey !== null && $actorKey !== '') {
         $prefix = 'https://mkultra.monster/users/' . rawurlencode(strtolower(trim($actorKey))) . '/';
-        $stmt = ap_db()->prepare('SELECT * FROM outbox_notes WHERE id LIKE ? ORDER BY published DESC LIMIT ? OFFSET ?');
-        $stmt->execute([$prefix . '%', $limit, $offset]);
+        $stmt = ap_db()->prepare("SELECT * FROM outbox_notes WHERE id LIKE ? ESCAPE '!' ORDER BY published DESC LIMIT ? OFFSET ?");
+        $stmt->execute([ap_outbox_prefix_pattern($prefix), $limit, $offset]);
         return $stmt->fetchAll() ?: [];
     }
     $stmt = ap_db()->prepare('SELECT * FROM outbox_notes ORDER BY published DESC LIMIT ? OFFSET ?');
@@ -8931,65 +8856,7 @@ function ap_outbox_profile_reply_predicate(bool $replies): string
 {
     return $replies
         ? "TRIM(COALESCE(in_reply_to, '')) <> ''"
-        : "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%'))";
-}
-
-/**
- * One public Posts page for the /users/ HTML profile. Top-level notes only:
- * that page drops every reply again after this LIMIT, so self-replies stay
- * off here (the in-app profile uses ap_local_profile_tab_page instead).
- * LIMIT/OFFSET apply after the reply-count predicate, so replies between
- * posts do not shorten the page or end the cursor.
- *
- * @return list<array<string,mixed>>
- */
-function ap_outbox_posts_list_page(string $actorKey, int $limit = 40, int $offset = 0): array
-{
-    $actorKey = strtolower(trim($actorKey));
-    // The public HTML Posts tab loads a prefix and slices the merged page.
-    // A 200-row cap made every page after that prefix empty.
-    $limit = max(1, min(5000, $limit));
-    $offset = max(0, $offset);
-    if ($actorKey === '') {
-        return [];
-    }
-    $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
-    try {
-        $st = ap_db()->prepare(
-            "SELECT * FROM outbox_notes
-             WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public'
-               AND TRIM(COALESCE(in_reply_to, '')) = ''
-             ORDER BY published DESC LIMIT ? OFFSET ?"
-        );
-        $st->execute([$prefix . '%', $limit, $offset]);
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
-    }
-}
-
-/** @return list<array<string,mixed>> */
-function ap_outbox_replies_list_page(string $actorKey, int $limit = 40, int $offset = 0): array
-{
-    $actorKey = strtolower(trim($actorKey));
-    $limit = max(1, min(200, $limit));
-    $offset = max(0, $offset);
-    if ($actorKey === '') {
-        return [];
-    }
-    $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
-    try {
-        $st = ap_db()->prepare(
-            "SELECT * FROM outbox_notes
-             WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public'
-               AND TRIM(COALESCE(in_reply_to, '')) <> ''
-             ORDER BY published DESC LIMIT ? OFFSET ?"
-        );
-        $st->execute([$prefix . '%', $limit, $offset]);
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
-    }
+        : "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%') ESCAPE '!')";
 }
 
 function ap_outbox_replies_count(string $actorKey): int
@@ -9010,9 +8877,9 @@ function ap_outbox_replies_count(string $actorKey): int
         // Public profile tabs list only public notes with a real in_reply_to.
         // Hashtag and top-level @mention markup are not replies.
         $st = ap_db()->prepare(
-            "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public' AND TRIM(COALESCE(in_reply_to, '')) <> ''"
+            "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') = 'public' AND TRIM(COALESCE(in_reply_to, '')) <> ''"
         );
-        $st->execute([$prefix . '%']);
+        $st->execute([ap_outbox_prefix_pattern($prefix)]);
         $count = max(0, (int) $st->fetchColumn());
         if (function_exists('ap_redis_json_set')) {
             ap_redis_json_set($key, ['count' => $count], 60);
@@ -9020,8 +8887,8 @@ function ap_outbox_replies_count(string $actorKey): int
         return $count;
     } catch (Throwable $e) {
         try {
-            $st = ap_db()->prepare('SELECT in_reply_to, visibility FROM outbox_notes WHERE id LIKE ?');
-            $st->execute([$prefix . '%']);
+            $st = ap_db()->prepare("SELECT in_reply_to, visibility FROM outbox_notes WHERE id LIKE ? ESCAPE '!'");
+            $st->execute([ap_outbox_prefix_pattern($prefix)]);
             $count = 0;
             foreach ($st->fetchAll() ?: [] as $row) {
                 if (!is_array($row) || !ap_outbox_note_is_reply($row) || !ap_outbox_note_on_public_profile($row)) {
@@ -9033,29 +8900,6 @@ function ap_outbox_replies_count(string $actorKey): int
         } catch (Throwable $e2) {
             return 0;
         }
-    }
-}
-
-/** @return list<array<string,mixed>> */
-function ap_outbox_media_list_page(string $actorKey, int $limit = 40, int $offset = 0): array
-{
-    $actorKey = strtolower(trim($actorKey));
-    $limit = max(1, min(200, $limit));
-    $offset = max(0, $offset);
-    if ($actorKey === '') {
-        return [];
-    }
-    $prefix = 'https://mkultra.monster/users/' . rawurlencode($actorKey) . '/';
-    try {
-        $st = ap_db()->prepare(
-            'SELECT * FROM outbox_notes
-             WHERE id LIKE ? AND COALESCE(visibility, \'public\') = \'public\' AND raw_create_json LIKE \'%"attachment"%\'
-             ORDER BY published DESC LIMIT ? OFFSET ?'
-        );
-        $st->execute([$prefix . '%', $limit, $offset]);
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
     }
 }
 
@@ -9076,9 +8920,9 @@ function ap_outbox_media_count(string $actorKey): int
     try {
         $st = ap_db()->prepare(
             'SELECT COUNT(*) FROM outbox_notes
-             WHERE id LIKE ? AND COALESCE(visibility, \'public\') = \'public\' AND raw_create_json LIKE \'%"attachment"%\''
+             WHERE id LIKE ? ESCAPE \'!\' AND COALESCE(visibility, \'public\') = \'public\' AND raw_create_json LIKE \'%"attachment"%\''
         );
-        $st->execute([$prefix . '%']);
+        $st->execute([ap_outbox_prefix_pattern($prefix)]);
         $count = max(0, (int) $st->fetchColumn());
         if (function_exists('ap_redis_json_set')) {
             ap_redis_json_set($key, ['count' => $count], 60);
@@ -9096,7 +8940,7 @@ function ap_outbox_count_for_actor(string $actorKey): int
     return ap_outbox_cached_count(
         $actorKey,
         'vaak:profile:outbox-count:v2:',
-        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public'"
+        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') = 'public'"
     );
 }
 
@@ -9106,7 +8950,7 @@ function ap_outbox_count_all_for_actor(string $actorKey): int
     return ap_outbox_cached_count(
         $actorKey,
         'vaak:profile:outbox-count:v1:',
-        'SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ?'
+        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? ESCAPE '!'"
     );
 }
 
@@ -9119,7 +8963,7 @@ function ap_outbox_self_replies_count(string $actorKey): int
     return ap_outbox_cached_count(
         $actorKey,
         'vaak:profile:self-replies-count:v1:',
-        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public' AND TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%')"
+        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') = 'public' AND TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%') ESCAPE '!'"
     );
 }
 
@@ -9140,7 +8984,7 @@ function ap_outbox_cached_count(string $actorKey, string $cachePrefix, string $s
     try {
         $st = ap_db()->prepare($sql);
         // Every placeholder in these count queries takes the id prefix.
-        $st->execute(array_fill(0, max(1, substr_count($sql, '?')), $prefix . '%'));
+        $st->execute(array_fill(0, max(1, substr_count($sql, '?')), ap_outbox_prefix_pattern($prefix)));
         $count = max(0, (int) $st->fetchColumn());
         if (function_exists('ap_redis_json_set')) {
             ap_redis_json_set($key, ['count' => $count], 60);
@@ -9270,11 +9114,11 @@ function ap_outbox_shared_list_page(string $actorKey, int $limit = 50, int $offs
     try {
         $st = ap_db()->prepare(
             "SELECT * FROM outbox_notes
-             WHERE id LIKE ? AND COALESCE(visibility, 'public') IN ('public', 'unlisted')
+             WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') IN ('public', 'unlisted')
                AND " . ap_outbox_not_bsky_thread_sql() . "
              ORDER BY published DESC LIMIT ? OFFSET ?"
         );
-        $st->execute([$prefix . '%', $limit, $offset]);
+        $st->execute([ap_outbox_prefix_pattern($prefix), $limit, $offset]);
         return ap_outbox_drop_bluesky_thread_rows($st->fetchAll() ?: []);
     } catch (Throwable $e) {
         return [];
@@ -9286,7 +9130,7 @@ function ap_outbox_shared_count(string $actorKey): int
     return ap_outbox_cached_count(
         $actorKey,
         'vaak:profile:outbox-shared-count:v1:',
-        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility, 'public') IN ('public', 'unlisted') AND "
+        "SELECT COUNT(*) FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') IN ('public', 'unlisted') AND "
             . ap_outbox_not_bsky_thread_sql()
     );
 }
@@ -9335,33 +9179,21 @@ function ap_local_profile_tab_page(
             $st = $db->prepare($sql);
             $st->execute([$actorId, $actorId . '/', $limit + 1, $offset]);
             $rows = $st->fetchAll() ?: [];
-        } elseif ($tab === 'media') {
-            $st = $db->prepare(
-                "SELECT * FROM outbox_notes
-                 WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public' AND raw_create_json LIKE '%\"attachment\"%'
-                 ORDER BY published DESC LIMIT ? OFFSET ?"
-            );
-            $st->execute([$prefix . '%', $limit + 1, $offset]);
-            $rows = $st->fetchAll() ?: [];
-        } elseif ($tab === 'replies') {
-            $st = $db->prepare(
-                "SELECT * FROM outbox_notes
-                 WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public'
-                   AND TRIM(COALESCE(in_reply_to, '')) <> ''
-                 ORDER BY published DESC LIMIT ? OFFSET ?"
-            );
-            $st->execute([$prefix . '%', $limit + 1, $offset]);
-            $rows = $st->fetchAll() ?: [];
         } else {
-            // Posts include self-replies (thread continuations); see
-            // ap_outbox_profile_reply_predicate().
+            // Match Rust profile_source::select. Filter before LIMIT so the
+            // next offset never counts another actor or a different tab.
+            $predicate = $tab === 'media'
+                ? "raw_create_json LIKE '%\"attachment\"%'"
+                : ap_outbox_profile_reply_predicate($tab === 'replies');
+            $pattern = ap_outbox_prefix_pattern($prefix);
+            $params = $tab === 'posts' ? [$pattern, $pattern] : [$pattern];
             $st = $db->prepare(
                 "SELECT * FROM outbox_notes
-                 WHERE id LIKE ? AND COALESCE(visibility, 'public') = 'public'
-                   AND (TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%'))
+                 WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility, 'public') = 'public'
+                   AND $predicate
                  ORDER BY published DESC LIMIT ? OFFSET ?"
             );
-            $st->execute([$prefix . '%', $prefix . '%', $limit + 1, $offset]);
+            $st->execute([...$params, $limit + 1, $offset]);
             $rows = $st->fetchAll() ?: [];
         }
         $hasMore = count($rows) > $limit;
@@ -11616,12 +11448,13 @@ function ap_block_apply_side_effects(string $scope, string $value, string $kind 
 
     if ($scope === 'domain') {
         if ($kind !== 'mute') {
+            $subdomains = '%.' . strtr($value, ['!' => '!!', '_' => '!_', '%' => '!%']);
             try {
                 $st = $db->prepare(
                     'SELECT owner_actor_id, actor_id FROM following
-                     WHERE host = ? OR host LIKE ?'
+                     WHERE host = ? OR host LIKE ? ESCAPE \'!\''
                 );
-                $st->execute([$value, '%.' . $value]);
+                $st->execute([$value, $subdomains]);
                 foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
                     $local = rtrim((string) ($row['owner_actor_id'] ?? ''), '/');
                     $target = rtrim((string) ($row['actor_id'] ?? ''), '/');
@@ -11632,19 +11465,19 @@ function ap_block_apply_side_effects(string $scope, string $value, string $kind 
             } catch (Throwable $e) {
                 // fall through to deletes
             }
-            $st = $db->prepare('DELETE FROM followers WHERE host = ? OR host LIKE ?');
-            $st->execute([$value, '%.' . $value]);
+            $st = $db->prepare('DELETE FROM followers WHERE host = ? OR host LIKE ? ESCAPE \'!\'');
+            $st->execute([$value, $subdomains]);
             $followers = $st->rowCount();
-            $st = $db->prepare('DELETE FROM following WHERE host = ? OR host LIKE ?');
-            $st->execute([$value, '%.' . $value]);
+            $st = $db->prepare('DELETE FROM following WHERE host = ? OR host LIKE ? ESCAPE \'!\'');
+            $st->execute([$value, $subdomains]);
             $following = $st->rowCount();
         }
         // Exact host + subdomains
         $st = $db->prepare(
             "UPDATE mentions SET deleted_at = ? WHERE deleted_at IS NULL
-             AND (actor_id LIKE ? OR actor_id LIKE ?)"
+             AND (actor_id LIKE ? ESCAPE '!' OR actor_id LIKE ? ESCAPE '!')"
         );
-        $st->execute([$now, 'https://' . $value . '/%', 'https://%.' . $value . '/%']);
+        $st->execute([$now, ap_outbox_prefix_pattern('https://' . $value . '/'), 'https://%.' . ap_outbox_prefix_pattern($value . '/')]);
         $mentions = $st->rowCount();
     } else {
         $aliases = [$value => true];
@@ -11751,9 +11584,9 @@ function ap_block_undo_side_effects(string $scope, string $value): array
             $st = $db->prepare(
                 "UPDATE mentions SET deleted_at = NULL
                  WHERE deleted_at IS NOT NULL
-                   AND (actor_id LIKE ? OR actor_id LIKE ?)"
+                   AND (actor_id LIKE ? ESCAPE '!' OR actor_id LIKE ? ESCAPE '!')"
             );
-            $st->execute(['https://' . $value . '/%', 'https://%.' . $value . '/%']);
+            $st->execute([ap_outbox_prefix_pattern('https://' . $value . '/'), 'https://%.' . ap_outbox_prefix_pattern($value . '/')]);
             $restored = $st->rowCount();
         } elseif ($scope === 'actor') {
             $value = rtrim($value, '/');
@@ -12164,14 +11997,14 @@ function ap_remote_object_web_url(string $objectId, mixed $urlField = null): str
         }
         // convert/ap/at://did:…/app.bsky.feed.post/rkey
         if (preg_match(
-            '~^https://bsky\.brid\.gy/convert/ap/at://(did:[^/]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)(?:[/?#]|$)~i',
+            '~^https://bsky\.brid\.gy/convert/ap/at://(did:[^/]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:\~-]{1,512})(?:[/?#]|$)~i',
             $cand,
             $m
         )) {
             return 'https://bsky.app/profile/' . $m[1] . '/post/' . rawurlencode($m[2]);
         }
         // Also accept at:// embedded without convert prefix
-        if (preg_match('~at://(did:[^/]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)~i', $cand, $m)) {
+        if (preg_match('~at://(did:[^/]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:\~-]{1,512})(?:[/?#]|$)~i', $cand, $m)) {
             return 'https://bsky.app/profile/' . $m[1] . '/post/' . rawurlencode($m[2]);
         }
         // Threads AP post/actor → author web profile (AP /ap/users/…/post/… is JSON / 404 in browsers)
@@ -13288,7 +13121,11 @@ function ap_post_subscription_owner_user_id(?int $ownerUserId = null): int
     return ap_db_default_owner_user_id();
 }
 
-/** Whether the owner is subscribed to Creates from $targetActorId. */
+/**
+ * Whether the owner is subscribed to Creates from $targetActorId.
+ * Claude: Rust hidden.rs loads the owner set for batches. Keep this point
+ * lookup for PHP inbox routing and individual profile checks.
+ */
 function ap_post_subscription_is(string $targetActorId, ?int $ownerUserId = null): bool
 {
     $targetActorId = rtrim(trim($targetActorId), '/');
@@ -13361,40 +13198,6 @@ function ap_post_subscription_set(string $targetActorId, bool $on, ?int $ownerUs
         return ['ok' => false, 'error' => 'Could not unsubscribe.'];
     }
     return ['ok' => true, 'actor_id' => $targetActorId, 'on' => false];
-}
-
-/**
- * @return list<array{owner_user_id:int,target_actor_id:string,created_at:string}>
- */
-function ap_post_subscription_list(?int $ownerUserId = null): array
-{
-    $ownerUserId = ap_post_subscription_owner_user_id($ownerUserId);
-    if ($ownerUserId < 1) {
-        return [];
-    }
-    try {
-        $st = ap_db()->prepare(
-            'SELECT owner_user_id, target_actor_id, created_at
-             FROM ap_post_subscriptions
-             WHERE owner_user_id = ?
-             ORDER BY created_at DESC, target_actor_id ASC'
-        );
-        $st->execute([$ownerUserId]);
-        $out = [];
-        foreach ($st->fetchAll() as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $out[] = [
-                'owner_user_id' => (int) ($row['owner_user_id'] ?? 0),
-                'target_actor_id' => rtrim((string) ($row['target_actor_id'] ?? ''), '/'),
-                'created_at' => (string) ($row['created_at'] ?? ''),
-            ];
-        }
-        return $out;
-    } catch (Throwable $e) {
-        return [];
-    }
 }
 
 /* ----------------- Personal blocks (per-user; timeline hide only) ----------------- */
@@ -13646,12 +13449,13 @@ function ap_user_block_add(
 
     if ($kind === 'block' && $scope === 'domain' && $ownerActorId !== '') {
         $pairs = [];
+        $subdomains = '%.' . strtr($value, ['!' => '!!', '_' => '!_', '%' => '!%']);
         try {
             $st = ap_db()->prepare(
                 'SELECT actor_id FROM following
-                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ?)'
+                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE \'!\')'
             );
-            $st->execute([$ownerActorId, $value, '%.' . $value]);
+            $st->execute([$ownerActorId, $value, $subdomains]);
             foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $target) {
                 $target = rtrim((string) $target, '/');
                 if ($target !== '') {
@@ -13660,12 +13464,12 @@ function ap_user_block_add(
             }
             ap_db()->prepare(
                 'DELETE FROM following
-                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ?)'
-            )->execute([$ownerActorId, $value, '%.' . $value]);
+                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE \'!\')'
+            )->execute([$ownerActorId, $value, $subdomains]);
             ap_db()->prepare(
                 'DELETE FROM followers
-                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ?)'
-            )->execute([$ownerActorId, $value, '%.' . $value]);
+                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE \'!\')'
+            )->execute([$ownerActorId, $value, $subdomains]);
         } catch (Throwable $e) {
             error_log('[ap-db] user_block_add domain unfollow: ' . $e->getMessage());
         }
@@ -15657,8 +15461,8 @@ function ap_masto_statuses_recent(
     $actorKey = strtolower(trim((string) $actorKey));
     $actorKey = preg_replace('/[^a-z0-9_]/', '', $actorKey) ?? '';
     if ($actorKey !== '') {
-        $where[] = 's.note_id LIKE ?';
-        $params[] = 'https://mkultra.monster/users/' . $actorKey . '/notes/%';
+        $where[] = "s.note_id LIKE ? ESCAPE '!'";
+        $params[] = ap_outbox_prefix_pattern('https://mkultra.monster/users/' . $actorKey . '/notes/');
     }
     if ($beforePublished !== null && $beforePublished !== '') {
         try {
@@ -15721,11 +15525,11 @@ function ap_masto_pinned_statuses(int $limit = 5, ?string $actorKey = null): arr
         $st = ap_db()->prepare(
             'SELECT s.* FROM masto_pins p
              INNER JOIN masto_statuses s ON s.local_id = p.status_local_id
-             WHERE p.owner_user_id = ? AND s.note_id LIKE ?
+             WHERE p.owner_user_id = ? AND s.note_id LIKE ? ESCAPE \'!\'
              ORDER BY p.pinned_at DESC
              LIMIT ?'
         );
-        $st->execute([$ownerUserId, 'https://mkultra.monster/users/' . $actorKey . '/notes/%', $limit]);
+        $st->execute([$ownerUserId, ap_outbox_prefix_pattern('https://mkultra.monster/users/' . $actorKey . '/notes/'), $limit]);
         return $st->fetchAll() ?: [];
     }
     $st = ap_db()->prepare(
@@ -15924,7 +15728,7 @@ function ap_masto_object_id_lookup_keys(string $objectId): array
         }
     } elseif (str_contains($objectId, 'bsky.app/') || str_starts_with($objectId, 'bsky:')) {
         if (function_exists('ap_bsky_at_uri_from_any_url')) {
-            $at = ap_bsky_at_uri_from_any_url($objectId);
+            $at = ap_bsky_at_uri_from_any_url($objectId, false);
             if (is_string($at) && str_starts_with($at, 'at://')) {
                 $add($at);
                 $add('bsky:' . substr(hash('sha256', $at), 0, 32));

@@ -825,6 +825,65 @@ function check(ok, label) {
   check(parked.newBtn().textContent === '2 new posts', 'the held post is still counted after the parked timeline resumes');
   check(parked.items === parkedItems && parked.items.children.length === 0, 'resuming still waits for a tap before inserting');
 
+  // Headers arrived before sleep. The body ignores abort, and browser
+  // timers never fired. Focus alone must unlock the old tab without reload.
+  const stuck = boot('home');
+  let deliverLate;
+  const body = new Promise(resolve => { deliverLate = resolve; });
+  const stalled = stuck.win.vaakSwapTimelineView('local', true);
+  const old = stuck.calls.find(call => call.url.includes('offset=0'));
+  old.pending.resolve({ ...stuck.response('', 0), text: () => body });
+  await stuck.flush();
+  stuck.dropTimers();
+  stuck.elapse(60000);
+  stuck.win.emit('focus');
+  await stuck.flush();
+  check(old.opts.signal.aborted && !stuck.win.__vaakNavigationPending, 'wake releases a stalled timeline switch');
+  check(await stalled === false && stuck.items.dataset.view === 'home', 'timed out switch keeps the current feed');
+  const retry = stuck.win.vaakSwapTimelineView('feed', true);
+  const next = stuck.calls.at(-1);
+  check(next.url.includes('view=feed'), 'next tab is usable without reloading');
+  next.pending.resolve(stuck.response('retry', 2020));
+  await stuck.flush();
+  check(await retry === true, 'retry succeeds');
+  deliverLate('late response');
+  await stuck.flush();
+  check(stuck.items.dataset.view === 'feed', 'abandoned body cannot overwrite the new tab');
+
+  const hung = boot('home');
+  await hung.advance(5000);
+  hung.newer()[0].pending.resolve({ ...hung.response('', 0), text: () => new Promise(() => {}) });
+  await hung.flush();
+  hung.dropTimers();
+  hung.elapse(60000);
+  hung.doc.emit('visibilitychange');
+  hung.win.emit('focus');
+  await hung.advance(200);
+  await hung.flush();
+  check(hung.newer().length === 2, 'a stuck poll body is replaced once after wake');
+
+  const idle = boot('local');
+  idle.doc.emit('resume');
+  idle.dropTimers();
+  idle.elapse(90000);
+  idle.doc.emit('resume');
+  idle.win.emit('resume');
+  await idle.advance(200);
+  check(idle.newer().length === 1, 'a lost catch-up timer is replaced once on document resume');
+
+  const paging = boot('feed');
+  const firstPage = paging.win.vaakRestoreTimelinePosition({ offset: 15 });
+  const stalledPage = paging.calls.find(c => c.url.includes('offset=0'));
+  await paging.advance(20100);
+  check(stalledPage.opts.signal.aborted, 'stalled pagination has a deadline');
+  await firstPage;
+  const retryPage = paging.win.vaakRestoreTimelinePosition({ offset: 15 });
+  const pages = paging.calls.filter(c => c.url.includes('offset=0'));
+  check(pages.length === 2, 'pagination timeout preserves the cursor and allows a retry');
+  pages[1].pending.resolve(paging.response('', 0));
+  await paging.flush();
+  await retryPage;
+
   // Tapping Home while Home is open refreshes page one from the ranked index,
   // which can be older than the live head poll. The posts behind the button
   // must survive that refresh instead of being thrown away.

@@ -56,8 +56,16 @@ for start, end, table in [
 # The PHP profile fallback must use the same audience restriction.
 queries = source_queries("api/ap-db.php", "function ap_local_profile_tab_page(", "function ")
 queries = [q for q in queries if "FROM outbox_notes" in q]
-assert len(queries) == 3
-for sql in queries:
+assert len(queries) == 1 and "$predicate" in queries[0]
+# The PHP fallback now assembles one query with one of three literal filters.
+php = (ROOT / "api/ap-db.php").read_text()
+reply_rules = php.split("function ap_outbox_profile_reply_predicate(", 1)[1].split("\n}", 1)[0]
+media_rule = php.split("function ap_local_profile_tab_page(", 1)[1].split("\n}", 1)[0]
+predicates = re.findall(r'"(TRIM[^"]+|\(TRIM[^"]+)"', reply_rules)
+predicates += re.findall(r'"(raw_create_json LIKE (?:[^"\\]|\\.)*)"', media_rule)
+assert len(predicates) == 3
+for predicate in predicates:
+    sql = queries[0].replace("$predicate", predicate)
     # The Posts query binds the id prefix twice (self-reply test).
     prefixes = (prefix + "%",) * (sql.count("?") - 2)
     rows = db.execute(adapt(sql), prefixes + (10, 0)).fetchall()

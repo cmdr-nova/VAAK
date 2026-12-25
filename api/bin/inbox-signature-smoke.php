@@ -76,6 +76,27 @@ $selected = ap_inbox_select($postedBody);
 check(is_array($selected) && $selected['via'] === 'signature' && ($selected['activity']['object']['content'] ?? '') === 'posted-body', 'valid classic signature keeps the posted body');
 check($fetches === 0, 'valid signature does not fetch the origin');
 
+// The PHP fallback must still verify a per-user inbox after a proxy rewrite.
+$userPath = '/users/river/inbox/';
+$_SERVER['HTTP_X_ORIGINAL_URI'] = $userPath;
+$userSigning = str_replace('post /inbox', 'post ' . $userPath, $classic);
+$_SERVER['HTTP_SIGNATURE'] = sign_headers($userSigning, $privPem, $keyId, '(request-target) host date digest');
+$selected = ap_inbox_select($postedBody);
+check(($selected['via'] ?? '') === 'signature' && ($selected['path'] ?? '') === $userPath, 'per-user inbox verifies the original path including trailing slash');
+check($fetches === 0, 'per-user signature does not fetch the origin');
+
+$query = '?delivery=1&tag=a%2Fb&tag=a+b&next=https://example.test/x?y';
+$_SERVER['HTTP_X_ORIGINAL_URI'] = $userPath . $query;
+$signedQuery = str_replace($userPath, $userPath . $query, $userSigning);
+$_SERVER['HTTP_SIGNATURE'] = sign_headers($signedQuery, $privPem, $keyId, '(request-target) host date digest');
+$selected = ap_inbox_select($postedBody);
+check(($selected['via'] ?? '') === 'signature' && ($selected['path'] ?? '') === $userPath, 'verify raw query without exposing it as the matched path');
+check($fetches === 0, 'signed query avoids origin recovery');
+$_SERVER['HTTP_X_ORIGINAL_URI'] = $userPath . str_replace('delivery=1', 'delivery=2', $query);
+check(ap_inbox_try_verify($postedBody) === null, 'a changed query fails signature verification');
+$_SERVER['HTTP_SIGNATURE'] = sign_headers($classic, $privPem, $keyId, '(request-target) host date digest');
+check(ap_inbox_try_verify($postedBody) === null, 'shared path fallback cannot drop the query');
+
 // Mastodon 4.7 signs host, date, content-type, digest, then (request-target).
 // Caddy/Cloudflare may present Host with :443, and php-fpm stores Content-Type
 // only in CONTENT_TYPE.

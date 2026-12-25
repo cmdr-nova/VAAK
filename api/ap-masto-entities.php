@@ -1774,7 +1774,7 @@ function ap_masto_event_row_by_host_status_id(string $objectUrl): ?array
         $st = ap_db()->prepare(
             "SELECT * FROM events
              WHERE type IN ('Create', 'Update')
-               AND object_id LIKE ?
+               AND object_id LIKE ? ESCAPE '!'
                AND (
                     object_id LIKE ?
                  OR object_id LIKE ?
@@ -1785,7 +1785,7 @@ function ap_masto_event_row_by_host_status_id(string $objectUrl): ?array
              LIMIT 1"
         );
         $st->execute([
-            'https://' . $host . '/%',
+            ap_outbox_prefix_pattern('https://' . $host . '/'),
             '%/statuses/' . $statusId,
             '%/posts/' . $statusId,
             '%/notes/' . $statusId,
@@ -3838,7 +3838,7 @@ function ap_quote_target_warm_async(string $objectUrl): void
         && ap_object_target_unavailable_reason($objectUrl) !== null) {
         return;
     }
-    if (function_exists('ap_bsky_at_uri_from_any_url') && ap_bsky_at_uri_from_any_url($objectUrl) !== null) {
+    if (function_exists('ap_bsky_at_uri_from_any_url') && ap_bsky_at_uri_from_any_url($objectUrl, false) !== null) {
         if (function_exists('ap_bsky_post_preview_warm_enqueue')) {
             $owner = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;
             ap_bsky_post_preview_warm_enqueue($objectUrl, $owner);
@@ -5573,7 +5573,7 @@ function ap_masto_status_from_mention(array $row): array
         if (str_starts_with($activityId, 'at://')) {
             $atUri = $activityId;
         } elseif (function_exists('ap_bsky_at_uri_from_any_url')) {
-            $resolved = ap_bsky_at_uri_from_any_url($objectIdForMedia !== '' ? $objectIdForMedia : $activityId);
+            $resolved = ap_bsky_at_uri_from_any_url($objectIdForMedia !== '' ? $objectIdForMedia : $activityId, false);
             if (is_string($resolved) && str_starts_with($resolved, 'at://')) {
                 $atUri = $resolved;
             }
@@ -6365,7 +6365,7 @@ function ap_masto_notif_canonical_status_key(string $statusUri, int $ownerUserId
     $probe = $statusUri;
     if (str_starts_with($statusUri, 'https://bsky.app/')
         && function_exists('ap_bsky_at_uri_from_any_url')) {
-        $at = ap_bsky_at_uri_from_any_url($statusUri);
+        $at = ap_bsky_at_uri_from_any_url($statusUri, false);
         if (is_string($at) && str_starts_with($at, 'at://')) {
             $probe = $at;
         }
@@ -6813,7 +6813,7 @@ function ap_masto_notification_entity(array $item): ?array
                     }
                 }
                 if (function_exists('ap_bsky_local_note_id_for_at_uri')) {
-                    $noteId = ap_bsky_local_note_id_for_at_uri($subjectKey, (int) ($row['owner_user_id'] ?? 0));
+                    $noteId = ap_bsky_local_note_id_for_at_uri($subjectKey, (int) ($row['owner_user_id'] ?? 0), false);
                     if (is_string($noteId) && $noteId !== '' && function_exists('ap_masto_status_by_note_id')) {
                         $mappedNote = ap_masto_status_by_note_id($noteId);
                     }
@@ -6871,7 +6871,8 @@ function ap_masto_notification_entity(array $item): ?array
                         if (function_exists('ap_bsky_local_note_id_for_at_uri')) {
                             $twin = ap_bsky_local_note_id_for_at_uri(
                                 $subjectUrl,
-                                (int) ($row['owner_user_id'] ?? 0)
+                                (int) ($row['owner_user_id'] ?? 0),
+                                false
                             );
                             if (is_string($twin) && str_starts_with($twin, 'https://mkultra.monster/')) {
                                 $status['url'] = rtrim($twin, '/');
@@ -11587,8 +11588,8 @@ function ap_masto_timeline_events(string $mode, int $limit = 40, ?string $maxId 
             array_push($params, ...$ids);
         }
         foreach (array_keys($likeHosts) as $host) {
-            $actorClause[] = 'actor_id LIKE ?';
-            $params[] = 'https://' . $host . '/%';
+            $actorClause[] = "actor_id LIKE ? ESCAPE '!'";
+            $params[] = ap_outbox_prefix_pattern('https://' . $host . '/');
         }
         $where[] = '(' . implode(' OR ', $actorClause) . ')';
     }
@@ -14618,13 +14619,6 @@ function ap_masto_trends_cache_set(string $kind, array $items, ?array $sources =
         @rename($tmp, $info['path']);
         @chmod($info['path'], 0664);
     }
-}
-
-/** Unix mtime of trends cache, or 0. */
-function ap_masto_trends_cache_mtime(string $kind): int
-{
-    $path = ap_masto_trends_cache_info($kind)['path'];
-    return is_file($path) ? (int) filemtime($path) : 0;
 }
 
 /**
@@ -19170,35 +19164,6 @@ function ap_masto_bookmarks_list(int $limit = 40, ?string $maxId = null): array
         }
     }
     return $out;
-}
-
-function ap_masto_bookmarks_for_status_ids(array $statusIds, ?int $ownerUserId = null): array
-{
-    $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
-    $ids = array_values(array_unique(array_filter(array_map(
-        static fn($id): string => trim((string) $id),
-        array_slice($statusIds, 0, 500)
-    ), static fn(string $id): bool => $id !== '')));
-    if ($ownerUserId < 1 || $ids === []) {
-        return [];
-    }
-    try {
-        $marks = implode(',', array_fill(0, count($ids), '?'));
-        $st = ap_db()->prepare(
-            'SELECT * FROM masto_bookmarks WHERE owner_user_id = ? AND status_id IN (' . $marks . ') ORDER BY created_at DESC'
-        );
-        $st->execute(array_merge([$ownerUserId], $ids));
-        $out = [];
-        foreach ($st->fetchAll() ?: [] as $row) {
-            $status = ap_masto_interaction_row_to_status($row, 'bookmarked');
-            if ($status !== null) {
-                $out[] = $status;
-            }
-        }
-        return $out;
-    } catch (Throwable $e) {
-        return [];
-    }
 }
 
 /**

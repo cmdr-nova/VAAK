@@ -3,13 +3,15 @@ declare(strict_types=1);
 /**
  * Bluesky profile pin of a split VAAK post must point at the FIRST segment,
  * never the tip (often just the trailing hashtags). Also checks the pin list
- * is scoped to the owner. SQLite in memory, no XRPC.
+ * is scoped to the owner. SQLite in memory, captured XRPC calls only.
  *
  * php api/bin/bsky-pin-split-root-smoke.php
  */
 require __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_mirror_root_strong_ref', 'ap_bsky_pinned_strong_ref_from_vaak', 'ap_bsky_crosspost_by_note_id',
+    'ap_bsky_sync_pin_to_bluesky',
+    'ap_bsky_profile_read_for_update', 'ap_bsky_profile_write',
 ]);
 
 $GLOBALS['db'] = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
@@ -68,5 +70,63 @@ $r = ap_bsky_pinned_strong_ref_from_vaak(1);
 check('pin ref for owner uses first segment', ($r['uri'] ?? '') === $root);
 check('pin list scoped to owner actor', $GLOBALS['pin_keys'] === ['val']);
 check('other owner gets no foreign pin', ap_bsky_pinned_strong_ref_from_vaak(2) === null);
+
+function ap_bsky_session_row(int $owner): array {
+    return ['did' => $owner === 1 ? 'did:plc:me' : 'did:plc:other', 'pds_host' => 'https://pds.test'];
+}
+function ap_bsky_access_token(int $owner, bool $refresh): array {
+    return ['ok' => true, 'access' => $refresh ? 'refreshed' : 'initial'];
+}
+function ap_bsky_xrpc($pds, $nsid, $method, $query, $body, $access, $timeout): array {
+    if ($nsid === 'com.atproto.repo.getRecord') {
+        $GLOBALS['reads'][] = $query;
+        $result = $GLOBALS['profileRead'];
+        if (!empty($result['ok'])) $result['json']['uri'] = 'at://' . $query['repo'] . '/app.bsky.actor.profile/self';
+        return $result;
+    }
+    $expected = isset($body['swapRecord']) ? 'com.atproto.repo.putRecord' : 'com.atproto.repo.createRecord';
+    if ($nsid !== $expected) throw new RuntimeException($nsid);
+    $GLOBALS['writes'][] = $body;
+    return array_shift($GLOBALS['responses']) ?? ['ok' => true, 'json' => [
+        'uri' => 'at://' . $body['repo'] . '/app.bsky.actor.profile/self', 'cid' => 'v2',
+    ]];
+}
+$reads = $writes = $responses = [];
+$profileRead = ['ok' => false, 'status' => 503];
+$skip = ap_bsky_sync_pin_to_bluesky(2);
+check('retry with no twin leaves the remote profile alone', !empty($skip['skipped']) && !$reads && !$writes);
+foreach ([
+    'timeout' => $profileRead,
+    'missing CID' => ['ok' => true, 'json' => ['value' => ['$type' => 'app.bsky.actor.profile']]],
+    'invalid profile' => ['ok' => true, 'json' => ['value' => [], 'cid' => 'v1']],
+    'ambiguous 404' => ['ok' => false, 'status' => 404],
+] as $name => $profileRead) {
+    $pin = ap_bsky_sync_pin_to_bluesky(1);
+    $unpin = ap_bsky_sync_pin_to_bluesky(2, true);
+    check("$name prevents pin and unpin writes", !$pin['ok'] && !$unpin['ok'] && !$writes);
+}
+$profile = ['$type' => 'app.bsky.actor.profile', 'displayName' => 'Val', 'custom' => ['keep' => true]];
+$profileRead = ['ok' => true, 'json' => ['cid' => 'v1', 'value' => $profile]];
+$responses = [['ok' => false, 'status' => 401]];
+$pin = ap_bsky_sync_pin_to_bluesky(1);
+$pinned = $profile + ['pinnedPost' => ['uri' => $root, 'cid' => 'cidroot']];
+check('pin keeps profile fields and split root', $pin['ok'] && $writes[0]['record'] === $pinned);
+check('auth retry keeps the version guard', count($writes) === 2 && $writes[0] === $writes[1] && $writes[0]['swapRecord'] === 'v1');
+$writes = [];
+$profileRead['json']['value'] = $pinned;
+check('matching pin needs no write', ap_bsky_sync_pin_to_bluesky(1)['skipped'] && !$writes);
+$unpin = ap_bsky_sync_pin_to_bluesky(2, true);
+check('explicit unpin removes only pinnedPost', $unpin['cleared'] && $writes[0]['repo'] === 'did:plc:other'
+    && $writes[0]['record'] === $profile && $writes[0]['swapRecord'] === 'v1');
+$writes = [];
+$profileRead['json']['value'] = $profile;
+check('already unpinned needs no write', ap_bsky_sync_pin_to_bluesky(2, true)['skipped'] && !$writes);
+$responses = [['ok' => false, 'status' => 400, 'error' => 'InvalidSwap']];
+check('concurrent edit stops the write without blind retry', !ap_bsky_sync_pin_to_bluesky(1)['ok'] && count($writes) === 1);
+$writes = [];
+$profileRead = ['ok' => false, 'status' => 400, 'json' => ['error' => 'RecordNotFound']];
+check('unpin never creates an absent profile', ap_bsky_sync_pin_to_bluesky(2, true)['skipped'] && !$writes);
+check('first pin requires profile still absent', ap_bsky_sync_pin_to_bluesky(1)['ok']
+    && !array_key_exists('swapRecord', $writes[0]) && $writes[0]['rkey'] === 'self');
 
 exit($fails ? 1 : 0);

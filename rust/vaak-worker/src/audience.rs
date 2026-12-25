@@ -95,8 +95,10 @@ fn allowed(a: &Audience, viewer: &str, following: &HashSet<String>, surface: Sur
     let vis = a.visibility.trim().to_ascii_lowercase();
     // Public timeline discovery excludes unlisted posts. A quote is a direct
     // reference, so its public/unlisted target remains readable.
-    if !nested && matches!(surface, Surface::Local | Surface::Federated | Surface::Profile) {
-        return vis == "public";
+    // Claude: public discovery must never inherit the viewer's private
+    // grants through a quote, reblog or preview. Match ap_visibility_public_status.
+    if matches!(surface, Surface::Local | Surface::Federated | Surface::Profile) {
+        return vis == "public" || (nested && vis == "unlisted");
     }
     if matches!(vis.as_str(), "public" | "unlisted") { return true; }
     if viewer.is_empty() { return false; }
@@ -466,6 +468,22 @@ mod tests {
         assert!(!allowed(&direct, viewer, &following, Surface::Home, false));
         direct.recipients.insert(viewer.into());
         assert!(allowed(&direct, viewer, &following, Surface::Home, false));
+    }
+
+    #[test]
+    fn public_surfaces_reject_nested_personal_grants() {
+        let viewer = "https://local.test/users/a";
+        let follows = HashSet::from(["https://remote.test/users/b".to_owned()]);
+        for vis in ["private", "direct", "followers", "local"] {
+            for author in [viewer, "https://remote.test/users/b"] {
+                let a = Audience { visibility: vis.into(), author: author.into(),
+                    recipients: HashSet::from([viewer.into()]), ..Default::default() };
+                for surface in [Surface::Local, Surface::Federated, Surface::Profile] {
+                    assert!(!allowed(&a, viewer, &follows, surface, true));
+                }
+                assert!(allowed(&a, viewer, &follows, Surface::Home, true) || vis == "local");
+            }
+        }
     }
 
     #[test]

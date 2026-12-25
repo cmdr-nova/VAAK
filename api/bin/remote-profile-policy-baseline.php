@@ -15,7 +15,7 @@ $capture=str_replace("require __DIR__.'/migration-card-reference-capture.php'",'
 $capture=str_replace('__DIR__',var_export(__DIR__,true),$capture);
 ob_start();eval(substr($capture,5));$corpus=json_decode(ob_get_clean(),true,512,JSON_THROW_ON_ERROR)['captures'];
 reference_load(__DIR__.'/search-native-callers-capture.php',['caller_restore']);
-reference_load($api.'/ap-db.php',['ap_actor_is_content_blocked','ap_local_profile_tab_page','ap_masto_status_by_note_id','ap_masto_status_by_local_id','ap_masto_status_is_pinned','ap_db_masto_owner_user_id','ap_db_cmdr_nova_user_id','ap_follow_lists_cache_gen']);
+reference_load($api.'/ap-db.php',['ap_outbox_prefix_pattern','ap_outbox_profile_reply_predicate','ap_actor_is_content_blocked','ap_local_profile_tab_page','ap_masto_status_by_note_id','ap_masto_status_by_local_id','ap_masto_status_is_pinned','ap_db_masto_owner_user_id','ap_db_cmdr_nova_user_id','ap_follow_lists_cache_gen']);
 reference_load($api.'/ap-admin.php',['feed_event_can_reply','feed_event_reply_object_id','actor_handle','actor_display_name','actor_display_name_html','mention_media_urls']);
 // Current detail dispatch may use the root-block guarded wrapper. Load its
 // actual declarations when present, while retaining historical-source replay.

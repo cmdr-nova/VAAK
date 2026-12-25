@@ -133,6 +133,7 @@ pub struct PageFacts {
     /// Bluesky handle or DID, lowercased, to `vaak:{user id}` when the account is linked.
     identities: HashMap<String, String>,
     /// Cached Bluesky posts (bsky_posts) a notification quotes, by at:// URI.
+    bsky_quote_uris: HashMap<String, String>,
     bsky_posts: HashMap<String, crate::home_hydrate_ranked::BskyRow>,
 }
 
@@ -668,22 +669,6 @@ fn bsky_target(url: &str) -> bool {
     url.starts_with("https://bsky.app/") || url.starts_with("at://") || url.contains("bsky.brid.gy")
 }
 
-fn at_uri_from_bsky(url: &str, facts: &PageFacts) -> Option<String> {
-    let url = url.trim();
-    if url.starts_with("at://") {
-        return Some(url.to_string());
-    }
-    let re = regex::Regex::new(r"(?i)^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)").ok()?;
-    let caps = re.captures(url)?;
-    let actor = caps[1].replace("%3A", ":").replace("%3a", ":");
-    let rkey = caps[2].to_string();
-    if actor.starts_with("did:") {
-        return Some(format!("at://{actor}/app.bsky.feed.post/{rkey}"));
-    }
-    facts.bsky_note.keys().find(|key| key.starts_with("at://") && key.ends_with(&format!("/app.bsky.feed.post/{rkey}"))).cloned()
-        .or_else(|| facts.bsky_note.get(&trim_slash(url)).filter(|note| note.starts_with("at://")).cloned())
-}
-
 fn mapped_note(url: &str, facts: &PageFacts) -> Option<String> {
     let url = trim_slash(url);
     if let Some(note) = facts.bsky_note.get(&url) {
@@ -691,7 +676,7 @@ fn mapped_note(url: &str, facts: &PageFacts) -> Option<String> {
             return Some(trim_slash(note));
         }
     }
-    let at = at_uri_from_bsky(&url, facts)?;
+    let at = crate::bsky_post_identity::Owners::default().resolve(&url)?;
     facts.bsky_note.get(&at).filter(|note| note.starts_with("https://")).map(|note| trim_slash(note))
 }
 
@@ -929,21 +914,11 @@ fn bsky_quoted_status(target: &str, facts: &PageFacts) -> Option<Value> {
 
 fn bsky_row_for<'a>(target: &str, facts: &'a PageFacts) -> Option<&'a crate::home_hydrate_ranked::BskyRow> {
     let target = trim_slash(target);
-    if target.starts_with("at://") {
-        return facts.bsky_posts.get(&target);
+    // Never reconstruct handle ownership from only the hydrated subset.
+    if let Some(uri) = facts.bsky_quote_uris.get(&target) {
+        return facts.bsky_posts.get(uri);
     }
-    let re = regex::Regex::new(r"(?i)^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)$").ok()?;
-    let caps = re.captures(&target)?;
-    let actor = rawurldecode(&caps[1]);
-    let rkey = caps[2].to_string();
-    if actor.starts_with("did:") {
-        return facts.bsky_posts.get(&format!("at://{actor}/app.bsky.feed.post/{rkey}"));
-    }
-    let suffix = format!("/app.bsky.feed.post/{rkey}");
-    facts
-        .bsky_posts
-        .values()
-        .find(|row| row.uri.ends_with(&suffix) && row.author_handle.eq_ignore_ascii_case(&actor))
+    facts.bsky_posts.get(&crate::bsky_post_identity::Owners::default().resolve(&target)?)
 }
 
 fn event_status(object: &str, facts: &PageFacts, owner: &OwnerView) -> Option<Value> {
@@ -1639,38 +1614,8 @@ async fn load_bsky(db: &Client, urls: &[String], facts: &mut PageFacts) {
     if urls.is_empty() {
         return;
     }
-    let mut ats = Vec::new();
-    let mut rkeys = Vec::new();
-    for url in urls {
-        if url.starts_with("at://") {
-            ats.push(url.clone());
-            if let Some(rkey) = url.split("/app.bsky.feed.post/").nth(1) {
-                rkeys.push(rkey.trim_end_matches('/').to_string());
-            }
-        } else if let Some(caps) = regex::Regex::new(r"(?i)^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)").ok().and_then(|re| re.captures(url)) {
-            let actor = caps[1].replace("%3A", ":");
-            let rkey = caps[2].to_string();
-            rkeys.push(rkey.clone());
-            if actor.starts_with("did:") {
-                ats.push(format!("at://{actor}/app.bsky.feed.post/{rkey}"));
-            }
-        }
-    }
-    dedup(&mut rkeys);
-    if !rkeys.is_empty() {
-        for row in quiet(
-            db,
-            "SELECT bsky_uri, COALESCE(author_handle, '') FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ANY($1)",
-            &[&rkeys],
-        )
-        .await
-        {
-            let uri: String = row.get(0);
-            if uri.starts_with("at://") {
-                ats.push(uri);
-            }
-        }
-    }
+    let resolved = crate::home_hydrate_ranked::resolve_bsky_targets(db, urls).await.unwrap_or_default();
+    let mut ats: Vec<String> = resolved.values().cloned().collect();
     dedup(&mut ats);
     if ats.is_empty() {
         return;
@@ -1691,13 +1636,9 @@ async fn load_bsky(db: &Client, urls: &[String], facts: &mut PageFacts) {
             facts.bsky_note.insert(uri, trim_slash(&note));
         }
     }
-    for url in urls {
-        if url.starts_with("https://bsky.app/") {
-            if let Some(at) = ats.iter().find(|at| url.ends_with(at.split("/app.bsky.feed.post/").nth(1).unwrap_or(""))) {
-                if let Some(note) = facts.bsky_note.get(at).cloned() {
-                    facts.bsky_note.insert(trim_slash(url), note);
-                }
-            }
+    for (url, at) in resolved {
+        if let Some(note) = facts.bsky_note.get(&at).cloned() {
+            facts.bsky_note.insert(trim_slash(&url), note);
         }
     }
 }
@@ -1705,43 +1646,18 @@ async fn load_bsky(db: &Client, urls: &[String], facts: &mut PageFacts) {
 /// bsky_posts rows for Bluesky posts quoted in notification text, so the
 /// quote card shows the post instead of "not cached yet".
 async fn load_bsky_quotes(db: &Client, items: &[NotifInput], facts: &mut PageFacts) {
-    let mut ats = Vec::new();
-    let mut rkeys = Vec::new();
-    let re = match regex::Regex::new(r"(?i)^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)$") {
-        Ok(re) => re,
-        Err(_) => return,
-    };
-    for item in items {
-        let Some(target) = quote_target_from_text(&item.content) else { continue };
-        if target.starts_with("at://") {
-            ats.push(target);
-        } else if let Some(caps) = re.captures(&target) {
-            let actor = rawurldecode(&caps[1]);
-            if actor.starts_with("did:") {
-                ats.push(format!("at://{actor}/app.bsky.feed.post/{}", &caps[2]));
-            } else {
-                rkeys.push(caps[2].to_string());
-            }
-        }
-    }
-    dedup(&mut rkeys);
-    if !rkeys.is_empty() {
-        for row in quiet(
-            db,
-            "SELECT bsky_uri FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ANY($1) LIMIT 200",
-            &[&rkeys],
-        )
-        .await
-        {
-            ats.push(row.get(0));
-        }
-    }
+    let targets: Vec<_> = items.iter().filter_map(|item| quote_target_from_text(&item.content)).collect();
+    let resolved = crate::home_hydrate_ranked::resolve_bsky_targets(db, &targets).await.unwrap_or_default();
+    let mut ats: Vec<String> = resolved.values().cloned().collect();
     dedup(&mut ats);
     if ats.is_empty() {
         return;
     }
     match crate::home_hydrate_ranked::fetch_bsky_map(db, &ats).await {
-        Ok(map) => facts.bsky_posts.extend(map),
+        Ok(map) => {
+            facts.bsky_quote_uris.extend(resolved.into_iter().map(|(url, uri)| (trim_slash(&url), uri)));
+            facts.bsky_posts.extend(map);
+        }
         Err(err) => tracing::debug!(error = %err, "notif quote bsky_posts"),
     }
 }
@@ -2285,11 +2201,78 @@ mod tests {
         assert_eq!(status["quote"]["state"], "accepted");
     }
 
+    #[tokio::test]
+    #[ignore = "requires disposable PROFILE_TEST_DATABASE_URL"]
+    async fn record_owner_collision_batch() -> anyhow::Result<()> {
+        let url = std::env::var("PROFILE_TEST_DATABASE_URL")?;
+        let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        db.batch_execute(r#"
+            CREATE TEMP TABLE bsky_actor_profiles(actor_ref text primary key, did text, profile_json text, updated_at text);
+            INSERT INTO bsky_actor_profiles VALUES
+                ('alice.test','did:plc:a','{"did":"did:plc:a","handle":"Alice.test"}',to_char(now() at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+                ('did:plc:b','did:plc:b','{"did":"did:plc:b","handle":"bob.test"}',to_char(now() at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+            CREATE TEMP TABLE bsky_posts(bsky_uri text primary key, author_handle text,
+                author_did text, author_display text, author_avatar text, indexed_at text,
+                published_at text, text text, embed_json text, raw_json text,
+                like_count int, repost_count int, reply_count int);
+            CREATE TEMP TABLE bsky_crossposts(bsky_uri text, note_id text);
+            CREATE TEMP TABLE bsky_post_links(bsky_uri text, fediverse_id text, ap_object_id text);
+            INSERT INTO bsky_posts(bsky_uri,author_handle,text,raw_json) VALUES
+                ('at://did:plc:a/app.bsky.feed.post/key_A','ALICE.test','alice','{"record":{"facets":[{}]}}'),
+                ('at://did:plc:b/app.bsky.feed.post/key_A','bob.test','bob','{"record":{"facets":[{}]}}');
+            INSERT INTO bsky_crossposts VALUES ('at://did:plc:b/app.bsky.feed.post/key_A','https://local/notes/b');
+        "#).await?;
+        let urls: Vec<_> = ["alice.test", "bob.test", "other.test", "did:plc:a"].iter()
+            .map(|actor| format!("https://bsky.app/profile/{actor}/post/key_A")).collect();
+        let mut facts = PageFacts::default();
+        load_bsky(&db, &urls, &mut facts).await;
+        assert_eq!(mapped_note(&urls[0], &facts), None);
+        assert_eq!(mapped_note(&urls[1], &facts).as_deref(), Some("https://local/notes/b"));
+        let mut statuses: Vec<_> = urls.iter().map(|url| json!({"url":url})).collect();
+        statuses.push(json!({"uri":"at://did:plc:c/app.bsky.feed.post/key_A","url":urls[1]}));
+        crate::home_hydrate_ranked::attach_bsky_link_facets(&db, &mut statuses).await?;
+        assert_eq!(statuses[0]["vaak_bsky_text"], "alice");
+        assert_eq!(statuses[1]["vaak_bsky_text"], "bob");
+        assert!(statuses[2]["vaak_bsky_text"].is_null());
+        assert!(statuses[4]["vaak_bsky_text"].is_null());
+
+        use crate::home_hydrate_ranked::resolve_bsky_targets;
+        db.batch_execute(r#"UPDATE bsky_actor_profiles SET updated_at='2000-01-01T00:00:00Z' WHERE actor_ref='alice.test'"#).await?;
+        let expired = resolve_bsky_targets(&db, &urls).await?;
+        assert!(!expired.contains_key(&urls[0]));
+        assert!(expired.contains_key(&urls[3]));
+        db.execute("UPDATE bsky_actor_profiles SET updated_at=$1 WHERE actor_ref='alice.test'",
+            &[&chrono::Utc::now().to_rfc3339()]).await?;
+        db.execute(r#"INSERT INTO bsky_actor_profiles VALUES
+            ('https://bsky.app/profile/alice.test','did:plc:new','{"did":"did:plc:new","handle":"alice.test"}',$1)"#,
+            &[&chrono::Utc::now().to_rfc3339()]).await?;
+        let reassigned = resolve_bsky_targets(&db, &urls).await?;
+        assert!(!reassigned.contains_key(&urls[0]));
+        assert!(reassigned.contains_key(&urls[1]));
+        db.batch_execute("DELETE FROM bsky_actor_profiles WHERE actor_ref LIKE 'https://%'").await?;
+        db.batch_execute("INSERT INTO bsky_posts(bsky_uri,author_handle)
+            VALUES ('at://did:plc:former/app.bsky.feed.post/key_A','alice.test')").await?;
+        let items: Vec<_> = urls.iter().map(|url| {
+            let mut item = base_input("200", 9, "mention", "mention");
+            item.content = format!("reply\n\n↪ QT {url}");
+            item
+        }).collect();
+        load_bsky_quotes(&db, &items, &mut facts).await;
+        assert!(bsky_row_for(&urls[0], &facts).is_none());
+        assert_eq!(bsky_row_for(&urls[3], &facts).unwrap().text, "alice");
+        let mut cards = [json!({"url":urls[0]})];
+        crate::home_hydrate_ranked::attach_bsky_link_facets(&db, &mut cards).await?;
+        assert!(cards[0]["vaak_bsky_text"].is_null());
+        Ok(())
+    }
+
     #[test]
     fn bluesky_reply_quoting_a_cached_post_paints_the_quote() {
         let owner = owner_nova();
         let mut facts = PageFacts::default();
         let quoted_at = "at://did:plc:dame/app.bsky.feed.post/3own";
+        facts.bsky_quote_uris.insert("https://bsky.app/profile/dame.is/post/3own".into(), quoted_at.into());
         facts.bsky_posts.insert(quoted_at.into(), crate::home_hydrate_ranked::BskyRow {
             uri: quoted_at.into(),
             author_did: "did:plc:dame".into(),

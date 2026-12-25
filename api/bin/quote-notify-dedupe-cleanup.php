@@ -36,7 +36,7 @@ $st = $db->query(
 );
 $twin = $db->prepare(
     "SELECT id FROM mentions
-     WHERE deleted_at IS NULL AND owner_user_id = ? AND object_id LIKE ? AND id <> ?
+     WHERE deleted_at IS NULL AND owner_user_id = ? AND object_id LIKE ? ESCAPE '!' AND id <> ?
      ORDER BY id LIMIT 1"
 );
 $hide = $db->prepare('UPDATE mentions SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL');
@@ -50,7 +50,7 @@ foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
     if ($note === '') {
         continue;
     }
-    $twin->execute([(int) $row['owner_user_id'], addcslashes($note, '\\%_') . '#quote-%', (int) $row['id']]);
+    $twin->execute([(int) $row['owner_user_id'], ap_outbox_prefix_pattern($note . '#quote-'), (int) $row['id']]);
     $keep = $twin->fetchColumn();
     if ($keep === false) {
         continue;

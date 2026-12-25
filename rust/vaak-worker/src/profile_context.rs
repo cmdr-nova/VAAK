@@ -327,7 +327,7 @@ async fn load_guest_raw_page(db:&Client,selected_rows:Vec<(usize,Value)>)->Resul
   let decoded:Value=serde_json::from_str(raw.get("raw_create_json").and_then(Value::as_str).unwrap_or("")).unwrap_or(Value::Null);
   let object=decoded.get("object").cloned().unwrap_or(decoded);
   let quote=raw_quote_intent(&object,&plain)?;
-  if let Some(intent)=quote.as_ref(){if let Some(rkey)=bsky_rkey(&intent.url){quote_keys.push(rkey);}}
+  if let Some(intent)=quote.as_ref(){quote_keys.push(intent.url.clone());}
   if let Some(items)=object.get("attachment").and_then(Value::as_array){for item in items{if let Some(url)=item.get("url").and_then(Value::as_str).or_else(||item.get("url").and_then(|url|url.get("href")).and_then(Value::as_str)).filter(|url|url.starts_with("https://")){media_urls.push(url.to_owned());}}}
   else if let Some(item)=object.get("attachment").filter(|item|item.is_object()){if let Some(url)=item.get("url").and_then(Value::as_str).or_else(||item.get("url").and_then(|url|url.get("href")).and_then(Value::as_str)).filter(|url|url.starts_with("https://")){media_urls.push(url.to_owned());}}
   notes.push(note.clone());
@@ -340,11 +340,7 @@ async fn load_guest_raw_page(db:&Client,selected_rows:Vec<(usize,Value)>)->Resul
   for row in db.query("SELECT DISTINCT ON (rtrim(answer_note_id,'/')) rtrim(answer_note_id,'/'), jsonb_build_object('question',question,'asker_actor',asker_actor,'answer_note_id',answer_note_id) FROM ap_asks WHERE rtrim(answer_note_id,'/')=ANY($1::text[]) ORDER BY rtrim(answer_note_id,'/'), id DESC",&[&notes]).await?{asks.insert(row.get::<_,String>(0),row.get(1));}
   for row in db.query("SELECT DISTINCT ON (rtrim(object_id,'/')) rtrim(object_id,'/'), COALESCE(ask_actor,''), COALESCE(ask_question,''), COALESCE(ask_answer,'') FROM mentions WHERE deleted_at IS NULL AND ask_question<>'' AND rtrim(object_id,'/')=ANY($1::text[]) ORDER BY rtrim(object_id,'/'), id DESC",&[&notes]).await?{mention_asks.insert(row.get::<_,String>(0),serde_json::json!({"asker_actor":row.get::<_,String>(1),"question":row.get::<_,String>(2),"answer":row.get::<_,String>(3)}));}
  }
- let mut bsky=std::collections::HashMap::new();
- if !quote_keys.is_empty(){
-  let found=db.query("SELECT split_part(bsky_uri, '/app.bsky.feed.post/', 2), left(COALESCE(text,''),2000), COALESCE(author_handle,''), COALESCE(embed_json::text,'') FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2)=ANY($1::text[])",&[&quote_keys]).await;
-  match found{Ok(found)=>{for row in found{bsky.insert(row.get::<_,String>(0),(row.get::<_,String>(1),row.get::<_,String>(2),row.get::<_,String>(3)));}},Err(error) if error.code()==Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)||error.code()==Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN)=>{},Err(error)=>return Err(error.into())}
- }
+ let bsky=load_bsky_quotes(db,&quote_keys).await?;
  Ok((rows,media,bsky,crate::profile_guest_facts::GuestFactMemo{polls,asks,mention_asks}))
 }
 pub(crate) async fn admit_guest_raw_with_dns(db:&Client,session:&GuestProfileSession,selection:crate::profile_source::SelectedProfilePage,dns:&dyn crate::direct_preview::PreviewDns)->Result<GuestRawProfileCards>{
@@ -553,13 +549,35 @@ pub(crate) fn prewarm_complete_profile_regexes(){
  let _=local_profile_key("https://mkultra.monster/users/fixture");
  let _=raw_quote_summary_present("QT note");
  let _=raw_quote_summary_present("hello\nRE: https://example.test/post");
- let _=bsky_rkey("https://bsky.app/profile/name.example/post/abc");
- let _=bsky_rkey("at://did:plc:abc/app.bsky.feed.post/xyz");
 }
-fn bsky_rkey(url:&str)->Option<String>{
- fn compiled(pattern:&'static str)->regex::Regex{static CACHE:std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str,regex::Regex>>>=std::sync::OnceLock::new();CACHE.get_or_init(Default::default).lock().expect("bsky rkey").entry(pattern).or_insert_with(||regex::Regex::new(pattern).unwrap()).clone()}
- if let Some(found)=compiled(r"(?i)app\.bsky\.feed\.post/([A-Za-z0-9]+)").captures(url){return Some(found[1].to_owned())}
- compiled(r"(?i)^https://bsky\.app/profile/[^/]+/post/([A-Za-z0-9]+)").captures(url).map(|found|found[1].to_owned())
+
+/// Both single-card and guest-page reads use one indexed query. Preserve the
+/// requested URL as the outer key so same-rkey quotes cannot overwrite a peer.
+async fn load_bsky_quotes(db: &Client, urls: &[String]) -> Result<std::collections::HashMap<String, (String, String, String)>> {
+    let (actors, mut keys): (Vec<_>, Vec<_>) = urls.iter().filter_map(|url| crate::bsky_post_identity::parts(url)).unzip();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows = db.query("SELECT bsky_uri, left(COALESCE(text,''),2000), COALESCE(author_handle,''), COALESCE(embed_json::text,'')
+        FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2)=ANY($1::text[])
+        AND (lower(author_handle)=ANY($2) OR split_part(bsky_uri,'/',3)=ANY($2))", &[&keys, &actors]).await;
+    let mut owners = crate::bsky_post_identity::Owners::default();
+    let mut posts = std::collections::HashMap::new();
+    match rows {
+        Ok(rows) => for row in rows {
+            let uri: String = row.get(0);
+            let handle: String = row.get(2);
+            owners.observe(&uri, &handle);
+            posts.insert(uri, (row.get::<_, String>(1), handle, row.get::<_, String>(3)));
+        },
+        Err(error) if matches!(error.code(), Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)
+            | Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN)) => return Ok(Default::default()),
+        Err(error) => return Err(error.into()),
+    }
+    if actors.iter().any(|a| !a.starts_with("did:")) { owners.confirm(db).await; }
+    Ok(urls.iter().filter_map(|url| Some((url.clone(), posts.get(&owners.resolve(url)?)?.clone()))).collect())
 }
 fn bsky_embed_media(embed:&Value)->Vec<Value>{
  let mut media=Vec::new();
@@ -574,22 +592,18 @@ fn bsky_embed_media(embed:&Value)->Vec<Value>{
 }
 /// Cache-only Bluesky quote. A missing table or row is a stub, never an AppView fetch.
 async fn cached_bsky_quote_facts(db:&Client,url:&str,preloaded:Option<&std::collections::HashMap<String,(String,String,String)>>)->Result<Option<crate::profile_raw::RawQuoteFacts>>{
- let Some(rkey)=bsky_rkey(url)else{return Ok(None)};
- if let Some(preloaded)=preloaded{
-  let Some((text,handle,embed_raw))=preloaded.get(&rkey)else{return Ok(None)};
-  let embed:Value=serde_json::from_str(embed_raw).unwrap_or(Value::Null);
-  let media=if embed.is_null(){Vec::new()}else{bsky_embed_media(&embed)};
-  if crate::library::card::php_trim(text).is_empty()&&handle.is_empty()&&media.is_empty(){return Ok(None)}
-  return Ok(Some(stub_quote_facts(&crate::library::card::php_trim(text),url,media,handle)));
- }
- let row=db.query_opt("SELECT left(COALESCE(text,''),2000), COALESCE(author_handle,''), COALESCE(embed_json::text,'') FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2)=$1 LIMIT 1",&[&rkey]).await;
- let row=match row{Ok(row)=>row,Err(error) if error.code()==Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)||error.code()==Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN)=>return Ok(None),Err(error)=>return Err(error.into())};
- let Some(row)=row else{return Ok(None)};
- let text:String=row.get(0);let handle:String=row.get(1);let embed_raw:String=row.get(2);
- let embed:Value=serde_json::from_str(&embed_raw).unwrap_or(Value::Null);
+ let single;
+ let quotes = if let Some(page) = preloaded {
+     page
+ } else {
+     single = load_bsky_quotes(db, &[url.to_owned()]).await?;
+     &single
+ };
+ let Some((text,handle,embed_raw))=quotes.get(url)else{return Ok(None)};
+ let embed:Value=serde_json::from_str(embed_raw).unwrap_or(Value::Null);
  let media=if embed.is_null(){Vec::new()}else{bsky_embed_media(&embed)};
- if crate::library::card::php_trim(&text).is_empty()&&handle.is_empty()&&media.is_empty(){return Ok(None)}
- Ok(Some(stub_quote_facts(&crate::library::card::php_trim(&text),url,media,&handle)))
+ if crate::library::card::php_trim(text).is_empty()&&handle.is_empty()&&media.is_empty(){return Ok(None)}
+ Ok(Some(stub_quote_facts(&crate::library::card::php_trim(text),url,media,handle)))
 }
 fn embedded_stub_facts(intent:&RawQuoteIntent)->crate::profile_raw::RawQuoteFacts{
  if intent.tombstone{return stub_quote_facts("Quoted post unavailable",&intent.url,Vec::new(),"")}
