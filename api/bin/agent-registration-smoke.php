@@ -11,6 +11,12 @@ function rejects(callable $fn,string $label): void {
     try { $fn(); } catch (Throwable $e) { check(true,$label); return; }
     throw new RuntimeException('Unexpected acceptance: '.$label);
 }
+function rejects_code(callable $fn,string $reason,string $label): void {
+    try { $fn(); } catch (DomainException | JsonException $e) {
+        check(agent_reg_error_response($e)===['error'=>'Request not accepted.','code'=>$reason],$label); return;
+    }
+    throw new RuntimeException('Unexpected acceptance: '.$label);
+}
 function fixture_envelope(string $secret,string $key,string $action,string $payload,int $now): string {
     $e=['v'=>1,'action'=>$action,'key'=>base64_encode($key),'time'=>$now,'nonce'=>bin2hex(random_bytes(16)),'payload'=>base64_encode($payload)];
     $e['sig']=base64_encode(sodium_crypto_sign_detached(AGENT_REG_DOMAIN.implode("\n",[$action,$e['key'],(string)$now,$e['nonce'],$e['payload']]),$secret));
@@ -28,9 +34,9 @@ $p=['username'=>'visitor','display_name'=>'Visitor','bio'=>"Gardener & reader\nH
 $raw=fixture_envelope($g['secret'],$g['key'],'apply',agent_reg_json($p),$now);
 $e=agent_reg_envelope($raw,$now);
 check($e['fingerprint']===$fp,'signed guest fingerprint');
-rejects(fn()=>agent_reg_envelope($raw,$now+121),'expired envelope');
+rejects_code(fn()=>agent_reg_envelope($raw,$now+121),'request_rejected','expired envelope generic');
 $bad=json_decode($raw,true); $bad['action']='status';
-rejects(fn()=>agent_reg_envelope(agent_reg_json($bad),$now),'signature purpose binding');
+rejects_code(fn()=>agent_reg_envelope(agent_reg_json($bad),$now),'request_rejected','signature purpose binding generic');
 rejects(fn()=>agent_reg_envelope(' '. $raw,$now),'ambiguous envelope');
 rejects(fn()=>agent_reg_draft(agent_reg_json(array_merge($p,['is_admin'=>1]))),'no privilege fields');
 rejects(fn()=>agent_reg_draft(agent_reg_json(array_merge($p,['username'=>'admin']))),'reserved account');
@@ -39,6 +45,23 @@ rejects(fn()=>agent_reg_url('https://user@example.com/'),'URL credentials refuse
 rejects(fn()=>agent_reg_url('javascript:alert(1)'),'unsafe scheme refused');
 rejects(fn()=>agent_reg_png(base64_encode('<svg/>'),'avatar'),'non PNG refused');
 rejects(fn()=>agent_reg_draft(agent_reg_json(array_merge($p,['bio'=>'<script>']))),'markup refused');
+
+// Indexed PNGs can be small on the wire but expand beyond the stored PNG cap.
+$palette=imagecreate(512,160);
+$colors=[];
+mt_srand(771);
+for($i=0;$i<256;$i++) $colors[]=imagecolorallocate($palette,mt_rand(0,255),mt_rand(0,255),mt_rand(0,255));
+for($y=0;$y<160;$y++) for($x=0;$x<512;$x++) imagesetpixel($palette,$x,$y,$colors[mt_rand(0,255)]);
+ob_start(); imagepng($palette,null,9); $indexed=ob_get_clean();
+imagepalettetotruecolor($palette); imagealphablending($palette,false); imagesavealpha($palette,true);
+ob_start(); imagepng($palette,null,9); $expanded=ob_get_clean(); imagedestroy($palette);
+check(strlen($indexed)<=96000 && strlen($expanded)>128000,'fixture indexed header expands beyond cap');
+$sanitized=base64_decode(agent_reg_png(base64_encode($indexed),'header'),true);
+$size=getimagesizefromstring($sanitized);
+check(strlen($sanitized)<=128000 && $size[2]===IMAGETYPE_PNG && $size[0]<512 && $size[1]<160
+    && $size[0]>=64 && $size[1]>=64 && abs($size[0]/$size[1]-3.2)<0.04,'bounded aspect-preserving header resize');
+rejects(fn()=>agent_reg_png(base64_encode($indexed),'avatar'),'avatar still square only');
+rejects(fn()=>agent_reg_png(base64_encode(str_repeat('x',96001)),'header'),'input byte cap unchanged');
 
 $guestPath=tempnam(sys_get_temp_dir(),'agent-reg-guest-');
 $guestDb=new SQLite3($guestPath);
@@ -66,18 +89,25 @@ foreach ($dsns as $dsn) {
         INSERT INTO ap_registration_control VALUES (1,1)");
         agent_reg_schema($db);
         putenv('VAAK_AGENT_REGISTRATION'); check(!agent_reg_enabled(),'default off');
-        rejects(fn()=>agent_reg_apply($db,$e,$now),'unenrolled rejected');
+        rejects_code(fn()=>agent_reg_apply($db,$e,$now),'not_invited','signed unenrolled apply rejected');
+        $statusEnvelope=agent_reg_envelope(fixture_envelope($g['secret'],$g['key'],'status','{}',$now),$now);
+        check(agent_reg_apply($db,$statusEnvelope,$now)===['state'=>'not_invited','digest'=>null,'expires'=>null],'own uninvited status only');
         agent_reg_enroll($db,$g,$now);
         $db->exec('UPDATE ap_registration_control SET accepting=0');
-        rejects(fn()=>agent_reg_apply($db,$e,$now),'closed registration');
+        rejects_code(fn()=>agent_reg_apply($db,$e,$now),'registration_closed','closed registration coarse code');
         $db->exec('UPDATE ap_registration_control SET accepting=1');
+        foreach (['username'=>['admin','username_rejected'],'header_png'=>['not-base64','image_rejected']] as $field=>[$value,$reason]) {
+            $badDraft=agent_reg_envelope(fixture_envelope($g['secret'],$g['key'],'apply',agent_reg_json(array_merge($p,[$field=>$value])),$now),$now);
+            rejects_code(fn()=>agent_reg_apply($db,$badDraft,$now),$reason,'invited invalid field coarse code: '.$field);
+        }
+        check(agent_reg_row($db,$fp)['state']==='invited' && (int)$db->query('SELECT COUNT(*) FROM ap_agent_registration_audit')->fetchColumn()===1,'rejected fields do not consume invitation or create audit transition');
         $pending=agent_reg_apply($db,$e,$now);
         check($pending['state']==='pending','staged');
         check((int)$db->query('SELECT COUNT(*) FROM ap_users')->fetchColumn()===0,'no account while pending');
         check((int)$db->query('SELECT COUNT(*) FROM actor_profile')->fetchColumn()===0,'no profile while pending');
         $row=agent_reg_row($db,$fp);
         check(!str_contains($row['draft'],$p['password']) && password_verify($p['password'],$row['credential_hash']),'only credential hash stored');
-        rejects(fn()=>agent_reg_apply($db,$e,$now),'apply replay rejected');
+        rejects_code(fn()=>agent_reg_apply($db,$e,$now),'invitation_unavailable','apply replay rejected');
         $status=agent_reg_apply($db,agent_reg_envelope(fixture_envelope($g['secret'],$g['key'],'status','{}',$now),$now),$now);
         check(array_keys($status)===['state','digest','expires'],'status no private draft or credential');
         $publish=static function(string $kind,string $bytes): array { $p=tempnam(sys_get_temp_dir(),'agent-reg-media-'); file_put_contents($p,$bytes); $GLOBALS['test_media'][]=$p; return ['path'=>$p,'url'=>'https://example.com/'.$kind.'.png']; };
@@ -98,13 +128,16 @@ foreach ($dsns as $dsn) {
         rejects(fn()=>agent_reg_decide($db,$fp,$pending['digest'],true,$now,$checkGuest,$publish),'approval replay rejected');
         $g2=fixture_guest($now);agent_reg_enroll($db,$g2,$now);
         $e2=agent_reg_envelope(fixture_envelope($g2['secret'],$g2['key'],'apply',agent_reg_json($p),$now),$now);
+        rejects_code(fn()=>agent_reg_apply($db,$e2,$now),'username_rejected','invited duplicate username coarse code');
+        $e2=agent_reg_envelope(fixture_envelope($g2['secret'],$g2['key'],'apply',agent_reg_json(array_merge($p,['username'=>'collision_later'])),$now),$now);
         $pending2=agent_reg_apply($db,$e2,$now);
-        rejects(fn()=>agent_reg_decide($db,$g2['id'],$pending2['digest'],true,$now,static fn()=>$g2,$publish),'existing profile never overwritten');
+        $db->exec("INSERT INTO actor_profile(actor_key,name) VALUES ('collision_later','Existing profile')");
+        rejects(fn()=>agent_reg_decide($db,$g2['id'],$pending2['digest'],true,$now,static fn()=>$g2,$publish),'existing profile never overwritten after staging');
         $denied=agent_reg_decide($db,$g2['id'],$pending2['digest'],false,$now,static fn()=>throw new RuntimeException('not needed'),$publish);
         check($denied['state']==='denied' && (int)$db->query('SELECT COUNT(*) FROM ap_users')->fetchColumn()===1,'denial no account');
         check((int)$db->query('SELECT COUNT(*) FROM ap_agent_registration_audit')->fetchColumn()===6,'audit records only state transitions');
         $g3=fixture_guest($now); $g3['expires']=$now+10; agent_reg_enroll($db,$g3,$now);
-        $e3=agent_reg_envelope(fixture_envelope($g3['secret'],$g3['key'],'apply',agent_reg_json($p),$now),$now);
+        $e3=agent_reg_envelope(fixture_envelope($g3['secret'],$g3['key'],'apply',agent_reg_json(array_merge($p,['username'=>'expiry_visitor'])),$now),$now);
         agent_reg_apply($db,$e3,$now);
         $db->beginTransaction();agent_reg_lock($db);check(agent_reg_expire_locked($db,$now+11)===1,'explicit expiry cleanup');$db->commit();
         $expired=agent_reg_row($db,$g3['id']);check($expired['state']==='revoked' && $expired['draft']===null && $expired['credential_hash']===null,'expired secrets cleared');

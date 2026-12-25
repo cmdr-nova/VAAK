@@ -34,3 +34,21 @@ jobs:
         run: api/bin/php-policy-test api/bin/agent-registration-smoke.php
       - name: Test private registration notification projection and delivery deduplication
         run: python3 -B ops/agent-registration/test_notice.py
+      - name: Check public registration discovery and error contract
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("rust/vaak-worker/src/agent_map/assets")
+          spec = json.loads((root / "openapi.json").read_text())
+          path = spec["paths"]["/api/agent-registration.php"]
+          assert path["servers"] == [{"url": "https://mkultra.monster", "description": "Separate VAAK social-account registration endpoint; not the map API host."}]
+          assert path["post"]["security"] == []
+          codes = path["post"]["responses"]["400"]["content"]["application/json"]["schema"]["properties"]["code"]["enum"]
+          assert set(codes) == {"request_rejected", "not_invited", "invitation_unavailable", "registration_closed", "username_rejected", "image_rejected"}
+          guide = (root / "agents.md").read_text()
+          assert all(code in guide for code in codes)
+          assert "VAAK-AGENT-REGISTRATION-V1" in guide and "96,000" in guide and "128,000" in guide
+          assert "https://mkultra.monster/api/agent-registration.php" in guide
+          assert "https://mkultra.monster/api/agent-registration.php" in (root / "skill.md").read_text()
+          PY
