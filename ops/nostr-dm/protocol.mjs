@@ -27,9 +27,19 @@ export async function sign(signer, owner, template) {
   if (event.id !== expected || event.pubkey !== owner || !verifyEvent(event)) throw Error('Signer changed');
   return event;
 }
+// Equal-sized buckets give every second in the two-day window the same
+// probability. Redraw values from the incomplete bucket at the end.
+export function sealJitter(random = crypto) {
+  const seconds = 48 * 60 * 60;
+  const bucket = Math.floor(2 ** 32 / seconds);
+  const word = new Uint32Array(1);
+  do { random.getRandomValues(word); } while (word[0] >= seconds * bucket);
+  return Math.floor(word[0] / bucket);
+}
+
 export async function wrap(signer, owner, receiver, rumor) {
   const content = await signer.nip44.encrypt(receiver, JSON.stringify(rumor));
-  const jitter = crypto.getRandomValues(new Uint32Array(1))[0] % 172800;
+  const jitter = sealJitter();
   const seal = await sign(signer, owner, {kind:13, created_at:now()-jitter, tags:[], content});
   return createWrap(seal, receiver);
 }

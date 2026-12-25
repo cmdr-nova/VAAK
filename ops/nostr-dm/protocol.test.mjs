@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {generateSecretKey,getPublicKey,finalizeEvent} from 'nostr-tools/pure';
 import {v2} from 'nostr-tools/nip44';
 import {createWrap,unwrapEvent,wrapEvent} from 'nostr-tools/nip59';
-import {message,wrap,openWrap,peerKey,npubEncode,destinations,exchange} from './protocol.mjs';
+import {sealJitter,message,wrap,openWrap,peerKey,npubEncode,destinations,exchange} from './protocol.mjs';
 
 function identity() {
   const secret=generateSecretKey(), pub=getPublicKey(secret);
@@ -55,4 +55,15 @@ test('only current signed inbox destinations are used',async()=>{
   assert.equal(peerKey(npubEncode(b.pub)),b.pub);
   assert.throws(()=>peerKey('nsec1invalid'));
   await assert.rejects(exchange('wss://unlisted.test',{},null,null,new AbortController().signal));
+});
+
+test('seal timestamps reject the incomplete bucket and include both endpoints',()=>{
+  const bucket = Math.floor(2 ** 32 / 172800);
+  const words = [0, bucket-1, bucket, 172800*bucket, 0xffffffff, 172800*bucket-1];
+  const source = {getRandomValues(word) {
+    assert.ok(words.length);
+    word[0] = words.shift();
+  }};
+  assert.deepEqual(Array.from({length:4},()=>sealJitter(source)), [0,0,1,172799]);
+  assert.equal(words.length,0);
 });
