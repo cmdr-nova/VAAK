@@ -321,23 +321,69 @@ fn url_host(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Signed delivery whose key host is not the activity actor.
-/// A trusted relay or followed forwarder keeps the posted document.
-/// Otherwise only an origin document may be returned.
+// Claude: mirror ap_inbox_forwarded_create_decision. A trusted relay
+// supplies transport, never the content or recipients for a forwarded Create.
+// Only inspect supplied origin copies. The PHP inbox owns live fetches.
+fn forwarded_create(posted: &Map<String, Value>, fetches: &Map<String, Value>) -> Option<Value> {
+    let (claimed, host) = actor_host_of(posted)?;
+    let url = fetch_url(&https_id(posted.get("object")?)?)?;
+    if !same_host(&url, &host) {
+        return None;
+    }
+    let response = fetches.get(&url)?.as_object()?;
+    if !(200..300).contains(&status_of(response)) {
+        return None;
+    }
+    let doc = response.get("doc")?.as_object()?;
+    let kind = doc.get("type")?.as_str()?;
+    if !same_host(&https_id(doc.get("id")?)?, &host)
+        || kind.is_empty() || kind.eq_ignore_ascii_case("Tombstone")
+        || doc.get("actor").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let attr = doc.get("attributedTo")?;
+    let authors = attr.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(attr));
+    if !authors.iter().filter_map(https_id).any(|id| same_url(&id, &claimed)) {
+        return None;
+    }
+    let mut activity = json!({
+        "@context": doc.get("@context").filter(|v| !v.is_null()).cloned()
+            .unwrap_or_else(|| json!("https://www.w3.org/ns/activitystreams")),
+        "actor": claimed, "type": "Create", "object": doc
+    });
+    if let Some(id) = posted.get("id").and_then(https_id).filter(|id| same_host(id, &host)) {
+        activity["id"] = json!(id);
+    }
+    for field in ["to", "cc", "bto", "bcc", "audience", "published"] {
+        if let Some(value) = doc.get(field) {
+            activity[field] = value.clone();
+        }
+    }
+    Some(activity)
+}
+
 pub fn reconcile_decision(posted: Option<&Value>, key_id: &str, trusted: bool, fetches: &Map<String, Value>) -> Value {
     let Some(posted_value) = posted else {
         return Value::Null;
     };
-    if !posted_value.is_object() {
-        return Value::Null;
+    let Some(activity) = posted_value.as_object() else { return Value::Null };
+    let Some(actor) = activity.get("actor").and_then(as_id) else {
+        return posted_value.clone();
+    };
+    // Offline replay has no cached key owner. Match PHP's actor-path fallback.
+    let actor = actor.trim_end_matches('/');
+    let key = key_id.split('#').next().unwrap_or("").trim_end_matches('/');
+    let host = url_host(actor);
+    if !host.is_empty() && host == url_host(key_id)
+        && (key == actor || key.strip_prefix(actor).is_some_and(|tail| tail.starts_with('/')))
+    {
+        return posted_value.clone();
     }
-    let claimed = posted_value.get("actor").and_then(https_id);
-    let matches = claimed.as_deref().is_some_and(|actor| {
-        let actor_host = url_host(actor);
-        let key_host = url_host(key_id);
-        !actor_host.is_empty() && actor_host == key_host
-    });
-    if claimed.is_none() || trusted || matches {
+    if trusted {
+        if activity.get("type").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("Create")) {
+            return forwarded_create(activity, fetches).unwrap_or(Value::Null);
+        }
         return posted_value.clone();
     }
     origin_decision(posted, fetches)
@@ -373,6 +419,31 @@ pub fn replay(input: &Value) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_create_requires_origin_and_uses_its_addressing() {
+        let actor = "https://a.test/alice";
+        let id = "https://a.test/post";
+        let key = "https://a.test/bob#main-key";
+        let posted = json!({"actor":actor,"type":"Create","object":id,"to":["public"]});
+        let decide = |status: i64, doc: Value| {
+            let mut copies = Map::new();
+            copies.insert(id.into(), json!({"status":status, "doc":doc}));
+            reconcile_decision(Some(&posted), key, true, &copies)
+        };
+        let doc = json!({"id":id,"type":"Note","attributedTo":["https://a.test/bob",actor],"cc":["private"]});
+        let result = decide(200, doc.clone());
+        assert_eq!(result["object"], doc);
+        assert_eq!(result["cc"], doc["cc"]);
+        assert!(result.get("to").is_none());
+        assert!(decide(404, doc.clone()).is_null());
+        for (field, bad) in [("type","Tombstone"), ("id","https://b.test/post"),
+            ("attributedTo","https://a.test/bob"), ("actor",actor)] {
+            let mut invalid = doc.clone();
+            invalid[field] = json!(bad);
+            assert!(decide(200, invalid).is_null());
+        }
+    }
 
     #[test]
     fn delete_fragment_collapses_to_the_object_url() {

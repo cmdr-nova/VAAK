@@ -398,8 +398,12 @@ function ap_visibility_collect_audience_status(array $status, array &$out, int $
     }
 }
 
-/** Recheck durable audiences when PHP must paint a cached notification. */
-function ap_visibility_status_audience_allowed(array $status, int $ownerUserId, int $depth = 0): bool
+/**
+ * Recheck current audiences before painting cached content. Claude: public
+ * profile admission is stricter than personal access, even for the author.
+ * Apply it during this same traversal, including nested cards.
+ */
+function ap_visibility_status_audience_allowed(array $status, int $ownerUserId, int $depth = 0, bool $publicProfile = false): bool
 {
     if ($depth > 16) {
         return false;
@@ -411,7 +415,7 @@ function ap_visibility_status_audience_allowed(array $status, int $ownerUserId, 
         $recipients = [];
         $mentioned = null;
         $memo = $GLOBALS['ap_visibility_audience_memo'][$ownerUserId][$uri] ?? null;
-        $useMemo = is_array($memo) && !empty($memo['ready']) && empty($memo['outbox_unbatched']);
+        $useMemo = !$publicProfile && is_array($memo) && !empty($memo['ready']) && empty($memo['outbox_unbatched']);
         if ($useMemo) {
             if (!empty($memo['local_missing'])) {
                 return false;
@@ -446,7 +450,12 @@ function ap_visibility_status_audience_allowed(array $status, int $ownerUserId, 
                 return false;
             }
         }
-        if (!in_array($visibility, ['public', 'unlisted'], true)) {
+        // Never use a notification memo or a viewer grant for public profiles.
+        if ($publicProfile) {
+            if ($visibility !== 'public' && !($depth > 0 && $visibility === 'unlisted')) {
+                return false;
+            }
+        } elseif (!in_array($visibility, ['public', 'unlisted'], true)) {
             $viewer = $ownerUserId > 0 ? rtrim(ap_db_owner_actor_id_for_user_id($ownerUserId), '/') : '';
             if ($viewer === '') {
                 return false;
@@ -482,7 +491,7 @@ function ap_visibility_status_audience_allowed(array $status, int $ownerUserId, 
             }
             $child = is_array($child['quoted_status'] ?? null) ? $child['quoted_status']
                 : (is_array($child['status'] ?? null) ? $child['status'] : $child);
-            if (!ap_visibility_status_audience_allowed($child, $ownerUserId, $depth + 1)) {
+            if (!ap_visibility_status_audience_allowed($child, $ownerUserId, $depth + 1, $publicProfile)) {
                 return false;
             }
         }

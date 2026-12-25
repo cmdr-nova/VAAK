@@ -74,7 +74,11 @@ foreach ($spec['cases'] as $case) {
     if ($mode === 'public_status') {
         $output = ap_visibility_public_status($status);
     } elseif ($mode === 'audience_allowed') {
-        $output = ap_visibility_status_audience_allowed($status, (int) $case['owner']);
+        // Match the public profile renderer's admission policy. Personal
+        // reads of the same object still exercise the default audience rules.
+        $output = ap_visibility_status_audience_allowed(
+            $status, (int) $case['owner'], 0, $case['surface'] === 'profile'
+        );
     } else {
         fwrite(STDERR, 'audience: unknown mode ' . $mode . "\n");
         exit(1);

@@ -211,6 +211,12 @@ pub fn reply_suffix(mentions: &[String], spoiler: &str, sensitive: bool) -> Stri
 /// The page assembler supplies cached actor handles when the canonical PHP
 /// actor label resolver would override the URL path fallback.
 pub(crate) fn reply_mention_handle(actor: &str, hint: &str, owner_actor: &str) -> String {
+    let seed = reply_mention_seed(actor, hint, owner_actor);
+    if seed.is_empty() { seed } else { format!("@{seed}") }
+}
+
+// Internal seeds stay bare for moderation, deduplication and composer URLs.
+pub(crate) fn reply_mention_seed(actor: &str, hint: &str, owner_actor: &str) -> String {
     let actor = actor.trim_end_matches('/');
     let hint = hint.trim().trim_start_matches('@');
     let mut handle = if !hint.is_empty() && hint != "?" {
@@ -373,7 +379,7 @@ mod tests {
         let reference: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         for fixture in reference["reply"].as_array().unwrap() {
             let result = super::reply_mention_handle(fixture["actor"].as_str().unwrap(),fixture["hint"].as_str().unwrap(),"https://mkultra.monster/users/fixture");
-            assert_eq!(format!("@{result}"),fixture["handle"].as_str().unwrap(),"actual PHP corrected reply fallback {:?}",fixture);
+            assert_eq!(result,fixture["handle"].as_str().unwrap(),"actual PHP corrected reply fallback {:?}",fixture);
         }
     }
     use super::*;

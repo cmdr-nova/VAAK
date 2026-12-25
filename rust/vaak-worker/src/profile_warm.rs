@@ -302,7 +302,7 @@ impl WarmTransport for ProcessWarmTransport {
             format!("<?php file_put_contents('{mark_lit}', getmypid().\"\\n\", FILE_APPEND); sleep(2);"),
         )?;
         let transport = ProcessWarmTransport {
-            php: "/usr/bin/php".into(),
+            php: std::env::var_os("VAAK_PHP_BIN").unwrap_or_else(|| "php".into()).into(),
             api_root: root.clone(),
             temp_root: root.clone(),
         };

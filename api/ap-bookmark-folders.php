@@ -348,78 +348,8 @@ function vaak_bookmark_folders_on_unbookmark(string $statusId, int $ownerUserId)
     }
 }
 
-/** @return list<string> status_ids in folder */
-function vaak_bookmark_folder_status_ids(int $folderId, int $ownerUserId, int $limit = 200): array
-{
-    if ($folderId < 1 || $ownerUserId < 1) {
-        return [];
-    }
-    $limit = max(1, min(500, $limit));
-    vaak_bookmark_folders_ensure_schema();
-    try {
-        $st = ap_db()->prepare(
-            'SELECT status_id FROM vaak_bookmark_folder_items
-             WHERE folder_id = ? AND owner_user_id = ?
-             ORDER BY added_at DESC
-             LIMIT ' . $limit
-        );
-        $st->execute([$folderId, $ownerUserId]);
-        $out = [];
-        foreach ($st->fetchAll() ?: [] as $row) {
-            $sid = (string) ($row['status_id'] ?? '');
-            if ($sid !== '') {
-                $out[] = $sid;
-            }
-        }
-        return $out;
-    } catch (Throwable $e) {
-        return [];
-    }
-}
-
-/**
- * Return both stored status IDs and bookmark object URLs for a folder.
- * Some remote/Bluesky status resolvers normalize the public status ID while
- * rendering, so the object URL is a stable fallback for folder filtering.
- *
- * @return array{status_ids:list<string>,object_ids:list<string>}
- */
-function vaak_bookmark_folder_match_keys(int $folderId, int $ownerUserId, int $limit = 500): array
-{
-    if ($folderId < 1 || $ownerUserId < 1) {
-        return ['status_ids' => [], 'object_ids' => []];
-    }
-    $limit = max(1, min(500, $limit));
-    vaak_bookmark_folders_ensure_schema();
-    try {
-        $st = ap_db()->prepare(
-            'SELECT i.status_id, b.object_id
-             FROM vaak_bookmark_folder_items i
-             LEFT JOIN masto_bookmarks b
-               ON b.owner_user_id = i.owner_user_id AND b.status_id = i.status_id
-             WHERE i.folder_id = ? AND i.owner_user_id = ?
-             ORDER BY i.added_at DESC
-             LIMIT ' . $limit
-        );
-        $st->execute([$folderId, $ownerUserId]);
-        $statusIds = [];
-        $objectIds = [];
-        foreach ($st->fetchAll() ?: [] as $row) {
-            $sid = trim((string) ($row['status_id'] ?? ''));
-            $oid = rtrim(trim((string) ($row['object_id'] ?? '')), '/');
-            if ($sid !== '') {
-                $statusIds[$sid] = true;
-            }
-            if ($oid !== '') {
-                $objectIds[$oid] = true;
-            }
-        }
-        return ['status_ids' => array_keys($statusIds), 'object_ids' => array_keys($objectIds)];
-    } catch (Throwable $e) {
-        return ['status_ids' => [], 'object_ids' => []];
-    }
-}
-
+// Claude: folder pages use the owner-scoped Library selectors in Rust and
+// ap-admin.php. Keep the picker lookup and durable mutations here.
 /** @return list<int> folder ids containing this status for the owner */
 function vaak_bookmark_folders_for_status(string $statusId, int $ownerUserId): array
 {
@@ -438,31 +368,6 @@ function vaak_bookmark_folders_for_status(string $statusId, int $ownerUserId): a
             $out[] = (int) ($row['folder_id'] ?? 0);
         }
         return array_values(array_filter($out, static fn($id) => $id > 0));
-    } catch (Throwable $e) {
-        return [];
-    }
-}
-
-function vaak_bookmark_folder_member_status_map(array $statusIds, int $ownerUserId): array
-{
-    $statusIds = array_values(array_unique(array_filter(array_map('strval', $statusIds), static fn($id) => $id !== '')));
-    if ($ownerUserId < 1 || $statusIds === []) {
-        return [];
-    }
-    $statusIds = array_slice($statusIds, 0, 300);
-    vaak_bookmark_folders_ensure_schema();
-    try {
-        $marks = implode(',', array_fill(0, count($statusIds), '?'));
-        $st = ap_db()->prepare('SELECT DISTINCT status_id FROM vaak_bookmark_folder_items WHERE owner_user_id = ? AND status_id IN (' . $marks . ')');
-        $st->execute(array_merge([$ownerUserId], $statusIds));
-        $map = [];
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $statusId) {
-            $statusId = (string) $statusId;
-            if ($statusId !== '') {
-                $map[$statusId] = true;
-            }
-        }
-        return $map;
     } catch (Throwable $e) {
         return [];
     }

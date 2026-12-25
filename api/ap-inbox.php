@@ -288,7 +288,8 @@ function ap_fail(string $message, int $code): void
         throw new ApInboxSpoolReject($message, $code);
     }
     $detail = (string) ($GLOBALS['ap_inbox_reject_detail'] ?? '');
-    $uri = (string) ($_SERVER['REQUEST_URI'] ?? '');
+    // Query values belong in the signature base, not the rejection journal.
+    $uri = explode('?', (string) ($_SERVER['REQUEST_URI'] ?? ''), 2)[0];
     $host = (string) ($_SERVER['HTTP_HOST'] ?? ap_header('Host'));
     $ua = ap_header('User-Agent');
     $safe = static function (string $value, int $max = 80): string {
@@ -528,6 +529,35 @@ function ap_parse_signature(string $hdr): ?array
 }
 
 /**
+ * Claude: mirror request_query in inbox_sig_shadow.rs. Bind one raw query to
+ * every signed target, never to actor lookup, verdict paths or spool routing.
+ * Only recover a missing query from proxy metadata after a script rewrite.
+ */
+function ap_inbox_request_query(): string
+{
+    $uri = (string) ($_SERVER['REQUEST_URI'] ?? '');
+    $path = (string) parse_url($uri, PHP_URL_PATH);
+    $query = parse_url($uri, PHP_URL_QUERY);
+    if (is_string($query)) {
+        return '?' . $query;
+    }
+    if ($path !== '' && !str_contains($path, '.php')) {
+        return '';
+    }
+    foreach (['AP_ORIGINAL_PATH', 'HTTP_X_ORIGINAL_URI', 'HTTP_X_ORIGINAL_URL', 'HTTP_X_FORWARDED_URI', 'HTTP_X_REWRITE_URL', 'REDIRECT_URI'] as $key) {
+        $original = $key === 'AP_ORIGINAL_PATH' ? getenv($key) : ($_SERVER[$key] ?? '');
+        if (!is_string($original) || $original === '') {
+            continue;
+        }
+        $query = parse_url($original, PHP_URL_QUERY);
+        if (is_string($query)) {
+            return '?' . $query;
+        }
+    }
+    return '';
+}
+
+/**
  * Candidate URL paths for (request-target). Caddy rewrites both /inbox and
  * /users/cmdr_nova/inbox → /api/ap-inbox.php, so we cannot trust REQUEST_URI alone.
  * Mastodon Follows usually hit the actor inbox; shared-inbox Creates hit /inbox.
@@ -542,12 +572,7 @@ function ap_request_target_path_candidates(): array
         if ($p === '' || !str_starts_with($p, '/')) {
             return;
         }
-        $query = '';
-        $qpos = strpos($p, '?');
-        if ($qpos !== false) {
-            $query = substr($p, $qpos);
-            $p = substr($p, 0, $qpos);
-        }
+        $p = substr($p, 0, strcspn($p, '?#'));
         // Ignore rewritten PHP script path
         if ($p === '' || str_contains($p, '.php')) {
             return;
@@ -562,12 +587,6 @@ function ap_request_target_path_candidates(): array
             }
             if (!in_array($variant, $paths, true)) {
                 $paths[] = $variant;
-            }
-            if ($query !== '') {
-                $withQuery = $variant . $query;
-                if (!in_array($withQuery, $paths, true)) {
-                    $paths[] = $withQuery;
-                }
             }
         }
     };
@@ -613,6 +632,9 @@ function ap_request_target_path_candidates(): array
 }
 
 /**
+ * Claude migration note: Rust can forward deliveries here. Keep path-aware
+ * verification for both shared and per-user inboxes behind proxy rewrites.
+ *
  * @param array{host?:string,created?:?string,expires?:?string,header_overrides?:array<string,string>} $sigParams
  */
 function ap_signing_string_for_path(string $headersList, string $requestPath, array $sigParams = []): ?string
@@ -645,12 +667,6 @@ function ap_signing_string_for_path(string $headersList, string $requestPath, ar
         $parts[] = $h . ': ' . $val;
     }
     return implode("\n", $parts);
-}
-
-/** @deprecated use ap_verify_http_signature */
-function ap_signing_string(string $headersList, string $body): ?string
-{
-    return ap_signing_string_for_path($headersList, '/inbox');
 }
 
 /**
@@ -712,17 +728,19 @@ function ap_verify_http_signature(string $headersList, string $body, string $sig
     $hosts = ap_inbox_host_candidates();
     $contentType = ap_header('Content-Type');
     $strippedType = trim((string) (preg_replace('/\s*;\s*charset\s*=\s*[^;]+/i', '', $contentType) ?? $contentType));
+    $query = ap_inbox_request_query();
     foreach (ap_request_target_path_candidates() as $path) {
+        $requestTarget = $path . $query;
         foreach ($hosts as $host) {
             $params = $sigParams;
             $params['host'] = $host;
-            $signingString = ap_signing_string_for_path($headersList, $path, $params);
+            $signingString = ap_signing_string_for_path($headersList, $requestTarget, $params);
             if ($signingString !== null && openssl_verify($signingString, $sigRaw, $pem, OPENSSL_ALGO_SHA256) === 1) {
                 return $path;
             }
             if ($strippedType !== '' && $strippedType !== $contentType && str_contains($headersList, 'content-type')) {
                 $params['header_overrides'] = ['content-type' => $strippedType];
-                $signingString = ap_signing_string_for_path($headersList, $path, $params);
+                $signingString = ap_signing_string_for_path($headersList, $requestTarget, $params);
                 if ($signingString !== null && openssl_verify($signingString, $sigRaw, $pem, OPENSSL_ALGO_SHA256) === 1) {
                     return $path;
                 }
@@ -1153,10 +1171,12 @@ function ap_inbox_verify_rfc9421_base(array $parsed, string $sigRaw, $pem, strin
         return null;
     }
     $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'POST'));
+    $query = ap_inbox_request_query();
+    $paths = ap_request_target_path_candidates();
     foreach (ap_inbox_host_candidates() as $host) {
         $authority = $host;
-        foreach (ap_request_target_path_candidates() as $path) {
-            $target = 'https://' . $host . $path;
+        foreach ($paths as $path) {
+            $target = 'https://' . $host . $path . $query;
             $lines = [];
             $ok = true;
             foreach ($parsed['components'] as $component) {
@@ -1167,7 +1187,11 @@ function ap_inbox_verify_rfc9421_base(array $parsed, string $sigRaw, $pem, strin
                     $lines[] = '"@target-uri": ' . $target;
                 } elseif ($name === '@authority') {
                     $lines[] = '"@authority": ' . $authority;
-                } elseif ($name === '@path' || $name === '@request-target') {
+                } elseif ($name === '@request-target') {
+                    $lines[] = '"@request-target": ' . $path . $query;
+                } elseif ($name === '@query') {
+                    $lines[] = '"@query": ' . ($query === '' ? '?' : $query);
+                } elseif ($name === '@path') {
                     $lines[] = '"' . $name . '": ' . $path;
                 } elseif ($name === 'content-digest') {
                     if ($contentDigest === '') {
@@ -1764,11 +1788,6 @@ function ap_rate_limit(string $ip, int $max = AP_INBOX_RATE_MAX, int $window = A
     }
 }
 
-function ap_is_public_ip(string $ip): bool
-{
-    return ap_net_ip_is_public($ip);
-}
-
 /**
  * @return list<string>
  */
@@ -1892,29 +1911,6 @@ function ap_local_private_key()
     $key = openssl_pkey_get_private($pem);
     $GLOBALS['ap_local_priv_key_cache'] = ['path' => $path, 'key' => $key ?: null];
     return $key ?: null;
-}
-
-/** True when PHP's $http_response_header status line is 2xx. */
-function ap_http_response_ok(?array $responseHeaders): bool
-{
-    if ($responseHeaders === null || $responseHeaders === [] || !isset($responseHeaders[0])) {
-        return false;
-    }
-    return (bool) preg_match('/\s(200|201|202|203|204)\s/', (string) $responseHeaders[0]);
-}
-
-/**
- * Parse HTTP status from PHP $http_response_header[0].
- */
-function ap_http_response_status(?array $responseHeaders): int
-{
-    if ($responseHeaders === null || $responseHeaders === [] || !isset($responseHeaders[0])) {
-        return 0;
-    }
-    if (preg_match('/\s(\d{3})\s/', (string) $responseHeaders[0], $m)) {
-        return (int) $m[1];
-    }
-    return 0;
 }
 
 /**
@@ -3859,34 +3855,6 @@ function ap_misskey_note_as2_from_url(string $url): ?array
         $doc['tag'] = $emojiTags;
     }
     return $doc;
-}
-
-function ap_object_targets_actor($object, string $actorId): bool
-{
-    $actorId = rtrim($actorId, '/');
-    if (is_string($object)) {
-        return rtrim($object, '/') === $actorId;
-    }
-    if (!is_array($object)) {
-        return false;
-    }
-    // Unwrap ["https://…/cmdr_nova"] from Bridgy Fed / JSON-LD
-    if (array_is_list($object) && count($object) === 1) {
-        return ap_object_targets_actor($object[0], $actorId);
-    }
-    $id = ap_as_id($object);
-    if ($id && rtrim($id, '/') === $actorId) {
-        return true;
-    }
-    if (($object['type'] ?? '') === 'Follow') {
-        return ap_object_targets_actor($object['object'] ?? null, $actorId);
-    }
-    return false;
-}
-
-function ap_object_targets_cmdr($object): bool
-{
-    return ap_object_targets_actor($object, CMDR_NOVA_ACTOR);
 }
 
 function ap_audience_values(array $activity): array

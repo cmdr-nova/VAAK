@@ -2961,21 +2961,16 @@ $vaakAdminOnlyActions = [
                     $notice .= ' (follower Update skipped: ' . ($fan['error'] ?? 'unknown') . ')';
                 }
                 // Mirror avatar / header / bio to linked Bluesky PDS account (if any).
+                $notice = 'Profile saved!';
                 if (function_exists('ap_bsky_session_row') && ap_bsky_session_row($vaakOwnerId)
                     && function_exists('ap_bsky_sync_profile_from_vaak')) {
                     $bskySync = ap_bsky_sync_profile_from_vaak($vaakOwnerId, $vaakActorKey);
-                    if (!empty($bskySync['ok'])) {
-                        $notice .= !empty($bskySync['truncated'])
-                            ? ' Bluesky profile updated (bio truncated + HTML profile link).'
-                            : ' Bluesky profile updated.';
-                    } else {
-                        $notice .= ' (Bluesky profile sync skipped: '
-                            . (string) ($bskySync['error'] ?? 'unknown') . ')';
+                    if (empty($bskySync['ok'])) {
+                        $notice = 'Profile saved on VAAK. Bluesky sync failed. Review your Bluesky profile before retrying.';
+                    } elseif (!empty($bskySync['partial'])) {
+                        $notice = 'Profile saved on VAAK. Some images or links did not sync to Bluesky.';
                     }
                 }
-                // Keep the user-facing save toast concise; delivery and sync
-                // details remain server-side diagnostics.
-                $notice = 'Profile saved!';
             }
         }
     } elseif ($action === 'repush_profile') {
@@ -4861,6 +4856,9 @@ $vaakAdminOnlyActions = [
                 if (!empty($sync['ok'])) {
                     $notice = 'Bluesky profile re-synced from VAAK'
                         . (!empty($sync['truncated']) ? ' (bio truncated with profile link).' : '.');
+                    if (!empty($sync['partial'])) {
+                        $notice .= ' Some images or links did not sync.';
+                    }
                 } else {
                     $error = 'Bluesky profile sync failed: ' . (string) ($sync['error'] ?? 'unknown error');
                 }
@@ -24600,7 +24598,8 @@ function admin_try_render_outbox_shared_card(array $n, array $followingIds, stri
 /** Current audience/moderation and discovery admission for a cached local card. */
 function admin_outbox_status_current_allowed(array $status, string $view): bool
 {
-    return ap_visibility_status_audience_allowed($status, admin_owner_user_id())
+    // remote_profile is also the on-VAAK local profile, including guest views.
+    return ap_visibility_status_audience_allowed($status, admin_owner_user_id(), 0, $view === 'remote_profile')
         && !ap_visibility_ordinary_status_hidden($status, admin_owner_user_id())
         && (!in_array($view, ['local', 'feed'], true) || admin_outbox_current_public_status($status));
 }
@@ -24910,6 +24909,14 @@ function admin_render_outbox_card(array $n, string $returnView): void
         && preg_match('#^https://mkultra\.monster/users/([A-Za-z0-9_]+)$#', rtrim((string) $n['actor_id'], '/'), $am)) {
         $actor = 'https://mkultra.monster/users/' . strtolower($am[1]);
         $actorKey = strtolower($am[1]);
+    }
+    // The plain fallback (including imported Bluesky twins) bypasses the
+    // shared card. Recheck the local note before building any media or actions.
+    if ($returnView === 'remote_profile'
+        && str_starts_with($noteId, 'https://mkultra.monster/users/')
+        && str_contains($noteId, '/notes/')
+        && !admin_outbox_current_public_status(['uri' => $noteId])) {
+        return;
     }
     $isOwnNote = function_exists('vaak_is_own_url') ? vaak_is_own_url($noteId !== '' ? $noteId : $actor) : ($actor === vaak_actor_id());
     $content = (string) ($n['content'] ?? '');

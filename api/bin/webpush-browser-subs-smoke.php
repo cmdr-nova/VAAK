@@ -59,7 +59,10 @@ $count = static fn (): int => (int) $db->query('SELECT COUNT(*) FROM push_subscr
 // Ice Cubes already subscribed for user 1 (its own token).
 $ice = ap_oauth_token_create('ice-cubes', 'read write push', 1);
 $iceRow = $db->query("SELECT * FROM oauth_tokens WHERE client_id = 'ice-cubes'")->fetch();
-ap_webpush_subscription_upsert($iceRow, $ice['access_token'], ['subscription' => $sub('fcm.example') + ['standard' => false]]);
+$iceSub = $sub('fcm.example');
+ap_webpush_subscription_upsert($iceRow, $ice['access_token'], ['subscription' => $iceSub + ['standard' => false]]);
+$check(ap_webpush_browser_subscription(1, $iceSub['endpoint']) === null, 'even an exact endpoint must belong to VAAK Web');
+$check(!ap_webpush_browser_unsubscribe(1, $iceSub['endpoint']), 'browser Disable cannot remove an Ice Cubes token');
 
 $desktop = $sub('fcm.googleapis.com');
 $phone = $sub('web.push.apple.com');
@@ -89,6 +92,8 @@ $check(strtotime($exp) > time() + 170 * 86400, 'visit extends the browser token'
 ap_webpush_browser_subscribe(2, $desktop);
 $check(ap_webpush_browser_subscription(1, $desktop['endpoint']) === null, 'user 1 no longer owns the shared browser');
 $check(is_array(ap_webpush_browser_subscription(2, $desktop['endpoint'])), 'user 2 owns it now');
+$check(!ap_webpush_browser_unsubscribe(1, $desktop['endpoint']), 'old login cannot disable the new owner');
+$check(is_array(ap_webpush_browser_subscription(2, $desktop['endpoint'])), 'new owner retains desktop push');
 $check(is_array(ap_webpush_browser_subscription(1, $phone['endpoint'])), 'user 1 phone untouched');
 
 $check(ap_webpush_browser_unsubscribe(1, $phone['endpoint']), 'phone Disable');

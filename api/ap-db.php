@@ -7004,30 +7004,6 @@ function ap_mention_store(array $row): void
 }
 
 /**
- * Mentions for one local account (newest first).
- *
- * @return list<array<string,mixed>>
- */
-function ap_mentions_list(int $limit = 120, ?int $ownerUserId = null): array
-{
-    $ownerUserId = $ownerUserId ?? ap_db_default_owner_user_id();
-    if ($ownerUserId < 1) {
-        return [];
-    }
-    $limit = max(1, min(250, $limit));
-    try {
-        $st = ap_db()->prepare(
-            'SELECT * FROM mentions WHERE owner_user_id = ? AND deleted_at IS NULL
-             ORDER BY id DESC LIMIT ?'
-        );
-        $st->execute([$ownerUserId, $limit]);
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
-    }
-}
-
-/**
  * Soft-delete a mention by exact object_id, and any suffix rows (e.g. #quote- / #like-).
  *
  * @return int number of rows soft-deleted
@@ -13288,7 +13264,11 @@ function ap_post_subscription_owner_user_id(?int $ownerUserId = null): int
     return ap_db_default_owner_user_id();
 }
 
-/** Whether the owner is subscribed to Creates from $targetActorId. */
+/**
+ * Whether the owner is subscribed to Creates from $targetActorId.
+ * Claude: Rust hidden.rs loads the owner set for batches. Keep this point
+ * lookup for PHP inbox routing and individual profile checks.
+ */
 function ap_post_subscription_is(string $targetActorId, ?int $ownerUserId = null): bool
 {
     $targetActorId = rtrim(trim($targetActorId), '/');
@@ -13361,40 +13341,6 @@ function ap_post_subscription_set(string $targetActorId, bool $on, ?int $ownerUs
         return ['ok' => false, 'error' => 'Could not unsubscribe.'];
     }
     return ['ok' => true, 'actor_id' => $targetActorId, 'on' => false];
-}
-
-/**
- * @return list<array{owner_user_id:int,target_actor_id:string,created_at:string}>
- */
-function ap_post_subscription_list(?int $ownerUserId = null): array
-{
-    $ownerUserId = ap_post_subscription_owner_user_id($ownerUserId);
-    if ($ownerUserId < 1) {
-        return [];
-    }
-    try {
-        $st = ap_db()->prepare(
-            'SELECT owner_user_id, target_actor_id, created_at
-             FROM ap_post_subscriptions
-             WHERE owner_user_id = ?
-             ORDER BY created_at DESC, target_actor_id ASC'
-        );
-        $st->execute([$ownerUserId]);
-        $out = [];
-        foreach ($st->fetchAll() as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $out[] = [
-                'owner_user_id' => (int) ($row['owner_user_id'] ?? 0),
-                'target_actor_id' => rtrim((string) ($row['target_actor_id'] ?? ''), '/'),
-                'created_at' => (string) ($row['created_at'] ?? ''),
-            ];
-        }
-        return $out;
-    } catch (Throwable $e) {
-        return [];
-    }
 }
 
 /* ----------------- Personal blocks (per-user; timeline hide only) ----------------- */

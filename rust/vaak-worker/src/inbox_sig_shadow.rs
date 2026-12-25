@@ -254,6 +254,8 @@ fn rawurlencode(s: &str) -> String {
 
 /// `parse_url($v, PHP_URL_PATH)` for the request values PHP reads.
 fn url_path(v: &str) -> Option<&str> {
+    // A URL inside the query is data, not the authority of this request.
+    let v = v.split(['?', '#']).next()?;
     let rest = if let Some(i) = v.find("://") {
         let after = &v[i + 3..];
         let end = after.find(['/', '?', '#']).unwrap_or(after.len());
@@ -264,9 +266,26 @@ fn url_path(v: &str) -> Option<&str> {
     } else {
         v
     };
-    let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    let path = &rest[..end];
-    (!path.is_empty()).then_some(path)
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Mirror ap_inbox_request_query. Keep the query out of the verdict and spool.
+fn request_query<'a>(req: &'a Request<'_>) -> &'a str {
+    fn query(uri: &str) -> Option<&str> {
+        let raw = uri.split('#').next()?;
+        Some(&raw[raw.find('?')?..])
+    }
+    let uri = req.server("REQUEST_URI");
+    if let Some(q) = query(uri) {
+        return q;
+    }
+    if url_path(uri).is_some_and(|p| !p.contains(".php")) {
+        return "";
+    }
+    ["AP_ORIGINAL_PATH", "HTTP_X_ORIGINAL_URI", "HTTP_X_ORIGINAL_URL", "HTTP_X_FORWARDED_URI", "HTTP_X_REWRITE_URL", "REDIRECT_URI"]
+        .iter()
+        .find_map(|key| query(req.server(key)))
+        .unwrap_or("")
 }
 
 /// `ap_request_target_path_candidates`.
@@ -277,10 +296,7 @@ fn path_candidates(req: &Request) -> Vec<String> {
         if p.is_empty() || !p.starts_with('/') {
             return;
         }
-        let (p, query) = match p.find('?') {
-            Some(i) => (&p[..i], &p[i..]),
-            None => (p, ""),
-        };
+        let p = p.split(['?', '#']).next().unwrap_or("");
         if p.is_empty() || p.contains(".php") {
             return;
         }
@@ -293,13 +309,7 @@ fn path_candidates(req: &Request) -> Vec<String> {
                 continue;
             }
             if !paths.contains(&variant) {
-                paths.push(variant.clone());
-            }
-            if !query.is_empty() {
-                let with_query = format!("{variant}{query}");
-                if !paths.contains(&with_query) {
-                    paths.push(with_query);
-                }
+                paths.push(variant);
             }
         }
     };
@@ -401,13 +411,19 @@ fn verify_cavage(req: &Request, sig: &HashMap<&'static str, String>, sig_raw: &[
     let content_type = req.header("Content-Type");
     let stripped = CHARSET.replace_all(content_type, "").trim().to_string();
     let signs_type = sig.get("headers").is_some_and(|h| h.contains("content-type"));
+    let query = request_query(req);
     for path in path_candidates(req) {
+        let target = if query.is_empty() {
+            std::borrow::Cow::Borrowed(path.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{path}{query}"))
+        };
         for host in &hosts {
-            if signing_string(req, sig, &path, host, None).is_some_and(|s| key.verify(s.as_bytes(), sig_raw)) {
+            if signing_string(req, sig, &target, host, None).is_some_and(|s| key.verify(s.as_bytes(), sig_raw)) {
                 return Some(path);
             }
             if !stripped.is_empty() && stripped != content_type && signs_type
-                && signing_string(req, sig, &path, host, Some(&stripped)).is_some_and(|s| key.verify(s.as_bytes(), sig_raw))
+                && signing_string(req, sig, &target, host, Some(&stripped)).is_some_and(|s| key.verify(s.as_bytes(), sig_raw))
             {
                 return Some(path);
             }
@@ -516,6 +532,7 @@ fn verify_rfc9421_base(req: &Request, parsed: &SignatureInput, sig_raw: &[u8], k
         return None;
     }
     let method = req.method().to_uppercase();
+    let query = request_query(req);
     let paths = path_candidates(req);
     for host in host_candidates(req) {
         'path: for path in &paths {
@@ -524,9 +541,11 @@ fn verify_rfc9421_base(req: &Request, parsed: &SignatureInput, sig_raw: &[u8], k
                 let name = component.to_lowercase();
                 let line = match name.as_str() {
                     "@method" => format!("\"@method\": {method}"),
-                    "@target-uri" => format!("\"@target-uri\": https://{host}{path}"),
+                    "@target-uri" => format!("\"@target-uri\": https://{host}{path}{query}"),
                     "@authority" => format!("\"@authority\": {host}"),
-                    "@path" | "@request-target" => format!("\"{name}\": {path}"),
+                    "@request-target" => format!("\"{name}\": {path}{query}"),
+                    "@query" => format!("\"{name}\": {}", if query.is_empty() { "?" } else { query }),
+                    "@path" => format!("\"{name}\": {path}"),
                     "content-digest" => {
                         if content_digest.is_empty() {
                             continue 'path;
@@ -744,6 +763,27 @@ mod tests {
             ["/users/juno_flux/inbox", "/users/juno_flux/inbox/", "/inbox", "/inbox/", "/users/cmdr_nova/inbox", "/users/cmdr_nova/inbox/"]
         );
         assert_eq!(host_candidates(&req), ["mkultra.monster:443", "mkultra.monster", "MKULTRA.monster"]);
+    }
+
+    #[test]
+    fn query_is_separate_from_routing_and_preserves_raw_bytes() {
+        let raw = "?x=%2f&x=+&url=https://example.test/path?a";
+        let target = format!("/users/river/inbox{raw}");
+        for (uri, original, expected) in [
+            (target.as_str(), "/inbox?wrong", raw),
+            ("/api/ap-inbox.php", target.as_str(), raw),
+            ("/inbox?", "/inbox?wrong", "?"),
+            ("/inbox", "/inbox?wrong", ""),
+        ] {
+            let rec = record(&[], &[("REQUEST_URI", uri), ("HTTP_X_ORIGINAL_URI", original)]);
+            let req = Request { rec: &rec, body: Vec::new() };
+            assert_eq!(request_query(&req), expected);
+            let paths = path_candidates(&req);
+            assert!(paths.iter().all(|p| !p.contains('?')));
+            if expected == raw {
+                assert!(paths.iter().any(|p| p == "/users/river/inbox"));
+            }
+        }
     }
 
     #[test]

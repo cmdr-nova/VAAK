@@ -452,11 +452,6 @@ function ap_rss_display_summary(string $summary): string
     return ap_rss_strip_reddit_boilerplate($summary);
 }
 
-function ap_rss_is_mirror_note_id(string $noteId): bool
-{
-    return ap_rss_item_by_mirror_note_id($noteId) !== null;
-}
-
 /**
  * Note ids used as RSS interaction mirrors (hidden from Your Posts).
  *
@@ -598,12 +593,6 @@ function ap_rss_rsshub_base(): string
         $raw = 'https://rsshub.app';
     }
     return rtrim($raw, '/');
-}
-
-function ap_rss_host_is_pixiv(string $url): bool
-{
-    $host = strtolower((string) (parse_url($url, PHP_URL_HOST) ?: ''));
-    return $host === 'pixiv.net' || str_ends_with($host, '.pixiv.net');
 }
 
 /**
@@ -1383,7 +1372,8 @@ function ap_rss_status_by_local_id(string $statusId, ?int $ownerUserId = null): 
 }
 
 /**
- * Delete federated mirror notes created by the old boost/quote materialize path.
+ * Claude: retain cleanup for pre-existing mirrors after retiring the public
+ * mirror writer. Saved RSS items use the owner-scoped rss:<id> path.
  * Favourites/bookmarks for RSS are local-only and must not publish as the user.
  *
  * @return array{ok:bool,deleted:int}
@@ -1434,63 +1424,6 @@ function ap_rss_cleanup_mirror_notes(int $ownerUserId): array
         }
     }
     return ['ok' => true, 'deleted' => $deleted];
-}
-
-/**
- * @deprecated Prefer local-only fav/bookmark via ap_rss_local_status_id.
- * Kept for one release so old mirrors can still be cleaned up.
- *
- * @return array{ok:bool,error?:string,note_id?:string,local_id?:int}
- */
-function ap_rss_materialize_note(int $ownerUserId, int $itemId): array
-{
-    ap_rss_migrate();
-    $item = ap_rss_item_by_id($itemId, $ownerUserId);
-    if ($item === null) {
-        return ['ok' => false, 'error' => 'RSS item not found'];
-    }
-    $existing = trim((string) ($item['mirror_note_id'] ?? ''));
-    if ($existing !== '' && str_starts_with($existing, 'https://')) {
-        $local = null;
-        if (function_exists('ap_masto_status_by_note_id')) {
-            $row = ap_masto_status_by_note_id($existing);
-            if (is_array($row)) {
-                $local = (int) ($row['local_id'] ?? 0);
-            }
-        }
-        return ['ok' => true, 'note_id' => $existing, 'local_id' => $local ?: 0];
-    }
-    if (!function_exists('ap_publish_status_text')) {
-        if (!defined('AP_INBOX_LIB_ONLY')) {
-            define('AP_INBOX_LIB_ONLY', true);
-        }
-        require_once __DIR__ . '/ap-inbox.php';
-    }
-    $title = trim((string) ($item['title'] ?? ''));
-    $url = trim((string) ($item['url'] ?? ''));
-    $summary = trim((string) ($item['summary_text'] ?? ''));
-    $feedTitle = trim((string) ($item['feed_title'] ?? 'RSS'));
-    if ($url === '') {
-        return ['ok' => false, 'error' => 'RSS item has no link'];
-    }
-    $body = $title !== '' ? $title : 'Link';
-    if ($summary !== '') {
-        $body .= "\n\n" . mb_strimwidth($summary, 0, 280, '…', 'UTF-8');
-    }
-    $body .= "\n\n" . $url;
-    $body .= "\n\nvia " . ($feedTitle !== '' ? $feedTitle : 'RSS');
-
-    // ap_publish_status_text uses session actor — caller must be the feed owner.
-    $res = ap_publish_status_text($body, null, null, [], '', null, null, null, 'public');
-    if (empty($res['ok'])) {
-        return ['ok' => false, 'error' => (string) ($res['error'] ?? 'Could not create mirror note')];
-    }
-    $noteId = (string) ($res['note_id'] ?? '');
-    $localId = (int) ($res['local_id'] ?? 0);
-    if ($noteId !== '') {
-        ap_db()->prepare('UPDATE rss_items SET mirror_note_id = ? WHERE id = ?')->execute([$noteId, $itemId]);
-    }
-    return ['ok' => true, 'note_id' => $noteId, 'local_id' => $localId];
 }
 
 function ap_rss_normalize_url(string $raw): ?string

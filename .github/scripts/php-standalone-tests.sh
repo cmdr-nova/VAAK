@@ -104,6 +104,7 @@ php_tests=(
   api/bin/bite-ingest-notify-smoke.php
   api/bin/notif-push-id-smoke.php
   api/bin/webpush-browser-subs-smoke.php
+  api/bin/post-subscription-owner-smoke.php
   api/bin/deprioritize-queue-smoke.php
   api/bin/bg-saves-smoke.php
   api/bin/masto-context-no-as2-smoke.php
@@ -181,6 +182,8 @@ php_tests=(
   api/bin/nostr-smoke.php
   api/bin/home-bsky-index-smoke.php
   api/bin/bsky-feed-pin-uri-smoke.php
+  api/bin/bsky-pin-split-root-smoke.php
+  api/bin/bsky-profile-snapshot-smoke.php
   api/bin/signal-bsky-actor-smoke.php
   api/bin/home-signal-batch-smoke.php
   api/bin/list-picker-moderation-smoke.php
@@ -241,6 +244,7 @@ php_tests=(
   api/bin/profile-complete-fallback-cache-smoke.php
   api/bin/profile-reply-split-smoke.php
   api/bin/profile-posts-paging-smoke.php
+  api/bin/profile-public-audience-smoke.php
   api/bin/quote-avatar-behavior-smoke.php
   api/bin/quote-target-count-smoke.php
   api/bin/recommendations-behavior-smoke.php

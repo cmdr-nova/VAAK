@@ -78,7 +78,30 @@ pub(crate) fn normalize(row:&Value,owner:i64)->Result<Value>{
     let stored=stored_media(&sid,s(row,"media_json"));
     let media=if !stored.is_empty(){stored}else if media_forward{vec![json!({"id":format!("{sid}-img"),"type":"image","url":image,"preview_url":image,"remote_url":image,"mediaType":"image/*","description":null,"blurhash":null})]}else{Vec::new()};
     let card=if !url.is_empty()&&media.is_empty()&&matches!(reqwest::Url::parse(url).ok().map(|url|url.scheme().to_owned()).as_deref(),Some("http"|"https")){json!({"url":url,"title":if title.is_empty(){if host.is_empty(){url}else{&host}}else{title},"description":summary,"type":"link","author_name":feed_title,"author_url":"","provider_name":host,"provider_url":if host.is_empty(){String::new()}else{format!("https://{host}/")},"html":"","width":0,"height":0,"image":if image.is_empty(){Value::Null}else{json!(image)},"embed_url":"","blurhash":null})}else{Value::Null};
-    Ok(json!({"id":sid,"uri":if url.is_empty(){&sid}else{url},"url":if url.is_empty(){&sid}else{url},"created_at":created,"content":content,"sensitive":flag(row,"sensitive"),"spoiler_text":s(row,"spoiler_text").trim(),"visibility":"public","source":"rss","vaak_rss_item_id":id,"vaak_rss_feed_id":feed,"media_attachments":media,"card":card,"account":{"id":format!("rss-feed:{feed}"),"username":acct,"acct":feed_title,"display_name":feed_title,"url":row.get("feed_site_url").unwrap_or(&json!(s(row,"feed_url"))),"uri":s(row,"feed_url"),"avatar":avatar,"avatar_static":avatar}}))
+    // Claude: match ap_rss_item_to_masto_status before viewer enrichment.
+    // Library actions still use CardFacts. Never fetch viewer state per RSS item.
+    let link = if url.is_empty() { &sid } else { url };
+    let account = json!({
+        "id":format!("rss-feed:{feed}"), "username":acct, "acct":feed_title,
+        "display_name":feed_title, "locked":false, "bot":true, "discoverable":false,
+        "group":false, "created_at":created, "note":"RSS feed",
+        "url":row.get("feed_site_url").and_then(Value::as_str).unwrap_or(s(row,"feed_url")).trim(),
+        "uri":s(row,"feed_url").trim(), "avatar":avatar, "avatar_static":avatar,
+        "header":"", "header_static":"", "followers_count":0, "following_count":0,
+        "statuses_count":0, "last_status_at":null, "emojis":[], "fields":[]
+    });
+    Ok(json!({
+        "id":sid, "uri":link, "url":link, "created_at":created, "content":content,
+        "in_reply_to_id":null, "in_reply_to_account_id":null, "language":null,
+        "sensitive":flag(row,"sensitive"), "spoiler_text":s(row,"spoiler_text").trim(),
+        "visibility":"public", "source":"rss", "vaak_rss_item_id":id, "vaak_rss_feed_id":feed,
+        "replies_count":0, "reblogs_count":0, "favourites_count":0, "edited_at":null,
+        "favourited":false, "reblogged":false, "muted":false, "bookmarked":false,
+        "pinned":false, "reblog":null, "application":{"name":"RSS","website":null},
+        "media_attachments":media, "card":card, "mentions":[], "emojis":[], "poll":null,
+        "tags":[{"name":"RSS","url":""}],
+        "account":account
+    }))
 }
 fn hidden(name:&str,value:&str)->String{format!("<input type=\"hidden\" name=\"{name}\" value=\"{}\">",esc(value))}
 pub(super) fn actions(status:&Value,facts:&CardFacts)->Result<String>{
@@ -123,8 +146,7 @@ mod tests {
         for fixture in reference["rss_summaries"].as_array().unwrap(){assert_eq!(clean_summary(s(fixture,"input")),s(fixture,"summary"),"actual PHP intentional RSS Unicode summary collapse");}
         for (name,fixture) in reference["rss"].as_object().unwrap(){
             let native=normalize(&fixture["row"],1).unwrap();let expected=&fixture["status"];
-            for key in ["id","uri","url","created_at","content","source","vaak_rss_item_id","vaak_rss_feed_id","media_attachments","card"]{assert_eq!(native[key],expected[key],"actual RSS {name} field {key}");}
-            for key in ["id","username","acct","display_name","uri","url","avatar","avatar_static"]{assert_eq!(native["account"][key],expected["account"][key],"actual RSS {name} account {key}");}
+            assert_eq!(&native, expected, "complete PHP RSS status {name}");
             assert!(normalize(&fixture["row"],2).is_err());
         }
     }

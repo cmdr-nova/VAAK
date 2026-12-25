@@ -89,6 +89,7 @@ pub struct OpenSimPlayerPlan {
     pub resonance_exchanges: i64,
     pub inductions_given: i64,
     pub lineage_depth: i64,
+    pub daily_resonance_decay: i64,
     pub last_decay_at: Option<String>,
 }
 
@@ -533,6 +534,7 @@ pub fn normalize_opensim_player(input: &Value) -> OpenSimPlayerPlan {
         resonance_exchanges: nonnegative(int_field(input, "resonance_exchanges")),
         inductions_given: nonnegative(int_field(input, "inductions_given")),
         lineage_depth: nonnegative(int_field(input, "lineage_depth")),
+        daily_resonance_decay: int_field(input, "daily_resonance_decay").unwrap_or(DAILY_DECAY).clamp(0, 100),
         last_decay_at: input
             .get("last_decay_at")
             .and_then(|v| v.as_str())
@@ -563,7 +565,9 @@ pub fn decode_bridge_response(http: i64, raw: &str) -> Value {
     let Some(object) = data.as_object() else {
         return serde_json::json!({"ok": false, "http": http, "error": "Invalid JSON from strains API."});
     };
-    if (200..300).contains(&http) && object.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+    // The bridge also emits integer 1. Never accept arbitrary truthy strings.
+    let success = object.get("ok").is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1));
+    if (200..300).contains(&http) && success {
         return serde_json::json!({"ok": true, "http": http, "data": data});
     }
     let message = object
@@ -749,7 +753,7 @@ pub async fn bridge_daily_claim(cfg: &Config, owner: i64) -> Result<Value> {
             &(plan.level as i32), &(plan.banked_resonance as i32),
             &(plan.resonance_exchanges as i32), &(plan.inductions_given as i32),
             &(plan.lineage_depth as i32),
-            &(int_field(&player, "daily_resonance_decay").unwrap_or(DAILY_DECAY).max(0) as i32),
+            &(plan.daily_resonance_decay as i32),
             &(owner as i32),
         ],
     ).await?;
@@ -1126,6 +1130,13 @@ mod tests {
 
     #[test]
     fn mocked_bridge_responses_match_php_contract() {
+        assert_eq!(normalize_opensim_player(&serde_json::json!({"daily_resonance_decay":101})).daily_resonance_decay, 100);
+        assert_eq!(normalize_opensim_player(&serde_json::json!({"daily_resonance_decay":-1})).daily_resonance_decay, 0);
+        assert_eq!(decode_bridge_response(200, r#"{"ok":1}"#)["ok"], true);
+        assert_eq!(decode_bridge_response(500, r#"{"ok":1}"#)["ok"], false);
+        for raw in [r#"{"ok":0}"#, r#"{"ok":"false"}"#, r#"{"ok":2}"#] {
+            assert_eq!(decode_bridge_response(200, raw)["ok"], false);
+        }
         let ok = decode_bridge_response(200, r#"{"ok":true,"player":{"resonance":94}}"#);
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["data"]["player"]["resonance"], 94);

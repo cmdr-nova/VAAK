@@ -210,7 +210,7 @@ $indexSql = (string) file_get_contents($api . '/migrations/20261014_notification
 speed_check(str_contains($admin, "\$GLOBALS['admin_notif_inline_cards'] = true;"), 'mentions fill sets inline cards');
 speed_check(str_contains($admin, 'admin_notif_embed_uses_axum()'), 'embed path asks whether this fill is inline');
 speed_check(str_contains($admin, 'ap_visibility_notification_page_prefetch('), 'mentions fill prefetches audiences');
-speed_check(substr_count($visibility, 'ap_visibility_status_audience_allowed($child, $ownerUserId, $depth + 1)') === 1, 'nested audience recursion unchanged');
+speed_check(substr_count($visibility, 'ap_visibility_status_audience_allowed($child, $ownerUserId, $depth + 1, $publicProfile)') === 1, 'one nested audience traversal preserves the public profile policy');
 speed_check(!preg_match('/CREATE\s+INDEX\b[^;]*idx_events_object_key_id/', $schema), 'a page load does not build the events expression index');
 speed_check(!preg_match('/CREATE\s+INDEX\b[^;]*idx_mentions_owner_live_id/', $schema), 'a page load does not build the mentions partial index');
 speed_check(!preg_match('/CREATE\s+INDEX\b[^;]*idx_followers_actor_key/', $schema), 'a page load does not build the followers actor index');
