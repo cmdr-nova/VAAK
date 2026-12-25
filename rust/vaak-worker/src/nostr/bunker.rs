@@ -110,6 +110,7 @@ pub fn parse_uri(raw: &str) -> Result<BunkerUri, &'static str> {
 
 /// VAAK's side of one pairing.
 struct Session {
+    user: String,
     secret: [u8; 32],
     pubkey: String,
     signer: String,
@@ -227,7 +228,7 @@ pub async fn tables_ready(db: &Client) -> bool {
 
 async fn session_for(db: &Client, owner: i64) -> Result<Option<Session>> {
     let Some(row) = db
-        .query_opt("SELECT client_secret, signer_pubkey, relays FROM nostr_bunkers WHERE owner_user_id = $1", &[&owner])
+        .query_opt("SELECT client_secret, signer_pubkey, relays, user_pubkey FROM nostr_bunkers WHERE owner_user_id = $1", &[&owner])
         .await
         .context("nostr bunker")?
     else {
@@ -240,6 +241,7 @@ async fn session_for(db: &Client, owner: i64) -> Result<Option<Session>> {
         return Ok(None);
     }
     Ok(Some(Session {
+        user: row.try_get(3)?,
         pubkey: pubkey_of(&secret)?,
         secret,
         signer: row.get(1),
@@ -276,7 +278,7 @@ pub async fn connect(cfg: &Config, owner: i64, uri: &str) -> Result<Value> {
         Err(e) => return refuse(e),
     };
     let secret = new_client_key()?;
-    let session = Session { pubkey: pubkey_of(&secret)?, secret, signer: parsed.signer.clone(), relays: parsed.relays.clone() };
+    let session = Session { user: String::new(), pubkey: pubkey_of(&secret)?, secret, signer: parsed.signer.clone(), relays: parsed.relays.clone() };
     let deadline = Instant::now() + CONNECT_DEADLINE;
     let perms = "sign_event:1,sign_event:3,sign_event:5,sign_event:6,sign_event:7,sign_event:1984,sign_event:10000".to_string();
     match request(&session, "connect", vec![parsed.signer.clone(), parsed.secret.clone(), perms], deadline).await {
@@ -315,6 +317,38 @@ pub async fn connect(cfg: &Config, owner: i64, uri: &str) -> Result<Value> {
     .context("nostr bunker save")?;
     tracing::info!(owner, relays = parsed.relays.len(), "nostr bunker paired");
     Ok(json!({"ok": true, "signer": super::bech32::npub(&parsed.signer), "client": super::bech32::npub(&session.pubkey)}))
+}
+
+/// Authorize a short-lived browser public key using the existing pairing.
+/// Claude: never proxy arbitrary signer calls or return the pairing secret.
+/// Only the browser and the grid bunker handle message contents.
+pub async fn dm_session(cfg: &Config, owner: i64, user: &str, browser: &str) -> Result<Value> {
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if owner < 1 || super::sync::disabled_by_env() || !event::is_hex64(user)
+        || !event::is_hex64(browser) || user == browser {
+        return refuse("Invalid inbox session.");
+    }
+    let Ok(_permit) = LIMIT.try_acquire() else {
+        return refuse("Bunker sessions are busy. Try again shortly.");
+    };
+    let db = crate::db::connect(&cfg.database_url).await?;
+    let Some(session) = session_for(&db, owner).await? else {
+        return refuse("Connect your bunker in Settings first.");
+    };
+    if session.user != user || browser == session.pubkey || browser == session.signer
+        || !act::linked_pubkey(&db, owner).await?.is_some_and(|v| v.0 == user) {
+        return refuse("The saved bunker does not match this account.");
+    }
+    super::moderation::hidden_keys(&db, owner).await?;
+    drop(db);
+    let deadline = Instant::now() + Duration::from_secs(14);
+    let params = vec![browser.to_owned(), user.to_owned()];
+    match request(&session, "vaak_dm_session", params, deadline).await {
+        Ok(Ok(key)) if key == user => Ok(json!({"ok":true, "signer":session.signer,
+            "relays":session.relays,"key":user})),
+        Ok(Err(_)) => refuse("Update vaak-bunker and grant DM access to the paired VAAK client on the bunker host."),
+        _ => refuse("The saved bunker did not confirm this inbox session. Check that it is online."),
+    }
 }
 
 /// Sign the event `act::prepare` parked under `nonce` through the user's
@@ -425,12 +459,12 @@ mod tests {
         let user = std::env::var("VAAK_BUNKER_E2E_USER").expect("VAAK_BUNKER_E2E_USER");
         let parsed = parse_uri(&uri).unwrap();
         let secret = new_client_key().unwrap();
-        let session = Session { pubkey: pubkey_of(&secret).unwrap(), secret, signer: parsed.signer.clone(), relays: parsed.relays.clone() };
+        let session = Session { user: String::new(), pubkey: pubkey_of(&secret).unwrap(), secret, signer: parsed.signer.clone(), relays: parsed.relays.clone() };
         let deadline = || Instant::now() + SIGN_DEADLINE;
         let ack = request(&session, "connect", vec![parsed.signer.clone(), parsed.secret.clone(), String::new()], deadline()).await.unwrap();
         assert_eq!(ack, Ok("ack".to_string()));
         // The pairing secret works once.
-        let other = Session { pubkey: String::new(), secret: new_client_key().unwrap(), signer: parsed.signer.clone(), relays: parsed.relays.clone() };
+        let other = Session { user: String::new(), pubkey: String::new(), secret: new_client_key().unwrap(), signer: parsed.signer.clone(), relays: parsed.relays.clone() };
         let other = Session { pubkey: pubkey_of(&other.secret).unwrap(), ..other };
         let again = request(&other, "connect", vec![parsed.signer.clone(), parsed.secret.clone(), String::new()], deadline()).await.unwrap();
         assert!(again.is_err(), "{again:?}");

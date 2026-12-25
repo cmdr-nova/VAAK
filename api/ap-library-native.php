@@ -143,13 +143,6 @@ function ap_library_native_validate_reply_cards(array $reply, int $count, int $i
     }
     return $cards;
 }
-/** Return complete HTML or null; the caller paints the same assembled sources. */
-function ap_library_native_render_batch(array $statuses, string $view, array $savedSources = []): ?string
-{
-    $cards = ap_library_native_render_cards($statuses, $view, $savedSources);
-    return $cards === null ? null : implode('', $cards);
-}
-
 /**
  * Card HTML by source index, or null for the PHP fallback. Nostr statuses
  * are never sent here: callers paint them with ap_nostr_cards_html().

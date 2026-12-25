@@ -6,13 +6,15 @@ paired apps (VAAK's Home Screen app, or any NIP-46 client) over relays.
 The key never leaves this machine. An app pairs once with a one-time
 bunker:// link from `pair`; after that the bunker signs that app's requests
 on its own, but only for the kinds in --kinds, at most --per-minute and
---per-day of them, and only until you `revoke` it. Every signature is
-logged.
+--per-day of them, and only until you `revoke` it. Normal signing is logged.
+Optional private inbox grants use separate restricted operations. They
+share the pairing's limits and do not log DM contents or recipients.
 
 Commands:
     init                    make the bunker's own key (not your Nostr key)
     pair [--name NAME]      print a one-time bunker:// link (valid 1 hour)
     clients                 list paired apps
+    dms CLIENT on|off       allow or withdraw private inbox access for a paired app
     revoke CLIENT           unpair an app (its npub or hex key, or "all")
     run                     serve requests (run it under systemd)
 
@@ -205,6 +207,38 @@ def _hex_key(text: str) -> str:
 
 # --- Serving ---
 
+# VAAK-private NIP-46 methods. No raw decrypt, signing or key export.
+DM_RELAYS = {"wss://" + host for host in (
+    "purplepag.es", "relay.damus.io", "nos.lol", "relay.primal.net", "relay.0xchat.com",
+    "auth.nostr1.com", "relay.nostr.band", "inbox.nostr.wine", "relay.nostr.net")}
+
+
+def dm_key(key):
+    return isinstance(key, str) and len(key) == 64 and all(c in "0123456789abcdef" for c in key)
+
+
+def dm_target(ev):
+    tags = [tag for tag in ev["tags"] if tag and tag[0] == "p"]
+    if len(tags) != 1 or len(tags[0]) < 2 or not dm_key(tags[0][1]):
+        raise ValueError("not a one-to-one message")
+    return tags[0][1]
+
+
+def dm_verify(ev, kind):
+    if (ev["kind"] != kind or not dm_key(ev["pubkey"]) or vn.event_id(ev) != ev["id"]
+            or not vn.schnorr_verify(bytes.fromhex(ev["id"]), bytes.fromhex(ev["pubkey"]), bytes.fromhex(ev["sig"]))):
+        raise ValueError("invalid signed event")
+
+
+def dm_rumor(ev, author):
+    if (ev["kind"] != 14 or ev["pubkey"] != author or "sig" in ev or not isinstance(ev["content"], str)
+            or not isinstance(ev["created_at"], int) or not 0 < ev["created_at"] <= time.time() + 300
+            or vn.event_id(ev) != ev["id"] or not all(isinstance(t, list) and all(isinstance(x, str) for x in t) for t in ev["tags"])
+            or any(t and t[0] == "expiration" and int(t[1]) <= time.time() for t in ev["tags"])):
+        raise ValueError("invalid message")
+    return dm_target(ev)
+
+
 class Bunker:
     def __init__(self, state: State, user_secret: bytes, relays: list[str], kinds: list[int], per_minute: int, per_day: int):
         self.state = state
@@ -219,6 +253,48 @@ class Bunker:
         self.seen: dict[str, float] = {}
         self.signed: dict[str, list[float]] = {}
         self.sockets: dict[str, object] = {}
+        self.dm_sessions = {}
+
+    def dm_operation(self, method, params):
+        if method == "vaak_dm_open":
+            outer = json.loads(params[0])
+            dm_verify(outer, 1059)
+            if dm_target(outer) != self.user_pubkey:
+                raise ValueError("wrong inbox")
+
+            def unpack(ev):
+                return json.loads(nip44_decrypt(conversation_key(self.user_secret, ev["pubkey"]), ev["content"]))
+
+            seal = unpack(outer)
+            dm_verify(seal, 13)
+            rumor = unpack(seal)
+            peer = dm_rumor(rumor, seal["pubkey"])
+            if self.user_pubkey not in (peer, seal["pubkey"]) or peer == seal["pubkey"]:
+                raise ValueError("wrong conversation")
+            return {"seal": seal, "rumor": rumor}
+        if method == "vaak_dm_seal":
+            target, text = params
+            rumor = json.loads(text)
+            peer = dm_rumor(rumor, self.user_pubkey)
+            if (peer == self.user_pubkey or target not in (peer, self.user_pubkey)
+                    or len(rumor["content"]) > 2000 or not rumor["content"].strip()
+                    or rumor["tags"] != [["p", peer]] or abs(rumor["created_at"] - time.time()) > 600):
+                raise ValueError("invalid recipient")
+            content = nip44_encrypt(conversation_key(self.user_secret, target), text)
+            ev = {"kind": 13, "tags": [], "content": content,
+                  "created_at": int(time.time()) - secrets.randbelow(172800)}
+        elif method == "vaak_dm_auth":
+            relay, challenge, stamp = params
+            if abs(int(stamp) - time.time()) > 60 or relay not in DM_RELAYS or not 0 < len(challenge) <= 1024:
+                raise ValueError("invalid relay")
+            ev = {"kind": 22242, "tags": [["relay", relay], ["challenge", challenge]],
+                  "content": "", "created_at": int(stamp)}
+        else:
+            raise ValueError("invalid method")
+        ev["pubkey"] = self.user_pubkey
+        ev["id"] = vn.event_id(ev)
+        ev["sig"] = vn.schnorr_sign(bytes.fromhex(ev["id"]), self.user_secret).hex()
+        return ev
 
     def _allowed_now(self, client: str) -> bool:
         now = time.time()
@@ -242,6 +318,31 @@ class Bunker:
 
         def err(text: str) -> dict:
             return {"id": rid, "result": "", "error": text}
+
+        if method.startswith("vaak_dm_"):
+            now = time.monotonic()
+            self.dm_sessions = {k: v for k, v in self.dm_sessions.items() if v[1] > now}
+            if method == "vaak_dm_session":
+                if not paired or not data["clients"][client].get("dms"):
+                    return err("DM access disabled")
+                if (len(params) != 2 or not dm_key(params[0]) or params[1] != self.user_pubkey
+                        or params[0] in data["clients"] or params[0] in (self.signer_pubkey, self.user_pubkey)
+                        or len(self.dm_sessions) >= 16 or not self._allowed_now(client)):
+                    return err("session refused")
+                self.dm_sessions[params[0]] = (client, now + 600, data["clients"][client]["dms"])
+                return ok(self.user_pubkey)
+            parent, _, grant = self.dm_sessions.get(client, ("", 0, None))
+            if not grant or data["clients"].get(parent, {}).get("dms") != grant:
+                return err("session expired")
+            if not self._allowed_now(parent):
+                return err("rate limit")
+            try:
+                result = json.dumps(self.dm_operation(method, params), ensure_ascii=False, separators=(",", ":"))
+                if len(json.dumps(ok(result), ensure_ascii=False).encode()) <= 65535:
+                    return ok(result)
+            except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+                pass
+            return err("invalid DM")
 
         if method == "connect":
             secret = params[1] if len(params) > 1 else ""
@@ -319,6 +420,13 @@ class Bunker:
         except (KeyError, ValueError, TypeError) as e:
             log.debug("dropped event: %s", e)
             return None
+        if not isinstance(req, dict) or not isinstance(req.get("params", []), list):
+            return None
+        if str(req.get("method", "")).startswith("vaak_dm_"):
+            if not isinstance(ev.get("created_at"), int) or abs(now - ev["created_at"]) > 90:
+                return None
+            if not isinstance(req.get("id"), str) or len(req["id"]) > 64:
+                return None
         return self.answer_event(client, self.handle(client, req))
 
     async def serve_relay(self, url: str) -> None:
@@ -384,6 +492,9 @@ def main(argv=None) -> int:
     pair = sub.add_parser("pair")
     pair.add_argument("--name", default="VAAK")
     sub.add_parser("clients")
+    dm = sub.add_parser("dms")
+    dm.add_argument("client")
+    dm.add_argument("access", choices=["on", "off"])
     rev = sub.add_parser("revoke")
     rev.add_argument("client")
     sub.add_parser("run")
@@ -412,7 +523,17 @@ def main(argv=None) -> int:
         for pk, info in sorted(data["clients"].items()):
             last = info.get("last_signed_at")
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "never"
-            print(f"{vn.bech32_encode('npub', bytes.fromhex(pk))}  {info.get('name', '')}  paired {time.strftime('%Y-%m-%d', time.localtime(info.get('paired_at', 0)))}  last signed {when}")
+            print(f"{vn.bech32_encode('npub', bytes.fromhex(pk))}  {info.get('name', '')}  paired {time.strftime('%Y-%m-%d', time.localtime(info.get('paired_at', 0)))}  last signed {when}  DMs {'on' if info.get('dms') else 'off'}")
+        return 0
+    if args.cmd == "dms":
+        data = state.load()
+        client = _hex_key(args.client)
+        if client not in data["clients"]:
+            raise SystemExit("Unknown pairing. Use clients to list paired apps.")
+        # A fresh grant prevents old tabs from reviving after off/on.
+        data["clients"][client]["dms"] = secrets.token_hex(16) if args.access == "on" else False
+        state.save(data)
+        print("DM access", args.access)
         return 0
     if args.cmd == "revoke":
         data = state.load()

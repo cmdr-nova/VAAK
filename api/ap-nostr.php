@@ -300,7 +300,8 @@ function ap_nostr_dm_policy(int $owner, ?PDO $db = null): array
     } catch (Throwable $e) {
         return ['ok'=>false];
     }
-    return ['ok'=>true, 'key'=>$key, 'hidden'=>$hidden];
+    $bunker = ap_nostr_bunker_for_user($owner, $db);
+    return ['ok'=>true, 'key'=>$key, 'hidden'=>$hidden, 'bunker'=>($bunker['user_pubkey'] ?? '') === $key];
 }
 
 
@@ -489,6 +490,15 @@ function ap_nostr_action_route(string $action, int $ownerUserId, bool $isAdmin, 
             }
             $payload['zap'] = ['sats' => (int) $sats, 'comment' => $comment];
         }
+    } elseif ($action === 'nostr_bunker_dm') {
+        // Session owner only. No user-supplied method, relay, or encrypted message.
+        $user = (string)($post['user'] ?? '');
+        $browser = (string)($post['browser'] ?? '');
+        if (!preg_match('/^[0-9a-f]{64}$/D', $user) || !preg_match('/^[0-9a-f]{64}$/D', $browser) || $browser === $user) {
+            return $fail(400, 'Invalid inbox session.');
+        }
+        return ap_nostr_worker_call('/shadow/nostr-bunker-dm',
+            ['owner_id'=>$ownerUserId,'user'=>$user,'browser'=>$browser], 16000);
     } elseif ($action === 'nostr_bunker_sign') {
         // No usable signer extension on this page (an iPhone Home Screen
         // app, or Safari on a Mac without one): the worker asks the user's
@@ -592,7 +602,7 @@ function ap_nostr_bunker_for_user(int $userId, ?PDO $db = null): ?array
         if (!is_string($db->query("SELECT to_regclass('public.nostr_bunkers')")->fetchColumn())) {
             return null;
         }
-        $st = $db->prepare('SELECT signer_pubkey, connected_at, last_used_at, last_error, last_error_at FROM nostr_bunkers WHERE owner_user_id = ? LIMIT 1');
+        $st = $db->prepare('SELECT signer_pubkey, user_pubkey, connected_at, last_used_at, last_error, last_error_at FROM nostr_bunkers WHERE owner_user_id = ? LIMIT 1');
         $st->execute([$userId]);
         $row = $st->fetch(PDO::FETCH_ASSOC);
         return is_array($row) ? $row : null;

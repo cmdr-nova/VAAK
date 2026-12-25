@@ -21,11 +21,42 @@ How VAAK uses it:
 What the bunker will sign: kinds 1, 3, 5, 6, 7, 1984 and 10000 by default
 (`--kinds`), never 0 (profile) or 10002 (relay list); at most 20 a minute
 and 500 a day per app (`--per-minute`, `--per-day`); only for paired apps.
-Every signature is logged (`journalctl -u vaak-bunker`).
+Regular sign_event requests are logged (`journalctl -u vaak-bunker`).
 
 If VAAK's server were broken into, the attacker would get VAAK's client
 key, not your Nostr key: they could ask the bunker for those kinds until
 you run `revoke`, but your key stays safe and never needs rotating.
+
+## Optional private inbox permission
+
+Existing pairings start with DM access disabled. Update the script on the
+bunker host and restart the service, preserving the existing state directory,
+keys and pairing. Use the same service account and state directory as the
+running bunker. With the wrapper below, identify the VAAK **client** npub
+and grant only that pairing access.
+
+```sh
+bunker clients
+bunker dms CLIENT_NPUB on
+```
+
+Replace the placeholder with the client npub. Use `bunker dms CLIENT_NPUB off`
+to withdraw DM permission while keeping ordinary signing. Previously read
+messages may remain visible until the tab closes. Restart clears sessions.
+
+Granting this trusts the paired VAAK client to authorize temporary keys to
+read your private inbox, send one-to-one messages and authenticate to
+supported relays. Anyone controlling that paired client could do the same.
+Only enable this for an app you trust. The normal browser talks directly
+to the bunker via encrypted relay requests. Both endpoints see plaintext.
+The web worker handles only session authorization. The private methods
+require an updated vaak-bunker. A generic NIP-46 pairing alone is insufficient.
+
+In Messages, use **Nostr inbox → Load inbox**. A matching NIP-07 signer
+takes precedence. A bunker load opens up to 12 recent envelopes, with
+operations sharing the paired app's rate limits. Use supported WSS relays
+for the pairing and publish an inbox relay list (kind 10050) in a NIP-17
+client first. VAAK does not publish a list automatically.
 
 ## Setup (as root on the bunker machine)
 

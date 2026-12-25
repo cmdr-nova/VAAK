@@ -26,7 +26,7 @@
     '2fa_begin_setup', '2fa_confirm_setup', '2fa_disable',
     'create_api_key', 'bsky_connect', 'bsky_create_account', 'bsky_disconnect',
     'move_out', 'move_prepare_target', 'ie_import', 'ie_follow_continue',
-    'save_nostr', 'save_nostr_bunker', 'downrank_term_preview',
+    'save_nostr', 'save_nostr_bunker', 'nostr_bunker_dm', 'downrank_term_preview',
     'sl_link_start', 'phyrian_bridge_start', 'phyrian_sl_start',
     'blog_save', 'blog_delete', 'draft_publish',
     'bg_failure_add', 'bg_failure_dismiss', 'bg_failure_list',
