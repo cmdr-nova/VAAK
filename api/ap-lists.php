@@ -706,7 +706,9 @@ function ap_list_add_account(int $listId, string $actorId, bool $followIfNeeded 
         // Putting someone on your own block list blocks them, and a block ends
         // the follow (Bluesky would otherwise keep the follow record).
         if ($isBsky && $isModeration && (string) ($list['bsky_moderation_action'] ?? 'none') === 'block'
-            && function_exists('ap_bsky_drop_follow_for_block')) {
+            && function_exists('ap_bsky_drop_follow_for_block')
+            && !(function_exists('ap_bsky_block_keeps_follow_list')
+                && ap_bsky_block_keeps_follow_list((string) ($list['bsky_list_uri'] ?? ''), (string) ($list['title'] ?? '')))) {
             ap_bsky_drop_follow_for_block($ownerUserId, (string) $bskyDid);
         }
         ap_db()->prepare('UPDATE masto_lists SET updated_at = ? WHERE id = ?')->execute([$now, $listId]);
