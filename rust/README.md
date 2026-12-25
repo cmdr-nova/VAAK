@@ -60,7 +60,7 @@ Units: `deploy/vaak-worker-notif.service`, `deploy/vaak-worker-notif-list.servic
 | `VAAK_PUBLIC_HYDRATE_WARM` | `1` (default) | After Local/Federated ranked write, spawn Rust ranked→hydrate envelopes (15/40/80) |
 | `VAAK_PROFILE_HTML_AXUM` | `1` (PHP) | Local profile tabs prefer Axum `/shadow/profile-html` lean cards (same actions as Home + own-post Edit/Delete/Pin); miss → PHP outbox/event paint. Header `X-VAAK-Profile-Html` / `data-tl-cache=axum-profile-html` |
 | `VAAK_ACCOUNT_SWITCH_AXUM` | `1` (PHP) | On `switch_account`, call `/shadow/account-switch-prep` (ranked + badge + hydrate spawn) before 303 so landing hits warm Home HTML |
-| `VAAK_HOME_AXUM_PRIMARY` | `1` (PHP) | Home Mastodon API: `/api/v1/timelines/home` tries localhost Axum hydrate first; PHP Redis/file + cold merge on miss. Head-only (no max_id). Rollback: `0` |
+| `VAAK_HOME_AXUM_PRIMARY` | `1` (PHP) | HTML Home helper for ranked hydration. The PHP Mastodon Home route stays chronological. |
 | `VAAK_NOTIF_NATIVE_PROJECTION` | `1` | notif-list writes Redis from `ap_notification_projection` before PHP spawn; empty thin windows fall through to PHP (0.6.43) |
 | `VAAK_NOTIF_LIST_REFRESH_SECS` | `90` | skip-if-fresh window for list keys |
 | `VAAK_SHADOW_HTTP` | `http://127.0.0.1:8787` | Axum shadow base for Mentions M5 + Home Axum-primary (loopback only) |
@@ -102,7 +102,6 @@ scp target/release/vaak-worker root@<prod-host>:/usr/local/bin/vaak-worker
 - Local/Federated HTML fill (0.7.20): `GET /shadow/local-html` + `/shadow/feed-html` from public hydrate envelopes (`/api/v1/timelines/public` ± `local=true`); ranked→hydrate for outbox/boost (Local) and events (Federated); PHP prefer via `VAAK_LOCAL_FEED_HTML_AXUM`. CLI: `vaak-worker home-hydrate-warm --views local,feed`.
 - Profile HTML fill (0.7.18): `GET /shadow/profile-html?actor=&tab=&offset=` for local mkultra actors; PHP remote_profile partial + first paint prefer Axum (`VAAK_PROFILE_HTML_AXUM`). Own-post chrome when `owner_id` matches note author.
 - Account-switch prep (0.7.5): `GET /shadow/account-switch-prep?owner_id=&views=home` warms native ranked (on hydrate miss) + live unread badge + forces hydrate spawn; PHP calls it on successful `switch_account` before 303.
-- Home Axum-primary (0.6.51): PHP `ap_masto_timeline_home_axum_try` → localhost Axum when `VAAK_HOME_AXUM_PRIMARY=1`; header `X-VAAK-TL-Cache: axum-shadow` on hit.
 - HTML Home Axum assist (0.6.62): soft-nav shell + full-page first paint prefer `ap_masto_timeline_home_axum_fetch` → masto cards; miss schedules `bin/home-timeline-warm.php`; `X-TL-Cache: axum-shadow` / `data-tl-cache=axum-shadow`.
 - Warm queue: `vaak:queue:bsky_post_warm` JSON `{uri,owner,ts,source}`
 - Actor warm queue: `vaak:queue:bsky_actor_warm` JSON `{did,owner,ts,source}`; flat key `vaak:actor:v1:bsky:{did}` TTL ~2700s

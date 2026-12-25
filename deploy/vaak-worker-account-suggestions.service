@@ -1,0 +1,22 @@
+# Optional, independently staged worker. See docs/12.25-account-suggestions.md.
+# No activation hook. PHP serving mode is configured separately.
+[Unit]
+Description=VAAK account suggestion candidate warm
+After=network.target postgresql.service redis-server.service
+ConditionPathExists=/usr/local/bin/vaak-worker
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+Environment=VAAK_ENV_FILE=/etc/mkultra/vaak.env
+ExecStart=/usr/local/bin/vaak-worker account-suggestions --loop --owner-id 0
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUWeight=20
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

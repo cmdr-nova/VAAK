@@ -37,4 +37,54 @@ $sqliteSql = ap_home_recommendation_interacted_sql(false, 1);
 if (str_contains($pgsql, 'AS MATERIALIZED') || str_contains($sqliteSql, 'AS MATERIALIZED')) throw new RuntimeException('lookup still materializes the owner history');$count++;
 if (!str_contains($pgsql, 'EXISTS') || !str_contains($pgsql, 'LIMIT 1') || !str_contains($pgsql, "o.id ^@ (v.actor || '/notes/')")) throw new RuntimeException('postgres lookup is not a bounded prefix probe');$count++;
 if (str_contains($pgsql, ' LIKE ')) throw new RuntimeException('actor prefix must not use LIKE');$count++;
+// Replay the same ranked window before and after an action, including the
+// ordinary copy of the same AT URI. The real SQL must stay owner-scoped.
+require_once __DIR__ . '/migration-reference-functions.php';
+reference_load(dirname(__DIR__) . '/ap-admin.php', ['admin_tl_ranked_rows','admin_tl_rank_entry','admin_tl_rank_from_timeline','admin_tl_hydrate']);
+function admin_owner_user_id(): int { return $GLOBALS['viewer']; }
+function ap_bsky_post_item_by_uri(string $uri): array {
+    $GLOBALS['cards'][] = $uri;
+    return ['post'=>['uri'=>$uri], 'indexed_at'=>ap_db_now()];
+}
+function ap_bsky_home_filter_items(array $items, int $owner): array { return $items; }
+function admin_event_is_empty_private_stub(array $row): bool { return false; }
+$ranked = json_decode(file_get_contents(dirname(__DIR__).'/fixtures/recommendations/bluesky.json'),true,512,JSON_THROW_ON_ERROR);
+$viewer = 201;
+$window = admin_tl_ranked_rows($ranked);
+$insert = $db->prepare('INSERT INTO ap_user_signals (owner_user_id, signal_type, target_key, weight, metadata_json) VALUES (?,?,?,?,?)');
+foreach (['impression','click','dwell'] as $kind) $insert->execute([201,$kind,$ranked[2]['id'],1,'{}']);
+$before = admin_tl_hydrate($window,'home');
+if (array_column(array_map('admin_tl_rank_entry',$before),'s') !== array_column($ranked,'s')) {
+    throw new RuntimeException('Bluesky source lost in ranked round trip');
+}
+$count++;
+foreach ([$before, array_reverse($before)] as $order) {
+    $deduped = admin_tl_rank_from_timeline($order);
+    if (count($deduped) !== 2 || array_column($deduped,'s','id')[$ranked[0]['id']] !== 'bluesky') {
+        throw new RuntimeException('Follow must win either merge order');
+    }
+    $count++;
+}
+$db->exec("CREATE TABLE events(id INTEGER PRIMARY KEY, object_id TEXT);
+    INSERT INTO events VALUES(9,'https://remote.test/posts/boost')");
+$window[] = ['k'=>'event','id'=>'9','s'=>'recommendation'];
+$insert->execute([201,'like','queued',1,json_encode(['uri'=>$ranked[0]['id'].'/'])]);
+$cards = [];
+$after = admin_tl_hydrate($window,'home');
+if ($after !== array_slice($before,1) || $cards !== array_column(array_slice($ranked,1),'id')) {
+    throw new RuntimeException('Consumed cards should be skipped before hydration, retaining follow and passive');
+}
+$count++;
+$viewer = 202;
+if (count(admin_tl_hydrate($window,'home')) !== 4) throw new RuntimeException('Bluesky viewer isolation');
+$count++;
+$viewer = 201;
+foreach (['boost','reply','quote','bookmark'] as $kind) {
+    $uri = 'at://did:plc:test/app.bsky.feed.post/'.$kind;
+    $insert->execute([201,$kind,$uri,1,'{}']);
+    if (admin_tl_hydrate([['k'=>'bsky','id'=>$uri,'s'=>'recommendation']],'home') !== []) {
+        throw new RuntimeException('Unconsumed Bluesky '.$kind);
+    }
+    $count++;
+}
 echo "recommendations-behavior: PASS ($count checks; isolated SQLite, no network)\n";

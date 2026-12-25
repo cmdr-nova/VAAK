@@ -37,6 +37,7 @@ php_tests=(
   api/bin/mention-suggest-smoke.php
   api/bin/oauth-granular-scopes-smoke.php
   api/bin/masto-api-gaps-smoke.php
+  api/bin/masto-status-keys-smoke.php
   api/bin/masto-request-budget-smoke.php
   api/bin/masto-account-statuses-smoke.php
   api/bin/job-runner-smoke.php
@@ -58,6 +59,7 @@ php_tests=(
   api/bin/masto-timeline-paging-smoke.php
   api/bin/masto-timeline-page-cache-smoke.php
   api/bin/masto-home-swr-smoke.php
+  api/bin/masto-home-preference-smoke.php
   api/bin/masto-home-side-reads-smoke.php
   api/bin/masto-home-tag-index-smoke.php
   api/bin/masto-hydrate-cost-smoke.php
@@ -139,6 +141,7 @@ php_tests=(
   api/bin/remote-emoji-smoke.php
   api/bin/emoji-reactions-smoke.php
   api/bin/post-policy-smoke.php
+  api/bin/bsky-segment-policy-smoke.php
   api/bin/fep8967-smoke.php
   api/bin/blocklist-sync-smoke.php
   api/bin/translate-smoke.php
@@ -241,6 +244,10 @@ php_tests=(
   api/bin/quote-avatar-behavior-smoke.php
   api/bin/quote-target-count-smoke.php
   api/bin/recommendations-behavior-smoke.php
+  api/bin/recommendation-bonus-smoke.php
+  api/bin/recommendation-diversity-smoke.php
+  api/bin/suggestion-scoring-smoke.php
+  api/bin/interest-decay-smoke.php
   api/bin/recommendation-index-smoke.php
   api/bin/search-direct-undo-smoke.php
   api/bin/search-indexing-behavior-smoke.php

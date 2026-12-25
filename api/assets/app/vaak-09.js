@@ -209,6 +209,13 @@
     let liveBusy = false;
     let liveAgain = false;
     let liveAbort = null;
+    // Only first-page fills acknowledge a marker, never older pages.
+    const badgeOwner = window.VAAK_ACTOR_KEY || window.VAAK_USERNAME || '';
+    function acknowledgeRead(response) {
+      if (typeof window.vaakNotifRead === 'function' && response.headers) {
+        window.vaakNotifRead(response.headers.get('X-VAAK-Notif-Read'), badgeOwner);
+      }
+    }
     async function refreshNewest() {
       if (!stillOnMentions() || initialPending) return;
       if (liveBusy) { liveAgain = true; return; }
@@ -229,6 +236,7 @@
         const root = scrollRootFor(feed);
         const before = items.offsetHeight;
         const added = vaakMergeNewNotifications(items, html);
+        acknowledgeRead(res);
         if (!added) return;
         // Keep the card under the reader's eyes still when they have scrolled down.
         const top = root ? root.scrollTop : (window.scrollY || 0);
@@ -286,6 +294,7 @@
           while (tmp.firstChild) items.appendChild(tmp.firstChild);
           if (typeof window.novaEnhanceTweetFolds === 'function') window.novaEnhanceTweetFolds(items);
         }
+        acknowledgeRead(firstRes);
         hasMore = firstRes.headers.get('X-Has-More') === '1';
         maxId = firstRes.headers.get('X-Next-Max-Id') || '';
         items.dataset.hasMore = hasMore ? '1' : '0';

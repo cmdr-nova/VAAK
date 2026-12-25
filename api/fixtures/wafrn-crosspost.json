@@ -264,6 +264,181 @@
       "expect": {"drop": [], "learn": []}
     },
     {
+      "id": "fallback-reverse-ambiguity",
+      "op": "plan",
+      "did_to_actors": {
+        "did:plc:demo": [
+          "https://example.org/users/a"
+        ]
+      },
+      "posts": [
+        {
+          "network": "ap",
+          "id": "event:1",
+          "object_id": "https://example.org/users/a/notes/1",
+          "actor_id": "https://example.org/users/a",
+          "created_at": 1000,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/a",
+          "author_did": "did:plc:demo",
+          "created_at": 1001,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/b",
+          "author_did": "did:plc:demo",
+          "created_at": 1140,
+          "text": "Thanks!"
+        }
+      ],
+      "expect": {
+        "drop": [],
+        "learn": []
+      }
+    },
+    {
+      "id": "fallback-explicit-link-wins-last",
+      "op": "plan",
+      "did_to_actors": {
+        "did:plc:demo": [
+          "https://example.org/users/a"
+        ]
+      },
+      "posts": [
+        {
+          "network": "ap",
+          "id": "event:1",
+          "object_id": "https://example.org/users/a/notes/1",
+          "actor_id": "https://example.org/users/a",
+          "created_at": 1000,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/a",
+          "author_did": "did:plc:demo",
+          "created_at": 1001,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/b",
+          "author_did": "did:plc:demo",
+          "created_at": 1140,
+          "text": "Thanks!",
+          "fediverse_id": "https://example.org/users/a/notes/1"
+        }
+      ],
+      "expect": {
+        "drop": [
+          "at://did:plc:demo/app.bsky.feed.post/b"
+        ],
+        "learn": [
+          {
+            "actor_id": "https://example.org/users/a",
+            "bsky_did": "did:plc:demo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "fallback-duplicate-row-same-uri",
+      "op": "plan",
+      "did_to_actors": {
+        "did:plc:demo": [
+          "https://example.org/users/a"
+        ]
+      },
+      "posts": [
+        {
+          "network": "ap",
+          "id": "event:1",
+          "object_id": "https://example.org/users/a/notes/1",
+          "actor_id": "https://example.org/users/a",
+          "created_at": 1000,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/a",
+          "author_did": "did:plc:demo",
+          "created_at": 1001,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/a",
+          "author_did": "did:plc:demo",
+          "created_at": 1001,
+          "text": "Thanks!"
+        }
+      ],
+      "expect": {
+        "drop": [
+          "at://did:plc:demo/app.bsky.feed.post/a"
+        ],
+        "learn": []
+      }
+    },
+    {
+      "id": "fallback-independent-match",
+      "op": "plan",
+      "did_to_actors": {
+        "did:plc:demo": [
+          "https://example.org/users/a"
+        ]
+      },
+      "posts": [
+        {
+          "network": "ap",
+          "id": "event:1",
+          "object_id": "https://example.org/users/a/notes/1",
+          "actor_id": "https://example.org/users/a",
+          "created_at": 1000,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/a",
+          "author_did": "did:plc:demo",
+          "created_at": 1001,
+          "text": "Thanks!"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/b",
+          "author_did": "did:plc:demo",
+          "created_at": 1140,
+          "text": "Thanks!"
+        },
+        {
+          "network": "ap",
+          "id": "event:2",
+          "object_id": "https://example.org/users/a/notes/12",
+          "actor_id": "https://example.org/users/a",
+          "created_at": 1000,
+          "text": "Different"
+        },
+        {
+          "network": "bsky",
+          "id": "at://did:plc:demo/app.bsky.feed.post/a2",
+          "author_did": "did:plc:demo",
+          "created_at": 1001,
+          "text": "Different"
+        }
+      ],
+      "expect": {
+        "drop": [
+          "at://did:plc:demo/app.bsky.feed.post/a2"
+        ],
+        "learn": []
+      }
+    },
+    {
       "id": "fallback-ambiguous",
       "op": "plan",
       "did_to_actors": {

@@ -8,7 +8,7 @@
 //! accounts VAAK saw boost them, then fresh public relay posts, and Bluesky
 //! posts VAAK cached for anyone ranked by likes and reposts. Blocks, mutes,
 //! Bluesky hide lists, muted words and Deprioritize all apply, one post per
-//! author, a few per fediverse host. Fediverse picks are marked
+//! author, a few per fediverse host. Picks on both networks are marked
 //! `recommendation`, so a post the viewer likes, boosts or replies to drops
 //! out at paint time. `VAAK_HOME_DISCOVERY_SHARE` sets the share (0 turns it
 //! off, at most 0.6); the account's Algorithm toggle turns it off per account.
@@ -42,9 +42,7 @@ pub(crate) fn share_from_env(raw: Option<&str>) -> f64 {
     }
 }
 
-pub(crate) fn share() -> f64 {
-    share_from_env(std::env::var("VAAK_HOME_DISCOVERY_SHARE").ok().as_deref())
-}
+pub(crate) mod adaptive;
 
 /// Discovery rows that make them `share` of the head next to `in_network` rows.
 pub(crate) fn target(in_network: usize, share: f64) -> usize {
@@ -64,20 +62,9 @@ pub(crate) fn window_start(horizon: Option<i64>, now: i64) -> i64 {
         .min(now)
 }
 
-/// Split `total` between the two networks: half each, a side short of
-/// candidates hands its rest to the other.
-pub(crate) fn split(total: usize, fedi_have: usize, bsky_have: usize) -> (usize, usize) {
-    let half_f = total.div_ceil(2);
-    let half_b = total - half_f;
-    let fedi = half_f.min(fedi_have);
-    let bsky = half_b.min(bsky_have);
-    let fedi = (fedi + (half_b - bsky)).min(fedi_have);
-    let bsky = (bsky + (half_f - half_f.min(fedi_have))).min(bsky_have);
-    (fedi, bsky)
-}
-
 pub(crate) struct Viewer<'a> {
     pub following: HashSet<String>,
+    pub head: HashSet<String>,
     pub self_actor: &'a str,
     pub own_did: Option<&'a str>,
     pub hidden: &'a hidden::HiddenSets,
@@ -110,6 +97,8 @@ pub(crate) fn following_set(following: &[String], bsky_follows: &[String]) -> Ha
 #[derive(Debug, Clone)]
 pub(crate) struct Pick {
     pub row: Value,
+    pub author: String,
+    pub text: String,
 }
 
 fn rfc3339(ts: i64) -> String {
@@ -210,7 +199,11 @@ pub(crate) async fn fediverse(
         if summary.trim().is_empty() && matches!(media.trim(), "" | "[]") {
             continue;
         }
-        if viewer.skip_actor(&actor) || text_muted(&summary, viewer.muted) {
+        // Claude: duplicates and stale rows must not spend an author or host slot.
+        let sort = super_parse_ts(&at);
+        if sort < since || overlaps(&viewer.head, &id.to_string(), &object)
+            || viewer.skip_actor(&actor) || text_muted(&summary, viewer.muted)
+        {
             continue;
         }
         let key = if object.is_empty() { id.to_string() } else { object.clone() };
@@ -223,17 +216,25 @@ pub(crate) async fn fediverse(
             continue;
         }
         *n += 1;
-        let sort = super_parse_ts(&at);
-        if sort < since {
-            continue;
-        }
         let mut entry = json!({"k": "event", "id": id.to_string(), "s": "recommendation", "sort": sort});
         if !object.is_empty() {
             entry["o"] = json!(object);
         }
-        out.push(Pick { row: entry });
+        out.push(Pick { row: entry, author: actor, text: summary });
     }
     Ok(out)
+}
+
+/// k selects the Bluesky renderer. s controls owner-scoped consumption
+/// at hydration and cached reads. Legacy bluesky rows remain ordinary posts.
+pub(crate) fn ranked_bsky(uri: &str, fedi: &str, sort: i64, recommended: bool) -> Value {
+    let source = if recommended { "recommendation" } else { "bluesky" };
+    let mut entry = json!({"k": "bsky", "id": uri, "s": source, "sort": sort});
+    let fedi = fedi.trim().trim_end_matches('/');
+    if !fedi.is_empty() {
+        entry["o"] = json!(fedi);
+    }
+    entry
 }
 
 /// Bluesky posts first cached since `since` by authors the viewer does not
@@ -286,6 +287,10 @@ pub(crate) async fn bluesky(
         if !uri.starts_with("at://") || text.trim().is_empty() {
             continue;
         }
+        let sort = super_parse_ts(&indexed);
+        if sort < since || overlaps(&viewer.head, &uri, &fedi) {
+            continue;
+        }
         let did_l = did.to_ascii_lowercase();
         let profile = format!("https://bsky.app/profile/{did_l}");
         let handle_profile = format!("https://bsky.app/profile/{}", handle.to_ascii_lowercase());
@@ -300,16 +305,8 @@ pub(crate) async fn bluesky(
         {
             continue;
         }
-        let sort = super_parse_ts(&indexed);
-        if sort < since {
-            continue;
-        }
-        let mut entry = json!({"k": "bsky", "id": uri, "s": "bluesky", "sort": sort});
-        let fedi = fedi.trim().trim_end_matches('/').to_string();
-        if !fedi.is_empty() {
-            entry["o"] = json!(fedi);
-        }
-        out.push(Pick { row: entry });
+        let entry = ranked_bsky(&uri, &fedi, sort, true);
+        out.push(Pick { row: entry, author: did, text });
     }
     Ok(out)
 }
@@ -330,22 +327,47 @@ pub(crate) fn head_keys(ranked: &[Value]) -> HashSet<String> {
     keys
 }
 
-/// Merge picks into the head by placement sort (both newest first), skipping
-/// anything the head already has.
-pub(crate) fn merge(ranked: Vec<Value>, mut picks: Vec<Pick>) -> (Vec<Value>, usize) {
-    let mut have = head_keys(&ranked);
-    picks.retain(|p| {
-        let id = p.row.get("id").and_then(Value::as_str).unwrap_or("").trim_end_matches('/').to_string();
-        let o = p.row.get("o").and_then(Value::as_str).unwrap_or("").trim_end_matches('/').to_string();
-        if id.is_empty() || have.contains(&id) || (!o.is_empty() && have.contains(&o)) {
-            return false;
+fn overlaps(have: &HashSet<String>, id: &str, object: &str) -> bool {
+    let id = id.trim().trim_end_matches('/');
+    let object = object.trim().trim_end_matches('/');
+    id.is_empty() || have.contains(id) || (!object.is_empty() && have.contains(object))
+}
+
+/// Reserve the first half for Fediverse, then fill from Bluesky and return
+/// any shortfall to Fediverse. Only accepted IDs use slots or diversity keys.
+/// Reuse the head index, including stored cross-network object identities.
+pub(crate) fn select(
+    want: usize,
+    mut have: HashSet<String>,
+    fedi: Vec<Pick>,
+    bsky: Vec<Pick>,
+) -> Vec<Pick> {
+    let mut selected = Vec::with_capacity(want.min(fedi.len() + bsky.len()));
+    let mut fedi = fedi.into_iter();
+    let mut fill = |pool: &mut dyn Iterator<Item = Pick>, limit: usize| {
+        while selected.len() < limit {
+            let Some(pick) = pool.next() else { break };
+            let key = |field: &str| pick.row.get(field).and_then(Value::as_str)
+                .unwrap_or("").trim().trim_end_matches('/');
+            let (id, object) = (key("id"), key("o"));
+            if overlaps(&have, id, object) {
+                continue;
+            }
+            have.insert(id.to_owned());
+            if !object.is_empty() {
+                have.insert(object.to_owned());
+            }
+            selected.push(pick);
         }
-        have.insert(id);
-        if !o.is_empty() {
-            have.insert(o);
-        }
-        true
-    });
+    };
+    fill(&mut fedi, want.div_ceil(2));
+    fill(&mut bsky.into_iter(), want);
+    fill(&mut fedi, want);
+    selected
+}
+
+/// Interleave the already deduplicated selection by placement time.
+pub(crate) fn merge_selected(ranked: Vec<Value>, mut picks: Vec<Pick>) -> (Vec<Value>, usize) {
     let sort = |v: &Value| v.get("sort").and_then(Value::as_i64).unwrap_or(0);
     picks.sort_by_key(|p| std::cmp::Reverse(sort(&p.row)));
     let added = picks.len();
@@ -406,6 +428,13 @@ mod tests {
 
     #[test]
     fn split_halves_and_hands_over_shortfall() {
+        let split = |want, f, b| {
+            let pool = |prefix: &str, n: usize| (0..n)
+                .map(|i| pick(&format!("{prefix}{i}"), "", 1)).collect();
+            let picks = select(want, HashSet::new(), pool("f", f), pool("b", b));
+            let nf = picks.iter().filter(|p| p.row["id"].as_str().unwrap().starts_with('f')).count();
+            (nf, picks.len() - nf)
+        };
         assert_eq!(split(200, 500, 500), (100, 100));
         assert_eq!(split(200, 30, 500), (30, 170));
         assert_eq!(split(200, 500, 10), (190, 10));
@@ -422,23 +451,48 @@ mod tests {
         if !o.is_empty() {
             r["o"] = json!(o);
         }
-        Pick { row: r }
+        Pick { row: r, author: String::new(), text: String::new() }
+    }
+
+    #[test]
+    fn mirrors_and_head_duplicates_do_not_spend_slots() {
+        let head = vec![json!({"id":"1","o":"https://a/old/"})];
+        let have = head_keys(&head);
+        assert!(overlaps(&have, "at://did/old", "https://a/old"));
+        let fedi = vec![pick("1", "", 9), pick("2", "https://a/new", 8),
+                        pick("3", "", 7), pick("4", "", 6)];
+        let bsky = vec![pick("at://did/old", "https://a/old", 8),
+                        pick("at://did/mirror", "https://a/new/", 8),
+                        pick("at://did/fresh", "", 5), pick("at://did/fresh", "", 4)];
+        let chosen = select(4, have, fedi, bsky);
+        let ids: Vec<_> = chosen.iter().map(|p| p.row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["2", "3", "at://did/fresh", "4"]);
+    }
+
+    #[test]
+    fn bluesky_can_replace_a_mirror_with_its_next_candidate() {
+        let fedi = vec![pick("1", "https://a/1", 5)];
+        let bsky = vec![pick("at://did/1", "https://a/1", 5), pick("at://did/2", "", 4)];
+        let chosen = select(2, HashSet::new(), fedi, bsky);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[1].row["id"], "at://did/2");
     }
 
     #[test]
     fn merge_interleaves_by_time_and_skips_repeats() {
         let mut head = vec![row("a", 900), row("b", 700), row("c", 500)];
         head[1]["o"] = json!("https://x/notes/b");
-        let (out, added) = merge(
-            head,
+        let chosen = select(
+            5, head_keys(&head),
             vec![
                 pick("p1", "", 800),
                 pick("p2", "https://x/notes/b/", 750),
                 pick("a", "", 600),
                 pick("p3", "", 100),
                 pick("p4", "", 950),
-            ],
+            ], vec![],
         );
+        let (out, added) = merge_selected(head, chosen);
         let ids: Vec<&str> = out.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["p4", "a", "p1", "b", "c", "p3"]);
         assert_eq!(added, 3);
@@ -447,9 +501,56 @@ mod tests {
     #[test]
     fn merge_keeps_unsorted_tail_last() {
         let head = vec![row("a", 900), row("pin", 0)];
-        let (out, _) = merge(head, vec![pick("old", "", 100)]);
+        let (out, _) = merge_selected(head, vec![pick("old", "", 100)]);
         let ids: Vec<&str> = out.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["a", "old", "pin"]);
+    }
+
+    // Use session-local tables on a disposable PostgreSQL fixture. Each
+    // network's best post is already in Home. Its author's next post must
+    // remain eligible even when the requested pool size is only one.
+    #[tokio::test]
+    async fn head_twins_do_not_consume_author_slots() {
+        let Ok(url) = std::env::var("LIBRARY_FIXTURE_DB") else { return };
+        let db = crate::db::connect(&url).await.unwrap();
+        db.batch_execute(
+            "CREATE TEMP TABLE events (
+                id bigint, type text, actor_id text, object_id text, summary text,
+                created_at text, visibility text, action_taken text, host text,
+                in_reply_to text, media_urls text
+             );
+             INSERT INTO events
+             SELECT n, 'Create', 'https://a.test/u', 'https://a.test/' || n, 'hello',
+                '2026-12-25T01:00:00+00:00', 'public', 'log', 'a.test', '', ''
+             FROM generate_series(1,2) n;
+             CREATE TEMP TABLE bsky_posts (
+                bsky_uri text, author_did text, author_handle text, text text,
+                indexed_at text, seen_at text, reply_parent text,
+                like_count int, repost_count int, quote_count int
+             );
+             INSERT INTO bsky_posts
+             SELECT 'at://did:plc:x/app.bsky.feed.post/' || n, 'did:plc:x', 'x.test',
+                'hello', '2026-12-25T01:00:00+00:00', '2026-12-25T01:00:00+00:00',
+                '', n, 0, 0 FROM generate_series(1,2) n;
+             CREATE TEMP TABLE bsky_post_links (bsky_uri text, fediverse_id text);
+             INSERT INTO bsky_post_links VALUES
+                ('at://did:plc:x/app.bsky.feed.post/2', 'https://a.test/2/');"
+        ).await.unwrap();
+        let viewer = Viewer {
+            head: head_keys(&[json!({"id":"2", "o":"https://a.test/2"})]),
+            following: HashSet::new(),
+            self_actor: "https://local.test/me",
+            own_did: None,
+            hidden: &hidden::HiddenSets::default(),
+            deprioritized: &HashSet::new(),
+            muted: &[],
+        };
+        let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let since = parse("2026-12-25T00:00:00+00:00");
+        let f = fediverse(&db, &viewer, since, 1, parse, |_, _| false).await.unwrap();
+        let b = bluesky(&db, &viewer, since, 1, parse, |_, _| false, |_, _, _| false).await.unwrap();
+        assert_eq!(f[0].row["id"], "1");
+        assert_eq!(b[0].row["id"], "at://did:plc:x/app.bsky.feed.post/1");
     }
 
     #[test]

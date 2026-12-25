@@ -32,11 +32,15 @@ done
 bin_ships() {
   local base="$1"
   case "$base" in
+    # Claude: two retired stubs and the PHP reference for vaak-worker
+    # masto-route-report. Keep notif-projection-fill.php for cold owners.
+    ranked-warm.php|notif-list-warm.php|masto-route-report.php)
+      return 1 ;;
     *smoke*|*test*|*reference*|*capture*|*review*|*parity*|*independent*|*fixture*|*regression*|*harness*)
       return 1 ;;
   esac
   case "$base" in
-    *-backfill.php|*-cleanup.php|*-warm.php|repair-*.php|deploy-canary.php|notif-projection-fill.php|nostr-notif-ingest.php|phyrian-decay.php|phyrian-sync.php|ranked-warm.php|inbox-spool-drain.php|masto-route-report.php|job-runner.php|agent-registration-admin.php)
+    *-backfill.php|*-cleanup.php|*-warm.php|repair-*.php|deploy-canary.php|notif-projection-fill.php|nostr-notif-ingest.php|phyrian-decay.php|phyrian-sync.php|inbox-spool-drain.php|job-runner.php|agent-registration-admin.php)
       return 0 ;;
   esac
   return 1
@@ -121,6 +125,9 @@ self_test() {
   sha="$(printf 'a%.0s' {1..40})"
   assemble "$binary" "$sha" "${tmp}/out"
   [[ -f "${tmp}/out/api/ap-version.php" ]]
+  [[ ! -e "${tmp}/out/api/bin/ranked-warm.php" ]]
+  [[ ! -e "${tmp}/out/api/bin/notif-list-warm.php" ]]
+  [[ ! -e "${tmp}/out/api/bin/masto-route-report.php" ]]
   [[ -f "${tmp}/out/api/bin/notif-projection-fill.php" ]]
   [[ -f "${tmp}/out/api/bin/bsky-notif-subject-backfill.php" ]]
   [[ -f "${tmp}/out/api/bin/bsky-thread-local-notify-backfill.php" ]]

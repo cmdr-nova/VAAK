@@ -1,6 +1,7 @@
 #!/usr/bin/env php
 <?php
 /**
+ * Local parity reference only. Releases ship vaak-worker masto-route-report.
  * Mastodon API route report: slowest routes, routes the request deadline cut,
  * routes VAAK does not answer (the `[]` catch-all or a 404), and routes
  * that went over a rate limit.
@@ -20,6 +21,7 @@ if (PHP_SAPI !== 'cli') {
 $api = dirname(__DIR__);
 require_once $api . '/ap-redis.php';
 require_once $api . '/ap-masto-request.php';
+require_once __DIR__ . '/masto-route-stats-reference.php';
 
 $opts = getopt('', ['days::', 'top::']);
 $days = max(1, min(15, (int) ($opts['days'] ?? 7)));

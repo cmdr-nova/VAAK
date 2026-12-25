@@ -13,7 +13,7 @@
  *   cut      requests where the deadline refused or shortened a remote fetch
  *   unknown  requests no route answered (the `[]` catch-all or a 404)
  *   limited  requests over a rate limit (refused, or logged in log mode)
- * api/bin/masto-route-report.php prints them.
+ * vaak-worker masto-route-report prints them.
  *
  * Switches (www.conf env):
  *   VAAK_MASTO_DEADLINE_MS       GET budget, default 8000; 0 turns it off
@@ -267,7 +267,7 @@ const AP_MASTO_SLOW_RECENT_MAX = 200;
  * Keep the newest slow-request lines in Redis as well as error_log: on
  * prod the FPM pool's error_log did not end up anywhere the [masto-slow]
  * lines could be found (2026-12-11), while the counters worked.
- * masto-route-report.php prints them.
+ * vaak-worker masto-route-report prints them.
  */
 function ap_masto_slow_recent_add(string $line): void
 {
@@ -321,38 +321,6 @@ function ap_masto_route_stats_add(string $field, int $ms, bool $slow, bool $cut,
             ap_redis_fail('cache', $e, 'masto route stats');
         }
     }
-}
-
-/**
- * Merge the daily hashes for the last $days days into per-route rows.
- *
- * @param array<string,array<string,string>> $hashes day key => hash
- * @return array<string,array{n:int,ms:int,max:int,slow:int,cut:int,unknown:int,limited:int}>
- */
-function ap_masto_route_stats_merge(array $hashes): array
-{
-    $rows = [];
-    foreach ($hashes as $hash) {
-        foreach ($hash as $f => $v) {
-            $bar = strrpos((string) $f, '|');
-            if ($bar === false) {
-                continue;
-            }
-            $route = substr((string) $f, 0, $bar);
-            $stat = substr((string) $f, $bar + 1);
-            if (!in_array($stat, ['n', 'ms', 'max', 'slow', 'cut', 'unknown', 'limited'], true)) {
-                continue;
-            }
-            $rows[$route] ??= ['n' => 0, 'ms' => 0, 'max' => 0, 'slow' => 0, 'cut' => 0, 'unknown' => 0, 'limited' => 0];
-            $val = (int) $v;
-            if ($stat === 'max') {
-                $rows[$route]['max'] = max($rows[$route]['max'], $val);
-            } else {
-                $rows[$route][$stat] += $val;
-            }
-        }
-    }
-    return $rows;
 }
 
 /*

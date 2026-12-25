@@ -10,6 +10,7 @@ declare(strict_types=1);
 
 $api = dirname(__DIR__);
 require_once $api . '/ap-masto-request.php';
+require_once __DIR__ . '/masto-route-stats-reference.php';
 
 $checks = 0;
 function check(bool $ok, string $label): void
@@ -190,7 +191,7 @@ if (class_exists('Redis') && is_file($api . '/ap-redis.php')) {
         }
         $redisChecked = true;
 
-        // Newest slow lines kept in Redis for masto-route-report.php.
+        // Newest slow lines kept in Redis for vaak-worker masto-route-report.
         $marker = 'GET /api/v1/__smoke__/' . bin2hex(random_bytes(4)) . ' 2500ms';
         ap_masto_slow_recent_add($marker);
         $head = $redis->lRange(AP_MASTO_SLOW_RECENT_KEY, 0, 0);

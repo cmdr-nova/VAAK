@@ -163,6 +163,11 @@ fn plan(posts: &[Post], did_to_actors: &HashMap<String, Vec<String>>) -> Plan {
     let mut dropped = HashSet::new();
     let mut learn = Vec::new();
     let mut learned = HashSet::new();
+    // A text match must be unique in both directions. Explicit links
+    // reserve their AP object even when they arrive later in the page.
+    let mut claimed = HashSet::new();
+    let mut contenders = HashMap::new();
+    let mut fallback = HashMap::new();
     for post in posts {
         if post.network != "bsky" || post.id.is_empty() || dropped.contains(&post.id) {
             continue;
@@ -172,8 +177,8 @@ fn plan(posts: &[Post], did_to_actors: &HashMap<String, Vec<String>>) -> Plan {
             if !identities.contains(&fedi) {
                 continue;
             }
-            drop.push(post.id.clone());
             dropped.insert(post.id.clone());
+            claimed.insert(fedi.clone());
             if !post.author_did.starts_with("did:") {
                 continue;
             }
@@ -198,7 +203,8 @@ fn plan(posts: &[Post], did_to_actors: &HashMap<String, Vec<String>>) -> Plan {
         if norm.is_empty() {
             continue;
         }
-        let mut matches = 0usize;
+        let mut candidate = None;
+        let mut ambiguous = false;
         for row in &ap {
             if row.actor.is_empty() || !linked.contains(&row.actor) {
                 continue;
@@ -209,14 +215,28 @@ fn plan(posts: &[Post], did_to_actors: &HashMap<String, Vec<String>>) -> Plan {
             if row.text.is_empty() || row.text != norm {
                 continue;
             }
-            matches += 1;
-            if matches > 1 {
-                break;
+            let first = contenders.entry(&row.object).or_insert(&post.id);
+            if *first != &post.id {
+                claimed.insert(row.object.clone());
+            }
+            if candidate.replace(&row.object).is_some() {
+                ambiguous = true;
             }
         }
-        if matches == 1 {
+        if !ambiguous {
+            if let Some(object) = candidate {
+                fallback.insert(&post.id, object);
+            }
+        }
+    }
+    for (id, object) in fallback {
+        if !claimed.contains(object) {
+            dropped.insert(id.clone());
+        }
+    }
+    for post in posts {
+        if post.network == "bsky" && dropped.remove(&post.id) {
             drop.push(post.id.clone());
-            dropped.insert(post.id.clone());
         }
     }
     Plan { drop, learn }
@@ -327,9 +347,8 @@ pub async fn filter_statuses(db: &Client, statuses: &mut Vec<Value>) -> Result<(
             if !extra.is_empty() {
                 let mut combined = page_posts.clone();
                 combined.extend(extra);
-                for id in plan(&combined, &did_to_actors).drop {
-                    drop.insert(id);
-                }
+                // Extra events can invalidate a previously unique match.
+                drop = plan(&combined, &did_to_actors).drop.into_iter().collect();
             }
         }
     }

@@ -8060,78 +8060,8 @@ function ap_masto_notifications_want_types(array $types = [], array $exclude = [
     return $want;
 }
 
-/**
- * Age in seconds of a warm list envelope, or null if missing/unreadable.
- */
-function ap_masto_notifications_list_cache_age(string $redisKey): ?int
-{
-    if ($redisKey === '' || !function_exists('ap_redis_json_get')) {
-        return null;
-    }
-    $cached = ap_redis_json_get($redisKey);
-    if (!is_array($cached)) {
-        return null;
-    }
-    $ts = 0;
-    if (isset($cached['items']) && is_array($cached['items'])) {
-        $ts = (int) ($cached['ts'] ?? 0);
-    } elseif ($cached === [] || array_is_list($cached)) {
-        // Legacy bare list — treat as unknown age (force refresh).
-        return null;
-    } else {
-        return null;
-    }
-    if ($ts < 1) {
-        return null;
-    }
-    return max(0, time() - $ts);
-}
-
-/**
- * Write a Mentions list envelope (used by list-warm to derive all30 from all40).
- *
- * @param list<array<string,mixed>> $items
- * @param list<string> $types
- * @param list<string> $exclude
- */
-function ap_masto_notifications_list_cache_put(
-    int $ownerUserId,
-    int $limit,
-    array $items,
-    array $types = [],
-    array $exclude = [],
-    ?string $source = null
-): string {
-    $want = ap_masto_notifications_want_types($types, $exclude);
-    if ($want === []) {
-        return '';
-    }
-    $redisKey = ap_masto_notifications_list_redis_key($ownerUserId, $limit, null, null, $want, $exclude);
-    if ($redisKey === '' || !function_exists('ap_redis_json_set')) {
-        return $redisKey;
-    }
-    $listRustPrimary = getenv('VAAK_NOTIF_LIST_RUST_PRIMARY');
-    $listRustPrimary = ($listRustPrimary === false || $listRustPrimary === '')
-        ? true
-        : !in_array(strtolower(trim((string) $listRustPrimary)), ['0', 'false', 'off', 'no'], true);
-    if ($source === null || $source === '') {
-        $source = ap_masto_notifications_list_warm_mode() ? 'vaak-worker-live' : 'php';
-    }
-    $ttl = $listRustPrimary ? 600 : 300;
-    if (ap_redis_json_set($redisKey, ['ts' => time(), 'items' => array_values($items), 'source' => $source], $ttl)
-        && function_exists('ap_notification_page_index_add')) {
-        ap_notification_page_index_add($redisKey, $ttl);
-    }
-    return $redisKey;
-}
-
-/**
- * Mentions M5: read Mastodon notification JSON from localhost Axum shadow.
- * Returns a list on 200 cache hit; null on miss/error so callers fall back to PHP.
- *
- * @param list<string> $types
- * @return list<array<string,mixed>>|null
- */
+// Rust notif-list owns periodic envelope creation. Cold reads still use
+// the PHP fetch path below, including the projection fill CLI.
 /**
  * How long the Mastodon API notifications read waits for the Rust worker (ms).
  * A warm page answers in a few ms. A cold newest page is now a database keyset
@@ -9006,11 +8936,6 @@ function ap_masto_notifications_cache_page_complete(array $items, int $limit, mi
         return true;
     }
     return $count >= max(1, min(80, $limit));
-}
-
-function ap_masto_notifications_query_encode(string $value): string
-{
-    return rawurlencode($value);
 }
 
 /**
@@ -17498,7 +17423,7 @@ function ap_masto_suggestion_exclusions(
  *
  * @return list<array{source:string,sources?:list<string>,account:array}>
  */
-function ap_masto_suggestions_v2_uncached(int $limit = 40): array
+function ap_masto_suggestions_v2_uncached(int $limit = 40, string $gen = ''): array
 {
     $limit = max(1, min(80, $limit));
     $local = ap_masto_session_actor_id();
@@ -17569,108 +17494,10 @@ function ap_masto_suggestions_v2_uncached(int $limit = 40): array
         return false;
     };
 
-    /** @var array<string,array{score:float,sources:array<string,true>}> $scores */
-    $scores = [];
-    $bump = static function (string $actorId, float $w, string $source) use (&$scores, $skip): void {
-        $actorId = rtrim($actorId, '/');
-        if ($skip($actorId)) {
-            return;
-        }
-        if (!isset($scores[$actorId])) {
-            $scores[$actorId] = ['score' => 0.0, 'sources' => []];
-        }
-        $scores[$actorId]['score'] += $w;
-        $scores[$actorId]['sources'][$source] = true;
-    };
-
-    // Include recent queued actions from both networks. This query is only run
-    // on a cache miss; normal suggestion requests serve the short-lived cache.
-    try {
-        $signalSt = ap_db()->prepare(
-            "SELECT platform, target_key, weight, metadata_json
-             FROM ap_user_signals
-             WHERE owner_user_id = ? AND created_at >= ?
-             ORDER BY id DESC LIMIT 2000"
-        );
-        $signalSt->execute([$ownerUserId, gmdate('c', time() - 90 * 86400)]);
-        foreach ($signalSt->fetchAll() as $signal) {
-            $meta = json_decode((string) ($signal['metadata_json'] ?? '{}'), true);
-            require_once __DIR__ . '/ap-signals.php';
-            $actor = is_array($meta) ? ap_signal_meta_actor($meta) : '';
-            if ($actor === '') continue;
-            $weight = (float) ($signal['weight'] ?? 0);
-            if ($weight > 0) {
-                $bump($actor, min(8.0, $weight * 2.5), 'recent_interactions');
-            }
-        }
-    } catch (Throwable $e) {
-        // Older installations may not have the signal table yet.
-    }
-
-    // Past positive interactions: people whose posts this viewer favourited / boosted
-    // (owner scoped, so one account's likes never drive another's suggestions)
-    try {
-        $st = ap_db()->prepare(
-            "SELECT target_actor AS a, COUNT(*) AS c FROM masto_favourites
-             WHERE owner_user_id = ? AND target_actor IS NOT NULL AND target_actor != ''
-             GROUP BY target_actor ORDER BY c DESC LIMIT 80"
-        );
-        $st->execute([$ownerUserId]);
-        foreach ($st as $row) {
-            $bump((string) $row['a'], 3.0 * (float) $row['c'], 'past_interactions');
-        }
-    } catch (Throwable $e) {
-    }
-    try {
-        $st = ap_db()->prepare(
-            "SELECT target_actor AS a, COUNT(*) AS c FROM masto_reblogs
-             WHERE owner_user_id = ? AND target_actor IS NOT NULL AND target_actor != ''
-             GROUP BY target_actor ORDER BY c DESC LIMIT 80"
-        );
-        $st->execute([$ownerUserId]);
-        foreach ($st as $row) {
-            $bump((string) $row['a'], 4.0 * (float) $row['c'], 'past_interactions');
-        }
-    } catch (Throwable $e) {
-    }
-    // People who mentioned / replied to us a lot (familiar but not followed)
-    try {
-        $st = ap_db()->prepare(
-            "SELECT actor_id AS a, COUNT(*) AS c FROM mentions
-             WHERE owner_user_id = ? AND deleted_at IS NULL AND actor_id IS NOT NULL AND actor_id != ''
-             GROUP BY actor_id ORDER BY c DESC LIMIT 80"
-        );
-        $st->execute([$ownerUserId]);
-        foreach ($st as $row) {
-            $bump((string) $row['a'], 2.0 * (float) $row['c'], 'past_interactions');
-        }
-    } catch (Throwable $e) {
-    }
-
-    // Global: frequent authors in the recent public firehose
-    try {
-        $recentCutoff = ap_db_driver() === 'pgsql'
-            ? "NOW() - INTERVAL '14 days'"
-            : "datetime('now', '-14 days')";
-        $st = ap_db()->query(
-            "SELECT actor_id AS a, COUNT(*) AS c FROM events
-             WHERE type IN ('Create','Announce')
-               AND COALESCE(action_taken,'') NOT IN ('deleted','blocked','rejected')
-               AND actor_id IS NOT NULL AND actor_id != ''
-               AND created_at >= {$recentCutoff}
-             GROUP BY actor_id
-             ORDER BY c DESC
-             LIMIT 120"
-        );
-        foreach ($st as $row) {
-            $bump((string) $row['a'], 1.0 * sqrt((float) $row['c']), 'global');
-        }
-    } catch (Throwable $e) {
-    }
-
-    uasort($scores, static function (array $a, array $b): int {
-        return $b['score'] <=> $a['score'];
-    });
+    // Native or fallback, eligibility always belongs to the current viewer.
+    // Never cache worker candidates as final Account objects.
+    require_once __DIR__ . '/ap-account-suggestions.php';
+    $scores = ap_account_suggestion_scores($ownerUserId, $gen);
 
     // Recommendation cards are served from a short-lived cache, but a cache
     // miss can still score dozens of candidates. Warm the bounded candidate
@@ -17706,6 +17533,9 @@ function ap_masto_suggestions_v2_uncached(int $limit = 40): array
         if (count($out) >= $want) {
             break;
         }
+        // Check only candidates needed to fill the page. The worker never
+        // authorizes a card, even when the owner's generation still matches.
+        if ($skip((string) $actorId)) continue;
         $account = function_exists('ap_masto_suggestion_account')
             ? ap_masto_suggestion_account((string) $actorId)
             : null;
@@ -17790,7 +17620,7 @@ function ap_masto_suggestions_can_defer(): bool
 function ap_masto_suggestions_v2_store(int $limit, string $redisKey, string $path, int $keepSecs, string $gen = ''): array
 {
     $now = time();
-    $items = ap_masto_suggestions_v2_uncached($limit);
+    $items = ap_masto_suggestions_v2_uncached($limit, $gen);
     if (function_exists('ap_redis_json_set')) {
         ap_redis_json_set($redisKey, ['created_at' => $now, 'items' => $items], max(300, $keepSecs));
     }
@@ -17838,7 +17668,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
         // skip it. Clearing the file on invalidate is not enough, because the
         // process that bumps the epoch (graph sync, inbox) may not be able to
         // unlink a file another user wrote.
-        // (A build that fails still falls back to it below.)
+        // A failed rebuild must also respect the current generation.
         if (is_array($decoded) && is_array($decoded['items'] ?? null)) {
             $cached = $decoded;
             if ((string) ($decoded['gen'] ?? '') === $gen
@@ -17877,6 +17707,7 @@ function ap_masto_suggestions_v2(int $limit = 40): array
         return ap_masto_suggestions_v2_store($limit, $redisKey, $path, $fresh + $staleSecs, $gen);
     } catch (Throwable $e) {
         if (is_array($cached) && is_array($cached['items'] ?? null)
+            && ($cached['gen'] ?? '') === $gen
             && ($now - (int) ($cached['created_at'] ?? 0)) <= 300) {
             return $cached['items'];
         }

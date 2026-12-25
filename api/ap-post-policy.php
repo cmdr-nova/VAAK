@@ -137,8 +137,39 @@ function ap_post_policy_for_note(string $noteId): ?array
     ];
 }
 
+/** Read the choice at publish time, including account defaults frozen in the Note. */
+function ap_post_policy_for_mirror(string $noteId): array
+{
+    $noteId = rtrim($noteId, '/');
+    $policy = ap_post_policy_for_note($noteId);
+    if ($policy !== null) {
+        return $policy;
+    }
+    $st = ap_db()->prepare('SELECT raw_create_json FROM outbox_notes WHERE id IN (?, ?) LIMIT 1');
+    $st->execute([$noteId, $noteId . '/']);
+    $create = json_decode((string) $st->fetchColumn(), true, 512, JSON_THROW_ON_ERROR);
+    if (!is_array($create['object'] ?? null)) {
+        throw new RuntimeException('Missing outbox Note');
+    }
+    $doc = $create['object']['interactionPolicy'] ?? [];
+    $policy = [];
+    foreach (['reply' => 'canReply', 'quote' => 'canQuote'] as $action => $field) {
+        if (!isset($doc[$field])) {
+            $policy[$action] = 'anyone'; // Legacy Notes omit one or both controls.
+            continue;
+        }
+        $policy[$action] = match ($doc[$field]['automaticApproval'] ?? null) {
+            ap_post_policy_audience('anyone') => 'anyone',
+            ap_post_policy_audience('followers') => 'followers',
+            [] => 'nobody',
+            default => throw new RuntimeException('Unsupported interaction audience'),
+        };
+    }
+    return $policy;
+}
+
 /**
- * Bluesky records that carry the choice for a crossposted root post:
+ * Bluesky records that carry the choice for one segment:
  * a threadgate for replies, a postgate for quotes. Bluesky has no
  * "followers can quote", so followers-only quoting turns quotes off there.
  *

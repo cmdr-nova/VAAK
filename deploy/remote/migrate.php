@@ -139,6 +139,8 @@ function vaak_migrate_deploy_sql_files(string $apiRoot): array
         '20261222_favourite_reactions_postgres.sql',
         '20261222_post_interaction_policies_postgres.sql',
         '20261222_blocklist_subscriptions_postgres.sql',
+        '20261225_bsky_delivery_postgres.sql',
+        '20261225_masto_status_keys_postgres.sql',
     ];
     $files = [];
     $migrations = $root . DIRECTORY_SEPARATOR . 'migrations' . DIRECTORY_SEPARATOR;

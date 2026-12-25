@@ -9,6 +9,7 @@ macro_rules! cached_regex { ($pattern:literal) => {{
     RE.get_or_init(|| regex::Regex::new($pattern).expect("constant regex"))
 }}; }
 
+mod account_suggestions;
 mod action_queue;
 mod agent_map;
 mod ap_actor_warm;
@@ -32,6 +33,7 @@ mod bluemoji;
 mod home_quote_warm;
 mod home_bsky_mirrors;
 mod home_discovery;
+mod home_diversity;
 mod wafrn_crosspost;
 mod ap_public_doc;
 mod home_hydrate_ranked;
@@ -40,6 +42,7 @@ mod engagement_counts;
 mod local_edits;
 mod link_preview;
 mod mentions_html;
+mod masto_route_report;
 mod notif;
 mod notif_invalidate;
 mod notif_embed;
@@ -154,6 +157,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Read daily Mastodon API counters from cache Redis (no database writes).
+    MastoRouteReport {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+    },
     /// Notification unread badge (shadow and/or live Redis).
     NotifBadge {
         #[arg(long, default_value_t = false)]
@@ -187,6 +197,13 @@ enum Command {
         /// First-page limit for Mentions-shaped keys (also warms limit=40 all).
         #[arg(long, default_value_t = 30)]
         limit: i64,
+    },
+    /// Rank account suggestions independently of timeline workers. Zero selects active accounts.
+    AccountSuggestions {
+        #[arg(long, default_value_t = 0)]
+        owner_id: i64,
+        #[arg(long, default_value_t = false)]
+        r#loop: bool,
     },
     /// Home / Local / Federated ranked ID-cache warm (native Redis; PHP fallback).
     RankedWarm {
@@ -424,9 +441,13 @@ async fn worker_main() -> Result<()> {
     }
 
     let cfg = config::Config::load()?;
+    if let Command::MastoRouteReport { days, top } = &cli.cmd {
+        return masto_route_report::run(&cfg.redis_url, *days, *top).await;
+    }
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
+        Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,
@@ -465,6 +486,9 @@ async fn worker_main() -> Result<()> {
                 };
                 notif_list::run_once(&cfg, owner, limit).await?;
             }
+        }
+        Command::AccountSuggestions { owner_id, r#loop } => {
+            account_suggestions::run(&cfg, owner_id, r#loop).await?;
         }
         Command::RankedWarm {
             once,

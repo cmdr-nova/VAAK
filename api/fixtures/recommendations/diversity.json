@@ -1,0 +1,28 @@
+[
+  {
+    "name": "Followed posts split runs and keep their order",
+    "authors": ["did:plc:a", "https://one.test/a", "did:plc:c", "follow", "follow", "did:plc:d", "did:plc:e", "https://two.test/f", "follow"],
+    "skip": [2, 7]
+  },
+  {
+    "name": "Author budget counts only recommendations across runs",
+    "authors": ["https://one.test/a/", "follow", "https://one.test/a", "follow", "https://one.test/a", "did:plc:a", "follow", "did:plc:a", "did:plc:a"],
+    "skip": [4, 8]
+  },
+  {
+    "name": "Sparse batch limits a Fediverse host without treating Bluesky as a single host",
+    "authors": ["https://ONE.test/a", "https://one.test/b", "https://one.test/c", "https://one.test/d", "https://one.test/e", "did:plc:a", "did:plc:b", "did:plc:c", "did:plc:d", "did:plc:e"],
+    "skip": [4]
+  },
+  {
+    "name": "First hashtag shares a budget across networks and ignores case",
+    "authors": ["https://one.test/a", "did:plc:a", "did:plc:b", "https://two.test/b", "did:plc:c", "did:plc:d", "did:plc:e"],
+    "texts": ["#Art #other", "#art", "text #ART", "#art #art", "#art", "#other #art", "plain"],
+    "skip": [4]
+  },
+  {
+    "name": "Rejected rows do not advance the rolling window",
+    "authors": ["did:a", "did:a", "did:b", "did:c", "did:d", "did:e", "did:f", "did:g", "did:h", "did:i", "did:j", "did:k", "did:l", "did:m", "did:n", "did:o", "did:p", "did:q", "did:r", "did:a", "did:a", "did:s", "did:a"],
+    "skip": [19, 20]
+  }
+]

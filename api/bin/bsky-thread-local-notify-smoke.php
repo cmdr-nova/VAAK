@@ -194,6 +194,7 @@ function notify_check(bool $condition, string $message): void
     $GLOBALS['checks']++;
 }
 
+$reserved = [];
 $result = ap_publish_status_text(
     '@ada @kryptospider.bsky.social @alice@example.social hello',
     $parent,
@@ -203,8 +204,15 @@ $result = ap_publish_status_text(
     false,
     null,
     null,
-    'public'
+    'public',
+    static function (string $object, string $kind) use (&$reserved): void {
+        $st = ap_db()->prepare('SELECT 1 FROM outbox_notes WHERE id = ?');
+        $st->execute([$object]);
+        notify_check(!$st->fetchColumn(), 'reserve before outbox persistence');
+        $reserved[] = [$object, $kind];
+    }
 );
+notify_check($reserved === [[$result['note_id'], 'status']], 'reserve the published object once');
 notify_check(!empty($result['ok']), 'bluesky-thread reply publishes');
 $noteId = (string) ($result['note_id'] ?? '');
 notify_check(str_starts_with($noteId, 'https://mkultra.monster/users/shana_flux/notes/'), 'reply is a local note');

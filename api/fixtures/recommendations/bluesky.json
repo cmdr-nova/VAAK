@@ -1,0 +1,5 @@
+[
+  {"k":"bsky","id":"at://did:plc:test/app.bsky.feed.post/liked","s":"recommendation","sort":100},
+  {"k":"bsky","id":"at://did:plc:test/app.bsky.feed.post/liked","s":"bluesky","sort":90},
+  {"k":"bsky","id":"at://did:plc:test/app.bsky.feed.post/passive","s":"recommendation","sort":80}
+]

@@ -856,6 +856,9 @@
     if (x.length !== y.length) return x.length > y.length;
     return x > y;
   };
+  // Claude: soft navigation hides the badge. Only a server read marker
+  // retires an unread tip, including when a stale poll arrives after paint.
+  let pendingOffers = 0;
   let lastReadNotifId = VAAK_BOOT.s03[9];
   // Track the newest unread tip so badge state remains stable across polls.
   let lastNotifEventId = VAAK_BOOT.s03[10];
@@ -894,7 +897,6 @@
   function applyInboxUnread(notifCount, dmCount, opts) {
     // While reading Notifications the server marks them read — never resurrect
     // the badge/chime from a racing poll on this same page.
-    let n = notifView ? 0 : Math.max(0, parseInt(notifCount, 10) || 0);
     const d = dmView ? 0 : Math.max(0, parseInt(dmCount, 10) || 0);
     const notifEventId = snowflakeDigits((opts && opts.notifId) || '');
     const dmEventId = String((opts && opts.dmId) || '');
@@ -905,24 +907,24 @@
     }
     if (opts && opts.lastReadId != null && String(opts.lastReadId) !== '') {
       const lr = snowflakeDigits(opts.lastReadId);
-      if (lr !== '0') lastReadNotifId = lr;
+      if (snowflakeNewer(lr, lastReadNotifId)) lastReadNotifId = lr;
     }
-    setBadge(notifBadge, n);
-    setBadge(dmBadge, d);
     if (opts && Object.prototype.hasOwnProperty.call(opts, 'phyrianPending')) {
-      applyPhyrianPending(opts.phyrianPending);
+      pendingOffers = Math.max(0, parseInt(opts.phyrianPending, 10) || 0);
+      applyPhyrianPending(pendingOffers);
     }
-    titleNotifCount = Math.max(0, parseInt(notifCount, 10) || 0);
+    const stale = notifEventId !== '0' && !snowflakeNewer(notifEventId, lastReadNotifId);
+    titleNotifCount = stale ? pendingOffers : Math.max(0, parseInt(notifCount, 10) || 0);
     titleDmCount = Math.max(0, parseInt(dmCount, 10) || 0);
     renderCurrentInboxTitle();
     // Tip tracking: only advance from a real unread tip; when caught up, pin to read marker.
-    if (n > 0 && notifEventId !== '0') {
+    if (!stale && titleNotifCount > 0 && notifEventId !== '0') {
       if (lastNotifEventId === '' || lastNotifEventId === '0'
           || snowflakeNewer(notifEventId, lastNotifEventId)
           || notifEventId === lastNotifEventId) {
         lastNotifEventId = notifEventId;
       }
-    } else if (n === 0 && lastReadNotifId !== '0') {
+    } else if (titleNotifCount === 0 && lastReadNotifId !== '0') {
       lastNotifEventId = lastReadNotifId;
     }
     if (d > 0 && dmEventId !== '') {
@@ -945,6 +947,15 @@
   let notifPollGeneration = 0;
   let notifPollSuspended = false;
   const notifOwnerKey = () => String(window.VAAK_ACTOR_KEY || window.VAAK_USERNAME || '');
+  window.vaakNotifRead = function (marker, owner) {
+    if (!notifView || !owner || owner !== notifOwnerKey() || !/^[1-9]\d*$/.test(marker)) return;
+    if (snowflakeNewer(marker, lastReadNotifId)) lastReadNotifId = marker;
+    if (!snowflakeNewer(lastNotifEventId, lastReadNotifId)) {
+      lastNotifEventId = lastReadNotifId;
+      titleNotifCount = pendingOffers;
+      renderCurrentInboxTitle();
+    }
+  };
   function cancelNotifPoll() {
     notifPollGeneration += 1;
     if (notifPollInFlight) notifPollInFlight.cancel();
@@ -986,7 +997,7 @@
       applyInboxUnread(data.count, data.dm_count, opts);
       // Notifications is open and something new arrived: let it paint the new
       // cards. Once per unread tip, so a row a filter hides cannot refetch forever.
-      if (notifView && unreadTip && String(unreadTip) !== notifLiveTip) {
+      if (notifView && unreadTip && snowflakeNewer(unreadTip, lastReadNotifId) && String(unreadTip) !== notifLiveTip) {
         notifLiveTip = String(unreadTip);
         try { window.dispatchEvent(new CustomEvent('vaak:notif-activity')); } catch (e) {}
       }
