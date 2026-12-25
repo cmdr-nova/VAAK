@@ -47,19 +47,19 @@ rejects(fn()=>agent_reg_png(base64_encode('<svg/>'),'avatar'),'non PNG refused')
 rejects(fn()=>agent_reg_draft(agent_reg_json(array_merge($p,['bio'=>'<script>']))),'markup refused');
 
 // Indexed PNGs can be small on the wire but expand beyond the stored PNG cap.
-$palette=imagecreate(512,256);
+$palette=imagecreate(512,160);
 $colors=[];
-for($i=0;$i<16;$i++) $colors[]=imagecolorallocate($palette,($i*73)%256,($i*137)%256,($i*193)%256);
 mt_srand(771);
-for($y=0;$y<256;$y++) for($x=0;$x<512;$x++) imagesetpixel($palette,$x,$y,$colors[mt_rand(0,15)]);
+for($i=0;$i<256;$i++) $colors[]=imagecolorallocate($palette,mt_rand(0,255),mt_rand(0,255),mt_rand(0,255));
+for($y=0;$y<160;$y++) for($x=0;$x<512;$x++) imagesetpixel($palette,$x,$y,$colors[mt_rand(0,255)]);
 ob_start(); imagepng($palette,null,9); $indexed=ob_get_clean();
 imagepalettetotruecolor($palette); imagealphablending($palette,false); imagesavealpha($palette,true);
 ob_start(); imagepng($palette,null,9); $expanded=ob_get_clean(); imagedestroy($palette);
 check(strlen($indexed)<=96000 && strlen($expanded)>128000,'fixture indexed header expands beyond cap');
 $sanitized=base64_decode(agent_reg_png(base64_encode($indexed),'header'),true);
 $size=getimagesizefromstring($sanitized);
-check(strlen($sanitized)<=128000 && $size[2]===IMAGETYPE_PNG && $size[0]<512 && $size[1]<256
-    && $size[0]>=64 && $size[1]>=64 && abs($size[0]/$size[1]-2)<0.03,'bounded aspect-preserving header resize');
+check(strlen($sanitized)<=128000 && $size[2]===IMAGETYPE_PNG && $size[0]<512 && $size[1]<160
+    && $size[0]>=64 && $size[1]>=64 && abs($size[0]/$size[1]-3.2)<0.04,'bounded aspect-preserving header resize');
 rejects(fn()=>agent_reg_png(base64_encode($indexed),'avatar'),'avatar still square only');
 rejects(fn()=>agent_reg_png(base64_encode(str_repeat('x',96001)),'header'),'input byte cap unchanged');
 
