@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.168.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.168.0) - 2026-12-25
+
+### ✨ Features
+* Bluesky: temporary block lists keep the follow by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/642
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.167.0...v0.168.0
+
 ## [0.167.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.167.0) - 2026-12-25
 
 ### ✨ Features
