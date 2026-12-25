@@ -49,6 +49,10 @@ $check = static function (bool $ok, string $why) use (&$failures, &$checks): voi
         $failures[] = $why;
     }
 };
+$db->exec("CREATE TEMP TABLE masto_lists(id int,owner_user_id int,list_kind text,bsky_moderation_action text);
+    CREATE TEMP TABLE masto_list_accounts(list_id int,actor_id text);
+    INSERT INTO masto_lists VALUES(1,1,'moderation','block'),(2,2,'moderation','mute');
+    INSERT INTO masto_list_accounts VALUES(2,'nostr:{$k('a')}')");
 $notes = ap_nostr_trend_tag_notes(1, $now - 7 * 86400, 3000, $db);
 $byKey = [];
 foreach ($notes as $n) {
@@ -63,6 +67,14 @@ $check(!isset($byKey[$k('f')]), 'downranked key left out');
 $check(!isset($byKey[$k('e')]), 'unfollowed key left out');
 $check(ap_nostr_trend_tag_notes(2, $now - 7 * 86400, 3000, $db) === [], 'Show in Home off means no Nostr in trends');
 $check(ap_nostr_trend_tag_notes(3, $now - 7 * 86400, 3000, $db) === [], 'no linked npub means no Nostr in trends');
+$db->exec("INSERT INTO masto_list_accounts VALUES(1,'nostr:{$k('a')}')");
+$check(array_column(ap_nostr_trend_tag_notes(1, $now - 604800, 3000, $db),'pubkey') === [$k('b')], 'viewer moderation list');
+$db->exec("ALTER TABLE pg_temp.masto_list_accounts RENAME TO missing_members;
+    CREATE TEMP TABLE masto_list_accounts(broken int)");
+$check(ap_nostr_trend_tag_notes(1, $now - 604800, 3000, $db) === [], 'unavailable policy suppresses tags');
+$check(!ap_nostr_dm_policy(1, $db)['ok'], 'unavailable policy closes DMs');
+$db->exec('DROP TABLE pg_temp.masto_list_accounts; ALTER TABLE pg_temp.missing_members RENAME TO masto_list_accounts');
+$check(ap_nostr_dm_policy(1, $db)['ok'], 'DM policy recovers');
 putenv('VAAK_NOSTR=0');
 $check(ap_nostr_trend_tag_notes(1, $now - 7 * 86400, 3000, $db) === [], 'VAAK_NOSTR=0 turns it off');
 putenv('VAAK_NOSTR');

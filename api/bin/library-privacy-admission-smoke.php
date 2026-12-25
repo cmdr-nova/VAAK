@@ -41,7 +41,7 @@ reference_load($api.'/ap-visibility.php',['ap_visibility_actor_hidden','ap_visib
 reference_load($api.'/ap-bsky.php',['ap_bsky_hide_did_set','ap_bsky_at_uri_from_any_url','ap_bsky_post_as_quote_preview','ap_bsky_media_items_from_embeds','ap_bsky_post_is_sensitive','ap_bsky_sensitive_label_vals','ap_bsky_post_label_vals','ap_bsky_compact_label_list']);
 reference_load($api.'/ap-bsky-urls.php',['ap_bsky_https_url_from_at_uri','ap_bsky_normalize_web_url']);
 reference_load($api.'/ap-rss.php',['ap_rss_parse_local_status_id','ap_rss_item_by_id','ap_rss_item_by_mirror_note_id']);
-reference_load($api.'/ap-admin.php',['admin_library_status_is_thin','admin_library_status_enrich','admin_library_bind_rss_sources','admin_library_status_not_deleted','admin_library_quote_policy_key','admin_library_status_allowed','admin_library_render_context_allowed','admin_library_quote_policy_key','admin_library_bsky_item_allowed','admin_render_library_status_card','admin_library_fragment_axum_fetch','admin_quote_opts_from_bsky','admin_quote_opts_from_status']);
+reference_load($api.'/ap-admin.php',['admin_library_status_is_thin','admin_library_status_enrich','admin_library_bind_rss_sources','admin_library_status_not_deleted','admin_library_quote_policy_key','admin_library_status_allowed','admin_library_render_context_allowed','admin_library_quote_policy_key','admin_library_bsky_item_allowed','admin_render_library_status_card','admin_quote_opts_from_bsky','admin_quote_opts_from_status']);
 $count=0;
 function check(bool $v,string $label): void { if (!$v) throw new RuntimeException($label); $GLOBALS['count']++; }
 function paint(array $st): array { $GLOBALS['painted']=[];admin_render_library_status_card($st,'bookmarks');return $GLOBALS['painted']; }
@@ -65,7 +65,9 @@ $db->exec('DELETE FROM fixture_words');check(count(paint($words))===1,'removed p
 $GLOBALS['rss_painted']=[];paint(['id'=>'rss:1','content'=>'owner snapshot']);check(count($GLOBALS['rss_painted'])===1 && $GLOBALS['rss_painted'][0]['owner_user_id']==201,'RSS resolves actual owner row');
 $GLOBALS['rss_painted']=[];check(paint(['id'=>'rss:2','content'=>'forged foreign snapshot'])===[] && $GLOBALS['rss_painted']===[],'foreign RSS cannot fallback shared snapshot');
 $db->exec('DELETE FROM rss_items WHERE id=1');$GLOBALS['rss_painted']=[];check(paint(['id'=>'rss:1','content'=>'stale deleted snapshot'])===[] && $GLOBALS['rss_painted']===[],'deleted RSS cannot fallback');
-check(admin_library_fragment_axum_fetch('favourites_fedi',201,'offset=0|limit=20')===null,'raw HTML transport refused');
+$adminSource = (string) file_get_contents($api . '/ap-admin.php');
+check(!str_contains($adminSource, '/shadow/library-fragment') && str_contains($adminSource, '/shadow/library-data?'),
+    'Library uses structured pages and never fetches raw HTML');
 $bsky=['post'=>['uri'=>'at://did:plc:allowed/app.bsky.feed.post/key','author'=>['did'=>'did:plc:allowed'],'record'=>['text'=>'allowed'],'labels'=>[['val'=>'porn']]]];
 check(admin_library_bsky_item_allowed($bsky,201),'sensitive labels preserve existing CW rather than hiding post');
 $db->exec("INSERT INTO bsky_hide_dids VALUES(201,'did:plc:hidden');");$nested=$bsky;$nested['post']['embed']['record']['record']=['author'=>['did'=>'did:plc:hidden'],'value'=>['text'=>'quoted']];check(!admin_library_bsky_item_allowed($nested,201),'current DB native nested quote DID hidden');

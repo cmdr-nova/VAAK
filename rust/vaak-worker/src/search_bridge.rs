@@ -69,6 +69,10 @@ async fn paint_with_warm(db:&tokio_postgres::Client,batch:Batch,deps:&crate::dir
     let actor:String=identity.try_get(0)?;let key:String=identity.try_get(1)?;
     let source_counts=SourceCounts{accounts:batch.accounts.len(),hashtags:batch.hashtags.len(),statuses:batch.statuses.len()};
     let states=batch.bsky_bookmarks.into_iter().map(|value|(value.uri,value.did,value.bookmarked)).collect();
+    // A People descriptor must never enable partial recovery for status previews.
+    if !batch.statuses.is_empty() && batch.component_collector.as_ref().is_some_and(|d|d.section=="accounts"){
+        anyhow::bail!("Search account section cannot include statuses")
+    }
     let component_grant=if let Some(descriptor)=batch.component_collector.filter(|_|!batch.accounts.is_empty()||!batch.hashtags.is_empty()) {Some(std::sync::Arc::new(crate::search_components::admission::ComponentsGrant::load(db,batch.owner_id,actor.clone(),key.clone(),&batch.accounts,&batch.hashtags,descriptor).await?))}else{None};
     let session=crate::search_context::SearchSession::from_php_session(batch.owner_id,batch.csrf,batch.bsky_enabled)?.with_bridge_identity(actor,key).with_components(component_grant.clone()).with_native_bookmarks(db,states).await?.with_collector(db,batch.collector,&batch.statuses).await?.with_warm_context(warm);
     #[cfg(test)] let session=session.with_fixture_clock(deps.render_clock);
@@ -76,7 +80,7 @@ async fn paint_with_warm(db:&tokio_postgres::Client,batch:Batch,deps:&crate::dir
     // rechecks the current owner when no status card is present.
     #[cfg(test)] crate::search_context::selection::final_facts::boundary_fixture::at(db,"after_component_expected_before_account_paint").await?;
     let components=crate::search_components::ComponentContext::load(db,Some(batch.owner_id),&batch.accounts).await?;
-    let accounts=batch.accounts.iter().map(|account|components.resolve_account(account).map(|token|crate::search_render::render_account(&token))).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut accounts=batch.accounts.iter().map(|account|components.resolve_account(account).map(|token|crate::search_render::render_account(&token))).collect::<anyhow::Result<Vec<_>>>()?;
     let hashtags=batch.hashtags.iter().map(|tag|components.resolve_tag(tag).map(|token|crate::search_render::render_tag(&token))).collect::<anyhow::Result<Vec<_>>>()?;
     #[cfg(test)] crate::search_context::selection::final_facts::boundary_fixture::at(db,"after_account_paint_before_status_admission").await?;
     let (mut admitted,remaining)=crate::search_context::admit_for_render_with_preview(db,&session,batch.statuses,batch.status_preview_budget,deps.dns).await?;
@@ -86,7 +90,7 @@ async fn paint_with_warm(db:&tokio_postgres::Client,batch:Batch,deps:&crate::dir
     let statuses=admitted.iter().map(|token|crate::library::card::render_search_admitted(token).map(|html|StatusCard{source_index:token.source_index(),html})).collect::<anyhow::Result<Vec<_>>>()?;
     // The session binds the original bridge identity into context final checks;
     // painting and serialization after its fresh complete window contain no await.
-    if let Some(grant)=&component_grant{grant.require_painted_accounts(&accounts)?;}
+    if let Some(grant)=&component_grant{grant.finish_accounts(&mut accounts)?;}
     Ok(Reply{protocol_version:1,status_preview_state:crate::direct_preview::PreviewState::from_remaining(batch.status_preview_budget,remaining,source_counts.statuses)?,ok:true,source_counts,accounts,hashtags,statuses})
 }
 

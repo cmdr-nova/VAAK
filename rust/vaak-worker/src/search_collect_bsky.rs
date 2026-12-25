@@ -324,6 +324,10 @@ impl<'a> BskyBuilder<'a>{
             "account":{"id":did,"url":actor_profile_url(&name),"username":name,"acct":name,"display_name":display,"avatar":avatar,"avatar_static":avatar,"uri":actor_profile_url(&did)},
             "reblogs_count":crate::library::card::integer(&post,"repostCount"),"favourites_count":crate::library::card::integer(&post,"likeCount"),"replies_count":crate::library::card::integer(&post,"replyCount"),
             "media_attachments":media,"reblog":null,"quote":null,"source":"bluesky","author_did":did,"trend_actors":[did],"bsky_post":post,"bsky_cid":scalar(&post,"cid")?,
+            // Claude: the renderer refreshes these local flags before checking
+            // the exact cached row. Missing keys used to reject even an untouched
+            // post. A real change still invalidates the batch and falls back.
+            "favourited":false,"bookmarked":false,"reblogged":false,
             "sensitive":false,"spoiler_text":"","in_reply_to_id":null,"in_reply_to_account_id":null});
         if let Some(parent)=post["record"].get("reply").and_then(|r|r.get("parent")).filter(|p|p.is_object()){
             let parent_uri=trim(&scalar(parent,"uri")?).to_owned();

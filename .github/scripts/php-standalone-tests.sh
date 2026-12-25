@@ -294,6 +294,9 @@ for test in "${php_tests[@]}"; do
   "$runner" "$test"
 done
 
+echo "==> api/bin/search-native-callers-capture.php --check-only"
+LIBRARY_FIXTURE_SOCKET='' VAAK_SEARCH_NATIVE_RENDER=0 "$runner" api/bin/search-native-callers-capture.php --check-only
+
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 is not on PATH" >&2
   exit 127
@@ -332,4 +335,4 @@ done
 echo "==> api/bin/notif-badge-poll-regression.js --without-abort-controller"
 node api/bin/notif-badge-poll-regression.js --without-abort-controller
 
-echo "standalone tests: $((${#php_tests[@]} + ${#other_tests[@]} + ${#node_tests[@]} + 1)) passed"
+echo "standalone tests: $((${#php_tests[@]} + ${#other_tests[@]} + ${#node_tests[@]} + 2)) passed"

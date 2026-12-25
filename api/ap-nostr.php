@@ -268,6 +268,42 @@ function ap_nostr_link_for_user(int $userId, ?PDO $db = null): ?array
     }
 }
 
+// Claude: match nostr/moderation.rs in a single snapshot. Let failures
+// propagate so pending notifications remain retryable and reads fail closed.
+function ap_nostr_hidden_keys(PDO $db, int $owner): array
+{
+    if ($owner < 1) throw new InvalidArgumentException('Missing Nostr viewer');
+    $st = $db->prepare("SELECT pubkey FROM nostr_mutes WHERE owner_user_id=? AND (on_nostr OR hidden_vaak)
+        UNION ALL SELECT pubkey FROM nostr_blocks
+        UNION ALL SELECT substr(trim(a.actor_id),7) FROM masto_lists l JOIN masto_list_accounts a ON a.list_id=l.id
+        WHERE l.owner_user_id=? AND l.list_kind='moderation' AND l.bsky_moderation_action IN ('mute','block')
+            AND trim(a.actor_id) LIKE 'nostr:%'");
+    if (!$st || !$st->execute([$owner,$owner])) throw new RuntimeException('Nostr moderation unavailable');
+    $hidden = [];
+    foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $pubkey) {
+        if (!is_string($pubkey)) throw new RuntimeException('Invalid Nostr moderation key');
+        $hidden[strtolower(rtrim(trim($pubkey), '/'))] = true;
+    }
+    return $hidden;
+}
+
+// Only the authenticated chat screen requests this. No ciphertext, recipient
+// or private key needs to pass through PHP, the public relay or the worker.
+function ap_nostr_dm_policy(int $owner, ?PDO $db = null): array
+{
+    if ($owner < 1 || getenv('VAAK_NOSTR') === '0') return ['ok'=>false];
+    $db ??= ap_db();
+    $key = (string)(ap_nostr_link_for_user($owner,$db)['pubkey'] ?? '');
+    if (!preg_match('/^[a-f0-9]{64}$/D', $key)) return ['ok'=>false];
+    try {
+        $hidden = array_map(static fn($pk) => hash('sha256', (string)$pk), array_keys(ap_nostr_hidden_keys($db, $owner)));
+    } catch (Throwable $e) {
+        return ['ok'=>false];
+    }
+    return ['ok'=>true, 'key'=>$key, 'hidden'=>$hidden];
+}
+
+
 /**
  * Save, replace, or (empty input) remove a user's linked npub. Replacing or
  * removing drops that user's stored follow list; the sync then deletes notes
@@ -1134,17 +1170,7 @@ function ap_nostr_trend_tag_notes(int $ownerUserId, int $sinceTs, int $limit = 3
         if ($show === false || !filter_var($show, FILTER_VALIDATE_BOOLEAN)) {
             return [];
         }
-        $hidden = [];
-        if (ap_nostr_moderation_ready($db)) {
-            $st = $db->prepare('SELECT pubkey FROM nostr_mutes WHERE owner_user_id = ? AND (on_nostr OR hidden_vaak) UNION SELECT pubkey FROM nostr_blocks');
-            $st->execute([$ownerUserId]);
-            foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $pk) {
-                $hidden[strtolower((string) $pk)] = true;
-            }
-        }
-        if (function_exists('ap_lists_moderation_nostr_keys')) {
-            $hidden += ap_lists_moderation_nostr_keys($ownerUserId);
-        }
+        $hidden = ap_nostr_hidden_keys($db, $ownerUserId);
         $st = $db->prepare("SELECT actor_id FROM ap_deprioritized_actors WHERE owner_user_id = ? AND actor_id LIKE 'nostr:%'");
         $st->execute([$ownerUserId]);
         foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $actor) {

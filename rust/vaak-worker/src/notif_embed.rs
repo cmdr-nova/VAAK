@@ -1,16 +1,11 @@
-//! Mentions nested-card HTML fragments (`vaak:notif-embed:v2:*`).
-//!
-//! 0.6.89–0.6.90: Redis read + PHP lean paint.
-//! 0.6.91: on miss, resolve status JSON from the owner's Mentions Redis
-//! envelopes and paint a lean nest card in Rust (no poll/ask/link-preview).
+//! Mentions nested cards. The shared cache holds notification JSON.
+//! Render HTML only after the caller verifies the current viewer policy.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-
-pub const EMBED_TTL_SECS: u64 = 180;
 
 pub fn frag_key(
     owner_id: i64,
@@ -70,11 +65,10 @@ pub async fn find_status_in_notif_envelopes(
         let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        let items = payload
-            .get("items")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        // Borrow the page and clone only the matching status.
+        let Some(items) = payload.get("items").and_then(Value::as_array) else {
+            continue;
+        };
         for item in items {
             let Some(st) = item.get("status") else {
                 continue;
@@ -4871,42 +4865,6 @@ fn urlencoding_encode(s: &str) -> String {
         }
     }
     out
-}
-
-pub async fn set_embed_html(
-    redis: &mut redis::aio::MultiplexedConnection,
-    key: &str,
-    html: &str,
-) -> Result<()> {
-    let _: () = redis::cmd("SET")
-        .arg(key)
-        .arg(html)
-        .arg("EX")
-        .arg(EMBED_TTL_SECS)
-        .query_async(redis)
-        .await?;
-    Ok(())
-}
-
-/// One round trip for the fragments of a page that was actually returned.
-pub async fn set_embed_html_many(
-    redis: &mut redis::aio::MultiplexedConnection,
-    entries: &[(String, String)],
-) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let mut pipe = redis::pipe();
-    for (key, html) in entries {
-        pipe.cmd("SET")
-            .arg(key)
-            .arg(html)
-            .arg("EX")
-            .arg(EMBED_TTL_SECS)
-            .ignore();
-    }
-    let _: () = pipe.query_async(redis).await?;
-    Ok(())
 }
 
 #[cfg(test)]

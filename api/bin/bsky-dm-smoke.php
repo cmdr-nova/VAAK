@@ -394,6 +394,16 @@ $GLOBALS['vaak_blocked_refs'] = [];
 $bdmFresh();
 bdm_check(str_contains((string) file_get_contents($root . '/api/ap-admin.php'), '&& !ap_bsky_chat_peer_blocked('), 'the profile menu hides DM on Bluesky for blocked accounts');
 
+ap_bsky_chat_upsert_convo(1,$convoNew,$me);
+foreach (['deactivated.invalid'=>'Account deactivated','suspended.invalid'=>'Account suspended','deleted.invalid'=>'Account deleted'] as $handle=>$label) {
+    $db->prepare("UPDATE bsky_chat_convos SET peer_handle=? WHERE convo_id='c-new'")->execute([$handle]);
+    $row=ap_bsky_chat_convo(1,'c-new');
+    $before=bdm_calls('chat.bsky.convo.sendMessage');
+    bdm_check(is_array($row) && str_contains(admin_bsky_dm_conversation_row($row,'',$me)['html'],$label),'status shown '.$handle);
+    bdm_check(!ap_bsky_chat_send(1,'c-new','','blocked')['ok'] && bdm_calls('chat.bsky.convo.sendMessage')===$before,'read-only '.$handle);
+}
+bdm_check(ap_bsky_chat_peer_status(['peer_handle'=>'handle.invalid'])==='' &&
+    ap_bsky_chat_peer_status(['peer_chat_disabled'=>1])==='Messages disabled','chat preferences and handle errors are not suspension');
 // ---- a different Bluesky account starts over ----
 $GLOBALS['ap_bsky_chat_now'] += 700;
 $GLOBALS['sessions'][1]['did'] = 'did:plc:other';

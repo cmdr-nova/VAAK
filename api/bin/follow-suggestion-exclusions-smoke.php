@@ -9,6 +9,7 @@
 declare(strict_types=1);
 
 require __DIR__ . '/migration-reference-functions.php';
+require_once dirname(__DIR__) . '/ap-nostr.php';
 reference_load(__DIR__ . '/../ap-masto-entities.php', [
     'ap_masto_suggestion_identity_keys',
     'ap_masto_suggestion_keys_hit',
@@ -37,7 +38,7 @@ $db->exec("CREATE TABLE bsky_actor_profiles (actor_ref TEXT, did TEXT, profile_j
 $db->exec("CREATE TABLE bsky_posts (author_did TEXT, author_handle TEXT)");
 $db->exec("CREATE TABLE nostr_follows (owner_user_id INTEGER, pubkey TEXT)");
 $db->exec("CREATE TABLE nostr_links (owner_user_id INTEGER, pubkey TEXT)");
-$db->exec("CREATE TABLE nostr_mutes (owner_user_id INTEGER, pubkey TEXT)");
+$db->exec("CREATE TABLE nostr_mutes (owner_user_id INTEGER, pubkey TEXT,on_nostr INTEGER,hidden_vaak INTEGER); CREATE TABLE masto_lists(id int,owner_user_id int,list_kind text,bsky_moderation_action text); CREATE TABLE masto_list_accounts(list_id int,actor_id text)");
 $db->exec("CREATE TABLE nostr_blocks (pubkey TEXT)");
 $db->exec("CREATE TABLE remote_actors (actor_id TEXT, summary TEXT, profile_json TEXT)");
 
@@ -62,7 +63,7 @@ $db->exec("INSERT INTO bsky_actor_viewers VALUES (1, 'did:plc:notfollowed', '')"
 $db->exec("INSERT INTO bsky_sessions VALUES (1, 'did:plc:me', 'valerie.bsky.mkultra.monster')");
 $db->exec("INSERT INTO nostr_follows VALUES (1, '$nostrFollowed')");
 $db->exec("INSERT INTO nostr_links VALUES (1, '$nostrSelf')");
-$db->exec("INSERT INTO nostr_mutes VALUES (1, '$nostrMuted')");
+$db->exec("INSERT INTO nostr_mutes VALUES (1, '$nostrMuted',1,0)");
 
 // Same person on both networks, unbridged: a followed fediverse account's
 // profile field names its Bluesky account, and a followed Bluesky account's
@@ -179,6 +180,8 @@ check(!$skipped('https://bsky.app/profile/stranger.bsky.social'), 'Bluesky stran
 $empty = new PDO('sqlite::memory:');
 $empty->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 $bare = ap_masto_suggestion_exclusions($empty, 1, $me, $following);
+check(ap_masto_suggestion_keys_hit($bare['hidden'], 'https://mostr.pub/users/' . $nostrOther), 'missing policy excludes bridged keys');
+check(!ap_masto_suggestion_keys_hit($bare['hidden'], 'https://example.test/users/local'), 'missing Nostr policy leaves unrelated users');
 check(ap_masto_suggestion_keys_hit($bare['exclude'], 'https://mastodon.example/@Alice'), 'works without side tables');
 
 // Key shapes.

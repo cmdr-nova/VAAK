@@ -25,6 +25,18 @@
           const life = typeof AbortController === 'function' ? new AbortController() : null;
           const on = life ? { signal: life.signal } : undefined;
           let alive = true;
+          const nostrInbox = workspace.querySelector('button[data-nostr-inbox]');
+          if (nostrInbox) nostrInbox.addEventListener('click', async function () {
+            if (!alive || nostrInbox.disabled) return;
+            nostrInbox.disabled = true;
+            try {
+              const url = nostrInbox.dataset.nostrInbox;
+              if (!/^\/api\/assets\/nostr-dm\.js(?:\?v=[a-f0-9]+)?$/.test(url)) throw Error();
+              const inbox = await import(url);
+              if (alive && workspace.isConnected) inbox.showInbox(nostrInbox, life?.signal);
+            } catch { toast('Could not open Nostr messages.', true); }
+            finally { nostrInbox.disabled = false; }
+          }, on);
           window.vaakDmTeardown = function () {
             alive = false;
             if (life) life.abort();
@@ -277,6 +289,7 @@
               .then(function (res) { return res.ok ? res.json() : null; })
               .then(function (data) {
                 if (!data || !data.ok) return;
+                showPeerStatus(data.peer_status);
                 const next = parseInt(data.last_id, 10) || 0;
                 if (next > lastId) lastId = next;
                 if (typeof data.last_rev === 'string' && data.last_rev > lastRev) lastRev = data.last_rev;
@@ -296,6 +309,26 @@
             return fetching;
           }
           let listTimer = 0;
+          function showPeerStatus(label) {
+            if (!alive || !label) return;
+            workspace.classList.add('dm-read-only');
+            // A status can arrive after the pane opened. Keep the draft
+            // in memory, but remove send controls while read-only.
+            const reply = workspace.querySelector('form.dm-reply-form');
+            if (reply && label) {
+              reply.hidden = true;
+              reply.querySelectorAll('button,textarea,input').forEach(el => { el.disabled = true; });
+              let notice = workspace.querySelector('[data-dm-readonly]');
+              if (!notice) {
+                notice = document.createElement('div');
+                notice.className = 'empty';
+                notice.dataset.dmReadonly = '1';
+                notice.setAttribute('role','status');
+                reply.before(notice);
+              }
+              notice.textContent = label + '. This conversation is read-only.';
+            }
+          }
           function refreshList() {
             const list = document.getElementById('dm-conversation-list');
             if (!list) return;
@@ -309,6 +342,7 @@
                   const reqWas = list.querySelector('details.dm-requests');
                   const reqOpen = reqWas ? reqWas.open : null;
                   list.innerHTML = data.html;
+                  showPeerStatus(data.peer_status);
                   const reqNow = list.querySelector('details.dm-requests');
                   if (reqNow && reqOpen !== null) reqNow.open = reqOpen || reqNow.open;
                   applyFilter();

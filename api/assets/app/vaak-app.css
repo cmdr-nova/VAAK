@@ -3959,3 +3959,38 @@
 .tag-fold__summary::before { content: "#"; font-weight: 700; color: var(--primary); }
 .tag-fold[open] .tag-fold__summary { margin-bottom: .35rem; }
 .tag-fold__tags, .tag-fold__tags p { margin: 0; }
+
+/* Nostr is opened explicitly inside Messages, outside public post forms. */
+dialog.nostr-dm {
+  width: min(46rem, 94vw); max-height: 90dvh; padding: 1rem; box-sizing: border-box;
+  margin: auto; background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow); overflow: auto; overscroll-behavior: contain;
+}
+.nostr-dm::backdrop { background: rgb(0 0 0 / .64); }
+.nostr-dm header, .nostr-dm .nd-actions { display: flex; gap: .6rem; align-items: center; }
+.nostr-dm header { justify-content: space-between; font-size: 1.1rem; }
+.nostr-dm p { margin: .8rem 0; font-size: .9rem; }
+.nostr-dm .nd-body:not([hidden]) { display: grid; grid-template-columns: 11rem minmax(0,1fr); gap: 1rem; }
+.nostr-dm nav { display: flex; flex-direction: column; overflow: auto; max-height: 50dvh; gap: .25rem; }
+.nostr-dm nav button {
+  font: .8rem monospace; white-space: nowrap; border: 0; border-radius: .6rem; cursor: pointer;
+  padding: .72rem .36rem; color: var(--text); background: var(--panel-2);
+}
+.nostr-dm nav button[aria-current], .nostr-dm nav button:hover { color: var(--primary); background: var(--primary-dim); }
+.nostr-dm input, .nostr-dm textarea {
+  display: block; box-sizing: border-box; width: 100%; padding: .65rem; margin: .35rem 0 .65rem;
+  color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: .6rem;
+}
+.nostr-dm .nd-thread { overflow: auto; max-height: 32dvh; overscroll-behavior: contain; }
+.nostr-dm article { max-width: 85%; width: fit-content; overflow-wrap: anywhere; white-space: pre-wrap;
+  background: var(--panel-2); padding: .7rem; border-radius: .8rem; margin-bottom: .5rem; }
+.nostr-dm article.nd-mine { margin-left: auto; background: var(--primary-dim); }
+.nostr-dm small { display: block; font-size: .72rem; color: var(--muted); margin-bottom: .2rem; }
+@media (max-width: 620px) {
+  .nostr-dm .nd-body:not([hidden]) { grid-template-columns: minmax(0,1fr); gap: .4rem; }
+  .nostr-dm nav { flex-direction: row; }
+  .nostr-dm input, .nostr-dm textarea { font-size: 16px; }
+}
+
+.dm-read-only .dm-reply-form, .dm-read-only .dm-react-btn { display:none; }
+.dm-read-only .dm-reactions { pointer-events:none; }

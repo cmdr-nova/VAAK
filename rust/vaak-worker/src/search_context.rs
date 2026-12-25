@@ -170,13 +170,12 @@ pub(crate) async fn selected_current_mask(db:&Client,owner:i64,actor:&str,key:&s
 
 /// Fresh actor policy for actual account collector rows. Account discovery does
 /// not apply the status/tag indexing predicate or word-mute predicate in PHP.
-pub(crate) async fn require_component_accounts(db:&Client,owner:i64,actor:&str,key:&str,accounts:&[Value],source_refs:&[Vec<String>])->Result<()> {
+pub(crate) async fn component_account_visibility(db:&Client,owner:i64,actor:&str,key:&str,accounts:&[Value],source_refs:&[Vec<String>])->Result<Vec<bool>> {
  if accounts.len()!=source_refs.len(){bail!("Search account policy source count differs")}
- let mut identity=SearchIdentity{refs:crate::hidden::actor_aliases(actor).iter().map(|v|v.to_ascii_lowercase()).collect()};
- for value in [format!("acct:{}",key.to_ascii_lowercase()),format!("acct:{}@mkultra.monster",key.to_ascii_lowercase()),format!("acct:{}@vaak.monster",key.to_ascii_lowercase())]{identity.refs.insert(value);}
- let mut hidden=crate::hidden::load_search_hidden_sets(db,owner).await?;hidden.muted_phrases.clear();
- if accounts.iter().zip(source_refs).any(|(account,sources)|account_hidden_with_sources(account,&identity,&hidden,sources)){bail!("Search account policy changed")}
- Ok(())
+ let policy=SearchAccountPolicy::load(db,owner,actor,key).await?;
+ Ok(accounts.iter().zip(source_refs).map(|(account,sources)|
+     !account_hidden_with_sources(account,&policy.identity,&policy.hidden,sources)
+ ).collect())
 }
 
 /// ap_search_account_hidden for the native account collector, with the same
@@ -188,6 +187,9 @@ impl SearchAccountPolicy {
   for value in [format!("acct:{}",key.to_ascii_lowercase()),format!("acct:{}@mkultra.monster",key.to_ascii_lowercase()),format!("acct:{}@vaak.monster",key.to_ascii_lowercase())]{identity.refs.insert(value);}
   let mut hidden=crate::hidden::load_search_hidden_sets(db,owner).await?;hidden.muted_phrases.clear();
   Ok(Self{identity,hidden})
+ }
+ pub(crate) fn hidden_provider(&self,account:&Value,provider:&str)->bool{
+  account_hidden_with_sources(account,&self.identity,&self.hidden,&[provider.to_owned()])
  }
  pub(crate) fn hidden(&self,account:&Value)->bool{account_hidden(account,&self.identity,&self.hidden)}
 }

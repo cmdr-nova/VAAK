@@ -6260,20 +6260,6 @@ function admin_library_fetched_page(array $keys, int $offset, int $limit): array
 }
 
 /**
- * Same window as the Library SQL: skip offset rows, read one extra, then
- * keep limit. Callers pass keys already ordered by time descending, then
- * reference descending.
- *
- * @param list<mixed> $keys
- * @return array{keys:list<mixed>,next_offset:int,has_more:bool,offset:int,limit:int}
- */
-function admin_library_source_page(array $keys, int $offset, int $limit): array
-{
-    [$offset, $limit] = admin_library_page_bounds($offset, $limit);
-    return admin_library_fetched_page(array_slice(array_values($keys), $offset, $limit + 1), $offset, $limit);
-}
-
-/**
  * The full Favourites page still asks whether hydration passed 20 before
  * Bluesky rows are removed. Soft-nav and AJAX ask that question after the
  * filter, using the clamped page size.
@@ -6359,12 +6345,6 @@ if (isset($_GET['ajax']) && (string) $_GET['ajax'] === 'favourites_fedi') {
     if ($frag['source'] === 'axum-data') header('X-VAAK-Fragment: axum-data');
     echo $frag['html'];
     exit;
-}
-
-/** Legacy raw HTML has no policy manifest and must never revive revoked access. */
-function admin_library_fragment_axum_fetch(string $kind, int $ownerUserId, string $suffix): ?array
-{
-    return null;
 }
 
 /** Structured read-only Favourites projection; PHP still hydrates/cards/writes. */
@@ -7532,7 +7512,7 @@ if (isset($_GET['partial'], $_GET['shell'])
 
 // DM screen: new rows for the open thread (polled only while that screen is
 // open and visible), the conversation rail, and the "New message" picker.
-if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_list', 'dm_people', 'bsky_dm_thread'], true)) {
+if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_list', 'dm_people', 'dm_nostr', 'bsky_dm_thread'], true)) {
     $dmAjax = (string) $_GET['ajax'];
     $dmMarkRead = ($dmAjax === 'dm_thread' || $dmAjax === 'bsky_dm_thread') && (string) ($_GET['read'] ?? '') === '1';
     // Read-only for the session: release its lock so polls never queue
@@ -7553,7 +7533,9 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_l
     try {
         $dmOwnerAjax = admin_owner_user_id();
         $dmBskyOn = ap_bsky_chat_ready_for($dmOwnerAjax);
-        if ($dmAjax === 'dm_people') {
+        if ($dmAjax === 'dm_nostr') {
+            $dmOut = ap_nostr_dm_policy($dmOwnerAjax);
+        } elseif ($dmAjax === 'dm_people') {
             $dmPeople = admin_dm_people_search((string) ($_GET['q'] ?? ''), 8);
             if ($dmBskyOn) {
                 foreach (ap_bsky_chat_people_search($dmOwnerAjax, (string) ($_GET['q'] ?? ''), 4) as $dmBskyPerson) {
@@ -7578,12 +7560,22 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_l
                 $dmBskyRows = ap_bsky_chat_conversations($dmOwnerAjax, 60);
                 $dmBskyUnread = ap_bsky_chat_unread_count($dmOwnerAjax);
             }
+            ap_bsky_chat_load_statuses($dmBskyRows);
+            $dmFediRows = ap_dm_conversations(60);
+            $peerStatuses = ap_dm_peer_statuses(array_column($dmFediRows,'peer_actor_id'));
+            $dmOut['peer_status'] = $peerStatuses[$dmActive] ?? '';
+            foreach ($dmBskyRows as $chatRow) {
+                if ($dmActiveBsky !== '' && $chatRow['convo_id'] === $dmActiveBsky) {
+                    $dmOut['peer_status'] = ap_bsky_chat_peer_status($chatRow);
+                }
+            }
             $dmOut['html'] = admin_dm_conversation_list_html(
-                ap_dm_conversations(60),
+                $dmFediRows,
                 $dmActive,
                 $dmBskyRows,
                 $dmActiveBsky,
-                $dmBskyOn ? ap_bsky_chat_own_did($dmOwnerAjax) : ''
+                $dmBskyOn ? ap_bsky_chat_own_did($dmOwnerAjax) : '',
+                $peerStatuses
             );
             $dmOut['unread'] = ap_dm_unread_count() + $dmBskyUnread;
         } elseif ($dmAjax === 'bsky_dm_thread') {
@@ -7596,6 +7588,8 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_l
             } else {
                 ap_bsky_chat_sync($dmOwnerAjax);
                 $dmConvoRow = ap_bsky_chat_convo($dmOwnerAjax, $dmConvoAjax) ?? $dmConvoRow;
+                ap_bsky_chat_load_statuses([$dmConvoRow], (string)$dmConvoRow['peer_did']);
+                $dmOut['peer_status'] = ap_bsky_chat_peer_status($dmConvoRow);
                 $dmRows = ap_bsky_chat_messages($dmOwnerAjax, $dmConvoAjax, 50, $dmAfterRev);
                 $dmOwnDidAjax = ap_bsky_chat_own_did($dmOwnerAjax);
                 $dmReactAjax = ap_bsky_chat_reactions($dmOwnerAjax, $dmConvoAjax, $dmOwnDidAjax);
@@ -7619,6 +7613,7 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_l
                 $dmOut = ['ok' => false, 'error' => 'Missing conversation'];
             } else {
                 $dmRows = ap_dm_thread_after($dmPeerAjax, $dmAfter, 50);
+                $dmOut['peer_status'] = ap_dm_peer_statuses([$dmPeerAjax])[$dmPeerAjax] ?? '';
                 $dmLastId = $dmAfter;
                 foreach ($dmRows as $dmRow) {
                     $dmLastId = max($dmLastId, (int) ($dmRow['id'] ?? 0));
@@ -8171,23 +8166,6 @@ function admin_trends_network_available(): bool
     } catch (Throwable $e) {
         return $memo = false;
     }
-}
-
-/** Nostr keys this viewer muted or hid, plus keys an admin blocked. */
-function admin_trend_nostr_hidden_keys(int $viewerId): array
-{
-    $keys = [];
-    try {
-        $db = ap_db();
-        $q = $db->query("SELECT to_regclass('public.nostr_mutes') IS NOT NULL AND to_regclass('public.nostr_blocks') IS NOT NULL");
-        if (!$q || !$q->fetchColumn()) return [];
-        $st = $db->prepare('SELECT pubkey FROM nostr_mutes WHERE owner_user_id = ? AND (on_nostr OR hidden_vaak) UNION SELECT pubkey FROM nostr_blocks');
-        $st->execute([$viewerId]);
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $pk) $keys[strtolower((string) $pk)] = true;
-    } catch (Throwable $e) {
-        error_log('[ap-admin] trends nostr hidden keys: ' . $e->getMessage());
-    }
-    return $keys;
 }
 
 function admin_trends_network_data_gen(): string
@@ -15415,28 +15393,6 @@ function admin_search_viewer_username(): string
     return $name === '__guest__' ? '' : $name;
 }
 
-function admin_search_count_label(int $n, bool $more, string $one, string $many): string
-{
-    $word = ($n === 1 && !$more) ? $one : $many;
-    return (string) $n . ($more ? '+' : '') . ' ' . $word;
-}
-
-/**
- * @param array{accounts?:bool,hashtags?:bool,statuses?:bool} $more
- * @param array{accounts?:list<mixed>,hashtags?:list<mixed>,statuses?:list<mixed>} $sresults
- */
-function admin_search_render_summary(string $sq, array $sresults, array $more): void
-{
-    $acctN = count(is_array($sresults['accounts'] ?? null) ? $sresults['accounts'] : []);
-    $tagN = count(is_array($sresults['hashtags'] ?? null) ? $sresults['hashtags'] : []);
-    $stN = count(is_array($sresults['statuses'] ?? null) ? $sresults['statuses'] : []);
-    echo '<div class="meta search-results-meta" style="margin-bottom:.75rem">Results for <b>' . h($sq) . '</b> — '
-        . admin_search_count_label($acctN, !empty($more['accounts']), 'account', 'accounts') . ' · '
-        . admin_search_count_label($tagN, !empty($more['hashtags']), 'tag', 'tags') . ' · '
-        . admin_search_count_label($stN, !empty($more['statuses']), 'post', 'posts')
-        . '</div>';
-}
-
 function admin_search_open_list(string $section, string $q, bool $resolve, int $nextOffset, int $limit, bool $hasMore): void
 {
     $section = preg_replace('/[^a-z]/', '', $section) ?: 'statuses';
@@ -16292,6 +16248,8 @@ function admin_search_account_results(string $q, bool $resolve, int $limit, int 
         );
         $st->execute([$needle, $needle, $scan]);
         foreach ($st->fetchAll() as $row) {
+            // The page and its lookahead are complete. Avoid further actor hydration.
+            if (count($out) >= $stop) break;
             $actorId = rtrim((string) ($row['actor_id'] ?? ''), '/');
             if ($actorId === '' || !function_exists('ap_masto_remote_account')) {
                 continue;
@@ -19282,7 +19240,7 @@ function admin_dm_composer_fields_html(): string
 }
 
 /** Compact conversation rail used by the full-page DM workspace. */
-function admin_dm_conversation_list_html(array $conversations, string $activePeer = '', array $bskyConversations = [], string $activeBsky = '', string $ownBskyDid = ''): string
+function admin_dm_conversation_list_html(array $conversations, string $activePeer = '', array $bskyConversations = [], string $activeBsky = '', string $ownBskyDid = '', array $peerStatuses = []): string
 {
     if ($conversations === [] && $bskyConversations === []) {
         return admin_mascot_empty('No direct messages yet.');
@@ -19337,6 +19295,9 @@ function admin_dm_conversation_list_html(array $conversations, string $activePee
         }
         $isRequest = ($conversation['gate'] ?? 'open') === 'request';
         $chips = '';
+        if (isset($peerStatuses[$peer])) {
+            $chips = '<span class="dm-net-chip dm-net-chip--warn">'.h($peerStatuses[$peer]).'</span> ';
+        }
         if ($isRequest) {
             $chips .= '<span class="dm-net-chip dm-net-chip--request">Request</span> ';
             if (function_exists('ap_dm_peer_asks_for_money') && ap_dm_peer_asks_for_money($peer)) {
@@ -19412,6 +19373,8 @@ function admin_bsky_dm_conversation_row(array $convo, string $activeConvo, strin
     $ts = $lastAt !== '' ? strtotime($lastAt) : false;
     $active = $convoId !== '' && $convoId === $activeConvo;
     $name = admin_bsky_dm_peer_name($convo);
+    $unavailable = ap_bsky_chat_peer_status($convo);
+    if ($unavailable !== '') $preview = $unavailable;
     $isRequest = (string) ($convo['status'] ?? '') === 'request';
     $html = '<a class="dm-conversation-row is-bsky' . ($active ? ' is-active' : '') . ($unread > 0 ? ' is-unread' : '') . '" href="?view=dms&amp;bsky=' . rawurlencode($convoId) . '"'
         . ' data-dm-peer="bsky:' . h($convoId) . '" data-dm-search="' . h(strtolower($name . ' @' . $handle . ' bluesky')) . '"'
@@ -19468,7 +19431,7 @@ function admin_bsky_dm_message_rows_html(array $rows, string $ownDid, array $con
             $html .= '<span class="dm-msg-av">' . admin_bsky_dm_avatar_html((string) ($convo['peer_avatar'] ?? ''), 'dm-msg-avatar') . '</span>';
         }
         $messageId = (string) ($m['message_id'] ?? '');
-        $canReact = (int) ($m['deleted'] ?? 0) !== 1 && $messageId !== '';
+        $canReact = ap_bsky_chat_peer_status($convo) === '' && (int) ($m['deleted'] ?? 0) !== 1 && $messageId !== '';
         $html .= '<div class="dm-msg-body"><div class="dm-bubble-row"><div class="dm-bubble ' . ($isOut ? 'dm-out' : 'dm-in') . '">' . $body . '</div>'
             . ($canReact ? '<button class="dm-react-btn" type="button" data-dm-react-open="' . h($messageId) . '" aria-label="React" title="React">☺</button>' : '')
             . '</div>'
@@ -30525,7 +30488,7 @@ function admin_mentions_html_axum_fetch(int $limit, ?string $maxId, array $types
 
 /**
  * Fetch Mentions nested-card HTML from Axum `/shadow/notif-embed` (0.6.90).
- * Key parity with Redis `vaak:notif-embed:v2:*`. Returns HTML on 200, null on miss/error.
+ * Returns HTML on success, an empty string on a miss, or null on error.
  *
  * Flag: VAAK_NOTIF_EMBED_AXUM (default on). Rollback: set 0.
  */
@@ -30609,11 +30572,10 @@ function admin_notif_embed_axum_fetch(
         ap_timing_record('notif.embed.axum_fetch', (float) $ms);
     }
     if ($code === 404) {
-        // Same Redis key as Axum — miss means empty; skip direct Redis.
         return '';
     }
     if ($code !== 200 || !is_string($body) || $body === '') {
-        return null; // connection/error → caller may try Redis
+        return null; // The caller can still render the supplied status.
     }
     return $body;
 }
@@ -30677,7 +30639,7 @@ function admin_notif_try_embed_status_card(?array $status, array $followingIds, 
     $fragKey = 'vaak:notif-embed:v2:' . hash('sha256', $fragLogical);
 
     static $fragMemo = [];
-    $track = static function (string $src) use ($fragKey): void {
+    $track = static function (string $src): void {
         $g = &$GLOBALS['admin_notif_embed_cache_stats'];
         if (!is_array($g)) {
             $g = ['hit_memo' => 0, 'hit_axum' => 0, 'hit_redis' => 0, 'miss' => 0];
@@ -30696,7 +30658,7 @@ function admin_notif_try_embed_status_card(?array $status, array $followingIds, 
         return false;
     }
 
-    // Prefer Axum fragment serve (0.6.90). '' = confirmed miss; null = try Redis.
+    // Prefer the Rust renderer when the supplied status is supported.
     // Bluesky notification cards need the complete hydrated PHP PostView renderer
     // until the native renderer matches its identity, controls and full markup.
     $axumHtml = (admin_notif_status_requires_php_bsky_render($status) || !admin_notif_embed_uses_axum())
@@ -30765,17 +30727,9 @@ function admin_notif_try_embed_status_card(?array $status, array $followingIds, 
         return false;
     }
 
+    // Claude: keep HTML request-local after the visibility checks above.
+    // Only notification JSON is shared with Rust through the page index.
     $fragMemo[$fragKey] = $html;
-    if (function_exists('ap_redis_client')) {
-        try {
-            $redis = ap_redis_client('cache');
-            if ($redis) {
-                $redis->setex($fragKey, 180, $html);
-            }
-        } catch (Throwable $e) {
-            // non-fatal
-        }
-    }
     echo $html;
     return true;
 }
@@ -32713,9 +32667,13 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
           $dmBskyOwnDid = $dmBskyOn ? ap_bsky_chat_own_did((int) $vaakOwnerId) : '';
           $dmBskyScopeOk = !$dmBskyOn || ap_bsky_chat_scope_ok((int) $vaakOwnerId);
           $dmBskyConversations = $dmBskyOn ? ap_bsky_chat_conversations((int) $vaakOwnerId, 60) : [];
+          ap_bsky_chat_load_statuses($dmBskyConvo ? [...$dmBskyConversations, $dmBskyConvo] : $dmBskyConversations,
+              (string)($dmBskyConvo['peer_did'] ?? ''));
           $dmComposeNew = $dmPeer === '' && $dmBskyConvoId === '' && (string) ($_GET['new'] ?? '') === '1';
           $dmToPrefill = $dmPeer === '' ? trim((string) ($_GET['to'] ?? '')) : '';
           $dmConversations = ap_dm_conversations(60);
+          $dmStatuses = ap_dm_peer_statuses([...array_column($dmConversations, 'peer_actor_id'), $dmPeer]);
+          $dmUnavailable = $dmPeerBlocked ? '' : ($dmStatuses[$dmPeer] ?? '');
           $dmUnread = ap_dm_unread_count() + ($dmBskyOn ? ap_bsky_chat_unread_count((int) $vaakOwnerId) : 0);
           $dmThreadOpen = $dmPeer !== '' || $dmBskyConvoId !== '';
         ?>
@@ -32725,6 +32683,12 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               <div class="dm-sidebar-title">Messages <span class="nav-badge dm-conversation-badge" id="dm-sidebar-unread"<?= $dmUnread > 0 ? '' : ' hidden' ?>><?= $dmUnread > 99 ? '99+' : (string) (int) $dmUnread ?></span></div>
               <a class="btn btn-primary dm-new-btn" href="?view=dms&amp;new=1">New message</a>
             </div>
+            <?php $dmNostrKey = getenv('VAAK_NOSTR') !== '0'
+                ? (string)(ap_nostr_link_for_user((int)$vaakOwnerId)['pubkey'] ?? '') : '';
+            if (preg_match('/^[a-f0-9]{64}$/D', $dmNostrKey)): ?>
+              <button type="button" class="btn btn-ghost" data-nostr-inbox="<?= h(admin_static_asset_url('nostr-dm.js')) ?>"
+                data-key="<?= h($dmNostrKey) ?>" aria-haspopup="dialog">Nostr inbox</button>
+            <?php endif; ?>
             <?php if ($dmBskyOn && !$dmBskyScopeOk): ?>
               <div class="dm-bsky-scope meta" id="dm-bsky-scope" role="note">Your Bluesky connection can’t read DMs. <a href="?view=atmosphere">Reconnect Bluesky</a> with your account password, or an app password with “Allow access to your direct messages” ticked.</div>
             <?php endif; ?>
@@ -32734,7 +32698,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               </div>
             <?php endif; ?>
             <div class="dm-conversation-list" id="dm-conversation-list">
-              <?= admin_dm_conversation_list_html($dmConversations, $dmPeer, $dmBskyConversations, $dmBskyConvoId, $dmBskyOwnDid) ?>
+              <?= admin_dm_conversation_list_html($dmConversations, $dmPeer, $dmBskyConversations, $dmBskyConvoId, $dmBskyOwnDid, $dmStatuses) ?>
             </div>
             <div class="meta dm-filter-empty" id="dm-filter-empty" hidden>No conversations match.</div>
           </aside>
@@ -32751,7 +32715,8 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                 ? admin_profile_app_href('https://bsky.app/profile/' . (string) $dmBskyConvo['peer_did'], 'dms')
                 : '?view=dms';
             $dmBskyHandle = (string) ($dmBskyConvo['peer_handle'] ?? '');
-            $dmBskyCanSend = (int) ($dmBskyConvo['peer_chat_disabled'] ?? 0) !== 1;
+            $dmBskyStatus = ap_bsky_chat_peer_status($dmBskyConvo);
+            $dmBskyCanSend = $dmBskyStatus === '';
           ?>
             <div class="dm-pane-header">
               <a class="btn btn-ghost dm-back" href="?view=dms" aria-label="All conversations">←</a>
@@ -32782,7 +32747,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                 </div>
               </details>
             </div>
-            <?php if ((string) ($dmBskyConvo['status'] ?? '') === 'request'): ?>
+            <?php if ($dmBskyCanSend && (string) ($dmBskyConvo['status'] ?? '') === 'request'): ?>
               <div class="dm-bsky-request" role="note">
                 <div><b><?= h(admin_bsky_dm_peer_name($dmBskyConvo)) ?></b> wants to message you on Bluesky. Accept to keep chatting, or decline to remove the request. Replying also accepts it.</div>
                 <div class="dm-bsky-request-actions">
@@ -32802,7 +32767,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               </div>
             <?php endif; ?>
             <div id="dm-thread" class="dm-thread" role="log" aria-label="Messages" data-dm-last-rev="<?= h(admin_bsky_dm_last_rev($dmBskyRows)) ?>">
-              <?php if (!$dmBskyRows): ?>
+              <?php if (!$dmBskyRows && $dmBskyCanSend): ?>
                 <div class="empty dm-thread-empty">No messages yet. Say hi below.</div>
               <?php endif; ?>
               <?= admin_bsky_dm_message_rows_html($dmBskyRows, $dmBskyOwnDid, $dmBskyConvo, ap_bsky_chat_reactions((int) $vaakOwnerId, $dmBskyConvoId, $dmBskyOwnDid)) ?>
@@ -32822,7 +32787,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               </div>
             </form>
             <?php else: ?>
-              <div class="empty" style="margin-top:1rem">This person isn’t accepting DMs on Bluesky right now.</div>
+              <div class="empty" role="status"><strong><?= h($dmBskyStatus) ?>.</strong> This conversation is read-only.</div>
             <?php endif; ?>
         <?php elseif ($dmPeer === ''): ?>
             <div class="dm-pane-header">
@@ -32884,7 +32849,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             <?php if ($dmPeerBlocked): ?>
               <div class="empty" style="margin-top:1rem">This conversation is unavailable because this account is blocked. Unblock the account before exchanging messages.</div>
             <?php endif; ?>
-            <?php if ($dmPeerGate !== 'open'):
+            <?php if ($dmUnavailable === '' && $dmPeerGate !== 'open'):
               $dmReqMoney = ap_dm_peer_asks_for_money($dmPeer);
             ?>
               <div class="dm-bsky-request dm-fedi-request" role="note">
@@ -32916,14 +32881,16 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               </div>
             <?php endif; ?>
             <div id="dm-thread" class="dm-thread" role="log" aria-label="Messages" data-dm-last-id="<?= (int) $dmLastId ?>">
-              <?php if (!$thread && !$dmPeerBlocked): ?>
+              <?php if (!$thread && !$dmPeerBlocked && $dmUnavailable === ''): ?>
                 <div class="empty dm-thread-empty">No messages yet. Say hi below.</div>
               <?php endif; ?>
               <?php $dmReplyContexts = $thread ? admin_dm_reply_contexts_html($thread, 'dms') : []; ?>
               <?= admin_dm_message_rows_html($thread, $dmReplyContexts) ?>
               <div id="dm-message-last" class="dm-thread-end" aria-hidden="true"></div>
             </div>
-            <?php if (!$dmPeerBlocked): ?>
+            <?php if ($dmUnavailable !== ''): ?>
+              <div class="empty" role="status"><strong><?= h($dmUnavailable) ?>.</strong> This conversation is read-only.</div>
+            <?php elseif (!$dmPeerBlocked): ?>
             <form class="composer dm-reply-form" method="post" action="?view=dms&amp;peer=<?= urlencode($dmPeer) ?>" enctype="multipart/form-data" data-dm-form="reply" data-ajax-submit="1">
               <input type="hidden" name="action" value="dm_reply">
               <input type="hidden" name="to" value="<?= h($dmPeer) ?>">

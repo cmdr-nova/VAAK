@@ -129,7 +129,6 @@ function ap_bsky_hide_did_set(int $ownerUserId): array
 reference_load($api . '/ap-db.php', [
     'ap_notification_bsky_ref_identity',
     'ap_notification_bsky_sender_refs',
-    'ap_notification_bsky_sender_did',
     'ap_notification_owner_bsky_hide_set',
     'ap_notifications_bsky_handle_did_map',
     'ap_notifications_drop_bsky_hidden_senders',
@@ -353,5 +352,30 @@ foreach ($pool as $row) {
     }
 }
 $check($marked === ['p-listblock', 'p-block', 'p-mute', 'p-listmute'], 'page fill marks every hide reason before the limit: ' . json_encode($marked));
+
+// Same sender pass as the badge and warm pages. Never cache failed policy.
+require_once $api . '/ap-nostr.php';
+$db->exec("CREATE TABLE nostr_mutes(owner_user_id INTEGER,pubkey TEXT,on_nostr INTEGER,hidden_vaak INTEGER);
+    CREATE TABLE nostr_blocks(pubkey TEXT);
+    CREATE TABLE masto_lists(id INTEGER,owner_user_id INTEGER,list_kind TEXT,bsky_moderation_action TEXT);
+    CREATE TABLE masto_list_accounts(list_id INTEGER,actor_id TEXT)");
+$pk = str_repeat('ab',32);
+$npub = ap_nostr_npub($pk);
+$mixed = [
+    ['id'=>'local','actor_id'=>'https://example.test/users/local'],
+    ['id'=>'follow','actor_id'=>'https://njump.me/'.$npub],
+    ['id'=>'raw','row'=>['actor_id'=>'https://njump.me/'.$npub]],
+    ['id'=>'warm','account'=>['uri'=>'nostr:'.$npub]],
+];
+$before = $db->prepares;
+$check(ap_notifications_drop_bsky_hidden_senders($mixed,7) === $mixed, 'empty Nostr policy permits senders');
+$check($db->prepares === $before + 1,'one policy query per mixed batch');
+$db->exec("INSERT INTO nostr_mutes VALUES(7,'$pk',1,0)");
+$check(ap_notifications_drop_bsky_hidden_senders($mixed,7) === [$mixed[0]], 'Nostr mute on raw and painted rows');
+$check(ap_notifications_drop_bsky_hidden_senders($mixed,8) === $mixed, 'Nostr owner isolation');
+$db->exec('ALTER TABLE nostr_blocks RENAME TO offline');
+$check(ap_notifications_drop_bsky_hidden_senders($mixed,8) === [$mixed[0]], 'failed read hides Nostr alone');
+$db->exec('ALTER TABLE offline RENAME TO nostr_blocks');
+$check(ap_notifications_drop_bsky_hidden_senders($mixed,8) === $mixed,'next read recovers');
 
 echo "notif-bsky-hide-list-smoke: ok\n";

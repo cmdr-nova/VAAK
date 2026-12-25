@@ -778,6 +778,55 @@ function ap_bsky_chat_resolve_recipient(int $ownerUserId, string $to): ?string
     return str_starts_with($did, 'did:') ? $did : null;
 }
 
+// One pipeline for the DM window. Jobs contain public identities only.
+// Never fetch synchronously or infer suspension from a timeout or a missing DID.
+function ap_bsky_chat_load_statuses(array $rows, string $openedDid = ''): void
+{
+    if (!function_exists('ap_redis_client')) return;
+    $keys = [];
+    foreach ($rows as $row) {
+        $did = (string)($row['peer_did'] ?? '');
+        if (str_starts_with($did,'did:') && strlen($did)<=512) {
+            $keys[$did] = 'vaak:dm-repo:v1:'.hash('sha256',$did);
+        }
+    }
+    if (!$keys) return;
+    try {
+        $redis = ap_redis_client('cache');
+        if (!$redis) return;
+        $values = $redis->mGet(array_values($keys));
+        foreach (array_keys($keys) as $i=>$did) {
+            $state = is_string($values[$i] ?? null) ? json_decode($values[$i],true) : null;
+            $GLOBALS['vaak_dm_repo'][$did] = ($state['did'] ?? null)===$did ? ($state['status'] ?? '') : '';
+        }
+        if (isset($keys[$openedDid]) && ap_redis_lock('dm-repo:'.hash('sha256',$openedDid),300)) {
+            ap_redis_queue_push('bsky_actor_warm', json_encode(['did'=>$openedDid,'source'=>'dm-repo-status'],JSON_THROW_ON_ERROR));
+        }
+    } catch (Throwable $e) {
+        // Explicit conversation restrictions still apply without Redis.
+    }
+}
+
+// A chat restriction alone says nothing about account suspension. Never
+// infer account state from a display name, an invalid handle or an outage.
+function ap_bsky_chat_peer_status(array $convo): string
+{
+    $state = $GLOBALS['vaak_dm_repo'][$convo['peer_did'] ?? ''] ?? '';
+    $label = match ($state) {
+        'suspended' => 'Account suspended',
+        'deactivated' => 'Account deactivated',
+        'deleted' => 'Account deleted',
+        default => '',
+    };
+    if ($label !== '') return $label;
+    return match ($state==='active' ? '' : strtolower((string)($convo['peer_handle'] ?? ''))) {
+        'deactivated.invalid' => 'Account deactivated',
+        'deleted.invalid' => 'Account deleted',
+        'takendown.invalid', 'suspended.invalid' => 'Account suspended',
+        default => !empty($convo['peer_chat_disabled']) ? 'Messages disabled' : '',
+    };
+}
+
 /** Plain-language reason for a failed send. */
 function ap_bsky_chat_send_error(array $res): string
 {
@@ -837,12 +886,16 @@ function ap_bsky_chat_send(int $ownerUserId, string $convoId, string $recipient,
         }
         ap_bsky_chat_upsert_convo($ownerUserId, $res['json']['convo'], $ownDid);
         $convoId = (string) ($res['json']['convo']['id'] ?? '');
-        // The handle may only be known now (a block on the profile URL).
-        if (ap_bsky_chat_convo($ownerUserId, $convoId) === null) {
-            return ['ok' => false, 'error' => 'You blocked this account, so VAAK won’t message them. Unblock them first.'];
-        }
-    } elseif (ap_bsky_chat_convo($ownerUserId, $convoId) === null) {
+    }
+    // Check both new and existing conversations before building facets or sending.
+    $current = ap_bsky_chat_convo($ownerUserId, $convoId);
+    if ($current === null) {
         return ['ok' => false, 'error' => 'That conversation is not available.'];
+    }
+    ap_bsky_chat_load_statuses([$current]);
+    $unavailable = ap_bsky_chat_peer_status($current);
+    if ($unavailable !== '') {
+        return ['ok'=>false, 'error'=>$unavailable.'. This conversation is read-only.'];
     }
     $message = ['text' => $text];
     if (function_exists('ap_bsky_build_facets')) {
@@ -1065,6 +1118,10 @@ function ap_bsky_chat_action(int $ownerUserId, string $convoId, string $op, stri
     $convo = ap_bsky_chat_convo($ownerUserId, $convoId, in_array($op, ['decline', 'leave'], true));
     if ($convo === null) {
         return ['ok' => false, 'error' => 'That conversation is not available.'];
+    }
+    ap_bsky_chat_load_statuses([$convo]);
+    if (in_array($op, ['react','unreact','accept'], true) && ap_bsky_chat_peer_status($convo) !== '') {
+        return ['ok'=>false, 'error'=>'This conversation is read-only.'];
     }
     $ownDid = ap_bsky_chat_own_did($ownerUserId);
     $fail = static fn (array $res, string $fallback): array => [

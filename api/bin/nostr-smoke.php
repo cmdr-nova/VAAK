@@ -299,6 +299,22 @@ $hdb->exec("INSERT INTO nostr_profiles VALUES ('{$hex}', 'bob', 'Bob', 'https://
 ap_nostr_table_ready($hdb);
 $hdb->exec("INSERT INTO nostr_links (owner_user_id, pubkey, created_at, updated_at) VALUES (1, '" . str_repeat('ab', 32) . "', 'x', 'x'), (2, '{$hex}', 'x', 'x')");
 $hdb->exec("INSERT INTO nostr_follows (owner_user_id, pubkey) VALUES (1, '{$hex}')");
+// The inbox may only use this session's linked key and own moderation.
+$hdb->exec("CREATE TABLE nostr_mutes(owner_user_id INTEGER,pubkey TEXT,on_nostr INTEGER,hidden_vaak INTEGER);
+    CREATE TABLE nostr_blocks(pubkey TEXT);
+    CREATE TABLE masto_lists(id INTEGER,owner_user_id INTEGER,list_kind TEXT,bsky_moderation_action TEXT);
+    CREATE TABLE masto_list_accounts(list_id INTEGER,actor_id TEXT);
+    INSERT INTO nostr_mutes VALUES(1,'hidden',0,1),(2,'other',1,0),(1,'cleared',0,0);
+    INSERT INTO nostr_blocks VALUES('global');
+    INSERT INTO masto_lists VALUES(1,1,'moderation','mute'),(2,2,'moderation','block');
+    INSERT INTO masto_list_accounts VALUES(1,'nostr:member'),(2,'nostr:othermember')");
+$policy = ap_nostr_dm_policy(1,$hdb);
+$check($policy['ok'] && $policy['key']===str_repeat('ab',32),'inbox uses linked owner');
+$check(count($policy['hidden'])===3 && !array_diff(array_map(static fn($p)=>hash('sha256',$p),['hidden','member','global']),$policy['hidden']),'inbox applies own mute, list and server block');
+$check(!ap_nostr_dm_policy(3,$hdb)['ok'],'inbox unavailable without link');
+putenv('VAAK_NOSTR=0');
+$check(!ap_nostr_dm_policy(1,$hdb)['ok'],'inbox obeys server switch');
+putenv('VAAK_NOSTR');
 $hover = ap_nostr_hover_payload('https://njump.me/' . $npub, 1, $hdb);
 $check(!empty($hover['ok']) && $hover['platform'] === 'nostr' && $hover['nostr_pubkey'] === $hex, 'hover card decodes the npub');
 $check($hover['display_name'] === 'Bob' && $hover['handle'] === '@bob.test' && $hover['avatar'] === 'https://img.test/b.png', 'hover card uses stored kind 0 metadata');

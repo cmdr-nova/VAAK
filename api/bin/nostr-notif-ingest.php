@@ -137,9 +137,25 @@ $stored = 0;
 $skipped = 0;
 $pushed = 0;
 $errors = 0;
+$policies = [];
 foreach ($rows->fetchAll(PDO::FETCH_ASSOC) as $staged) {
     $ownerUserId = (int) $staged['owner_user_id'];
     try {
+        // A key can become hidden while a staged row waits for retry.
+        // Read once per owner in this bounded CLI batch, before storage or push.
+        if (!array_key_exists($ownerUserId, $policies)) {
+            $policies[$ownerUserId] = null;
+            $policies[$ownerUserId] = ap_nostr_hidden_keys($db, $ownerUserId);
+        }
+        if ($policies[$ownerUserId] === null) {
+            $errors++;
+            continue;
+        }
+        if (isset($policies[$ownerUserId][strtolower((string)$staged['actor'])])) {
+            $done->execute([time(), $ownerUserId, $staged['event_id']]);
+            $skipped++;
+            continue;
+        }
         $row = json_decode((string) $staged['mention'], true);
         if (!is_array($row) || ($row['object_id'] ?? '') === '') {
             $done->execute([time(), $ownerUserId, $staged['event_id']]);

@@ -54,7 +54,9 @@ function ap_csp_policy(bool $frameNone = false): string
         'img-src' => "'self' data: blob: https:",
         'media-src' => "'self' data: blob: https:",
         // blob: lets the 3D model viewer read textures packed inside .glb files.
-        'connect-src' => "'self' https: blob:",
+        // Keep in sync with ops/nostr-dm/protocol.mjs. No wildcard relay access.
+        'connect-src' => "'self' https: blob: wss://purplepag.es wss://relay.damus.io wss://nos.lol wss://relay.primal.net"
+            . " wss://relay.0xchat.com wss://auth.nostr1.com wss://relay.nostr.band wss://inbox.nostr.wine wss://relay.nostr.net",
         'frame-src' => "'self' https://www.youtube-nocookie.com https://www.youtube.com",
         'worker-src' => "'self' blob:",
         'manifest-src' => "'self'",

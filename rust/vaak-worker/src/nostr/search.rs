@@ -142,7 +142,7 @@ pub async fn note_ids(db: &Client, owner: i64, raw: &str, offset: i64, limit: i6
         }
     }
     .context("nostr search")?;
-    let hidden: HashSet<String> = super::moderation::hidden_keys(db, owner).await;
+    let hidden: HashSet<String> = super::moderation::hidden_keys(db, owner).await?;
     let muted = crate::ranked_warm::load_muted_phrases(db, owner).await;
     let mut ids = Vec::new();
     for r in &rows {

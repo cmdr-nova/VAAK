@@ -5517,17 +5517,6 @@ function ap_masto_remote_link_card(string $text, bool $hasMedia = false): ?array
     return null;
 }
 
-/** Single-paragraph API reply teaser; authored reply text is never modified. */
-function ap_masto_reply_parent_preview(string $text): string
-{
-    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-    $single = preg_replace('/\s+/u', ' ', trim($text));
-    if (!is_string($single)) $single = preg_replace('/[\r\n\t\v\f ]+/', ' ', trim($text)) ?? '';
-    $single = function_exists('mb_substr') ? mb_substr($single, 0, 140) : substr($single, 0, 140);
-    // Protect this normalized teaser from the formatter's subsequent entity decode.
-    return htmlspecialchars($single, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-}
-
 /**
  * Status entity built from a mentions-table row (remote note / reply / mention).
  */
@@ -13453,13 +13442,21 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
     $out = [];
     $remoteRefs = [];
 
-    $addActor = static function (string $actorId, ?array $sourceWitness = null) use (&$seen, &$out, &$remoteRefs, $limit): void {
+    $webHost = !empty($GLOBALS['vaak_search_collect_account_sources']) && !empty($parts['is_host']);
+    $browseHost = $webHost && !$resolve ? $parts['host'] : null;
+    $addActor = static function (string $actorId, ?array $sourceWitness = null) use (&$seen, &$out, &$remoteRefs, $limit, $browseHost): void {
         $actorId = rtrim(trim($actorId), '/');
         if ($actorId === '' || isset($seen['u:' . $actorId]) || count($out) >= $limit) {
             return;
         }
         if (!str_starts_with($actorId, 'https://')) {
             return;
+        }
+        if ($browseHost !== null) {
+            // A stale host column cannot grant a hit on a different instance.
+            $url = parse_url($actorId);
+            if (strtolower((string)($url['host'] ?? '')) !== $browseHost
+                || isset($url['user']) || isset($url['pass'])) return;
         }
         // Never return non-https or javascript: etc. — already gated above
         $seen['u:' . $actorId] = true;
@@ -13674,11 +13671,14 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
     // Instance / host browse (Mastodon-style typing an instance name).
     // Prefer exact host match from remote_actors / following / followers / events.
     if ($hostExact !== '') {
+        // Web fallback mirrors search_collect_host.rs. The Mastodon API keeps
+        // its own budget and account lookup semantics.
+        $tie = $webHost ? ', actor_id' : '';
         try {
             $st = ap_db()->prepare(
                 "SELECT actor_id FROM remote_actors
                  WHERE lower(COALESCE(host,'')) = ?
-                 ORDER BY updated_at DESC LIMIT ?"
+                 ORDER BY updated_at DESC{$tie} LIMIT ?"
             );
             $st->execute([$hostExact, $limit * 2]);
             foreach ($st->fetchAll() as $row) {
@@ -13687,43 +13687,32 @@ function ap_masto_search_accounts(string $q, bool $resolve, int $limit): array
         } catch (Throwable $e) {
             // ignore
         }
-        try {
-            $st = ap_db()->prepare(
-                "SELECT actor_id,owner_actor_id FROM following WHERE lower(COALESCE(host,'')) = ? LIMIT ?"
-            );
-            $st->execute([$hostExact, $limit * 2]);
-            foreach ($st->fetchAll() as $row) {
-                $addActor((string) ($row['actor_id'] ?? ''), ['table'=>'following','owner_actor_id'=>(string)($row['owner_actor_id'] ?? ''),'actor_id'=>(string)($row['actor_id'] ?? '')]);
+        foreach (['following','followers'] as $table) {
+            try {
+                $scope = $webHost ? ' AND owner_actor_id = ? ORDER BY actor_id' : '';
+                $st = ap_db()->prepare(
+                    "SELECT actor_id,owner_actor_id FROM {$table} WHERE lower(COALESCE(host,'')) = ?{$scope} LIMIT ?"
+                );
+                $st->execute($webHost ? [$hostExact, vaak_actor_id(), $limit * 2] : [$hostExact, $limit * 2]);
+                foreach ($st->fetchAll() as $row) {
+                    $addActor((string) $row['actor_id'], ['table'=>$table,
+                        'owner_actor_id'=>(string)$row['owner_actor_id'],'actor_id'=>(string)$row['actor_id']]);
+                }
+            } catch (Throwable $e) {
+                // An unavailable source must not broaden the search.
             }
-        } catch (Throwable $e) {
-            // ignore
-        }
-        try {
-            $st = ap_db()->prepare(
-                "SELECT actor_id,owner_actor_id FROM followers WHERE lower(COALESCE(host,'')) = ? LIMIT ?"
-            );
-            $st->execute([$hostExact, $limit * 2]);
-            foreach ($st->fetchAll() as $row) {
-                $addActor((string) ($row['actor_id'] ?? ''), ['table'=>'followers','owner_actor_id'=>(string)($row['owner_actor_id'] ?? ''),'actor_id'=>(string)($row['actor_id'] ?? '')]);
-            }
-        } catch (Throwable $e) {
-            // ignore
         }
         if (ap_masto_search_budget_allows()) try {
+            $scope = $webHost ? " AND visibility='public' AND type IN ('Create','Update') AND action_taken='log'" : '';
             $st = ap_db()->prepare(
-                "SELECT actor_id FROM events
-                 WHERE actor_id IS NOT NULL AND lower(COALESCE(host,'')) = ?
+                "SELECT actor_id, MAX(id) AS latest_id FROM events
+                 WHERE actor_id IS NOT NULL AND lower(COALESCE(host,'')) = ?{$scope}
                  GROUP BY actor_id ORDER BY MAX(id) DESC LIMIT ?"
             );
             $st->execute([$hostExact, $limit * 3]);
             foreach ($st->fetchAll() as $row) {
-                $sourceWitness=null;
-            if (!empty($GLOBALS['vaak_search_collect_account_sources']) && !isset($seen['u:' . rtrim((string)($row['actor_id'] ?? ''),'/')])) {
-                $w=ap_db()->prepare("SELECT id FROM events WHERE actor_id=? AND lower(COALESCE(host,''))=? ORDER BY id DESC LIMIT 1");
-                $w->execute([(string)($row['actor_id'] ?? ''),$hostExact]);$id=$w->fetchColumn();
-                if ($id!==false) $sourceWitness=['table'=>'events','id'=>(string)$id,'actor_id'=>(string)($row['actor_id'] ?? ''),'host'=>$hostExact];
-            }
-            $addActor((string) ($row['actor_id'] ?? ''),$sourceWitness);
+                $addActor((string)$row['actor_id'], ['table'=>'events','id'=>(string)$row['latest_id'],
+                    'actor_id'=>(string)$row['actor_id'],'host'=>$hostExact]);
             }
         } catch (Throwable $e) {
             // ignore
@@ -17056,7 +17045,7 @@ function ap_masto_suggestion_keys_hit(array $set, string ...$refs): bool
 {
     foreach ($refs as $ref) {
         foreach (ap_masto_suggestion_identity_keys($ref) as $key) {
-            if (isset($set[$key])) {
+            if (isset($set[$key]) || (isset($set['nostr:*']) && str_starts_with($key, 'nostr:'))) {
                 return true;
             }
         }
@@ -17403,10 +17392,13 @@ function ap_masto_suggestion_exclusions(
         $pk = strtolower(trim((string) ($r['pubkey'] ?? '')));
         if ($pk !== '') $exclude['nostr:' . $pk] = true;
     }
-    foreach ($rows('SELECT pubkey FROM nostr_mutes WHERE owner_user_id = ? UNION SELECT pubkey FROM nostr_blocks',
-        [$ownerUserId]) as $r) {
-        $pk = strtolower(trim((string) ($r['pubkey'] ?? '')));
-        if ($pk !== '') $hidden['nostr:' . $pk] = true;
+    try {
+        if (!function_exists('ap_nostr_hidden_keys')) require_once __DIR__ . '/ap-nostr.php';
+        foreach (ap_nostr_hidden_keys($db, $ownerUserId) as $pk => $_) {
+            $hidden['nostr:' . $pk] = true;
+        }
+    } catch (Throwable $e) {
+        $hidden['nostr:*'] = true;
     }
     return ['exclude' => $exclude, 'hidden' => $hidden];
 }
@@ -17624,7 +17616,34 @@ function ap_masto_suggestions_v2_store(int $limit, string $redisKey, string $pat
     return $items;
 }
 
+// Mostr accounts can survive in a suggestions cache after a mute. Query
+// current policy only if this bounded response contains a bridged key.
 function ap_masto_suggestions_v2(int $limit = 40): array
+{
+    $items = ap_masto_suggestions_cached_page($limit);
+    $hidden = null;
+    foreach ($items as $index => $item) {
+        foreach (['uri', 'url'] as $field) {
+            $ref = (string)($item['account'][$field] ?? '');
+            if (!preg_match('~^https://(?:mostr\.pub|momostr\.pink)/users/([0-9a-f]{64})/*(?:[?#]|$)~i', $ref, $match)) continue;
+            if ($hidden === null) {
+                try {
+                    if (!function_exists('ap_nostr_hidden_keys')) require_once __DIR__ . '/ap-nostr.php';
+                    $hidden = ap_nostr_hidden_keys(ap_db(), ap_db_masto_owner_user_id());
+                } catch (Throwable $e) {
+                    $hidden = false;
+                }
+            }
+            if ($hidden === false || isset($hidden[strtolower($match[1])])) {
+                unset($items[$index]);
+                break;
+            }
+        }
+    }
+    return array_values($items);
+}
+
+function ap_masto_suggestions_cached_page(int $limit = 40): array
 {
     $limit = max(1, min(80, $limit));
     $owner = function_exists('ap_db_masto_owner_user_id') ? (int) ap_db_masto_owner_user_id() : 0;

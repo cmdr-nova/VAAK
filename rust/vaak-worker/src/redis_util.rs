@@ -652,18 +652,31 @@ mod tests {
             .await?;
         let _: i64 = redis::cmd("EXPIRE").arg(&sample).arg(30i64).query_async(conn).await?;
 
-        let embed_a = format!("{prefix}:embed:a");
-        let embed_b = format!("{prefix}:embed:b");
-        crate::notif_embed::set_embed_html_many(conn, &[]).await?;
-        crate::notif_embed::set_embed_html_many(
-            conn,
-            &[(embed_a.clone(), "<p>a</p>".into()), (embed_b.clone(), "<p>b</p>".into())],
-        )
-        .await?;
-        let html: Option<String> = conn.get(&embed_a).await?;
-        assert_eq!(html.as_deref(), Some("<p>a</p>"));
-        let html: Option<String> = conn.get(&embed_b).await?;
-        assert_eq!(html.as_deref(), Some("<p>b</p>"));
+        // Shared HTML writes are retired. Exercise the indexed JSON lookup
+        // that PHP and Rust notification pages still supply to the renderer.
+        let owner = chrono::Utc::now().timestamp_micros();
+        let epoch = crate::notif_list::list_epoch(conn, owner).await.expect("list epoch");
+        let page = crate::notif_list::notifications_list_redis_key(owner, 20, None, None, &[], &[], &epoch);
+        let uri = "https://remote.test/posts/42";
+        let envelope = serde_json::json!({"items": [
+            {"status": null},
+            {"status": {"uri": "https://remote.test/boost", "reblog": {"uri": uri, "id": "42"}}}
+        ]});
+        json_set(conn, &page, &envelope, 60).await?;
+        remember_notification_page(conn, &page, 60).await?;
+        let lookup = crate::notif_embed::find_status_in_notif_envelopes;
+        assert_eq!(lookup(conn, owner, uri).await?.unwrap()["id"], "42");
+        assert_eq!(lookup(conn, owner, "https://remote.test/boost/").await?.unwrap(), envelope["items"][1]["status"]);
+        assert!(lookup(conn, owner + 1, uri).await?.is_none());
+        let epoch_key = format!("vaak:notifications:epoch:v1:{owner}");
+        let _: () = conn.set_ex(&epoch_key, "1", 60).await?;
+        assert!(lookup(conn, owner, uri).await?.is_none());
+        let _: i64 = redis::cmd("DEL")
+            .arg(&page)
+            .arg(notification_list_index_key(owner))
+            .arg(&epoch_key)
+            .query_async(conn)
+            .await?;
 
         let del_a = format!("{prefix}:del:a");
         let del_b = format!("{prefix}:del:b");
