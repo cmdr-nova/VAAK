@@ -19,11 +19,25 @@ $fixtureDb->exec('CREATE TABLE masto_bookmarks(id INTEGER PRIMARY KEY AUTOINCREM
 function ap_db(): PDO { return $GLOBALS['fixtureDb']; }
 function ap_db_default_owner_user_id(): int { return 1; }
 
+// Claude: fixture adapter for ordered arrays. Live pages read SQL windows.
+/**
+ * Same window as the Library SQL: skip offset rows, read one extra, then
+ * keep limit. Callers pass keys already ordered by time descending, then
+ * reference descending.
+ *
+ * @param list<mixed> $keys
+ * @return array{keys:list<mixed>,next_offset:int,has_more:bool,offset:int,limit:int}
+ */
+function admin_library_source_page(array $keys, int $offset, int $limit): array
+{
+    [$offset, $limit] = admin_library_page_bounds($offset, $limit);
+    return admin_library_fetched_page(array_slice(array_values($keys), $offset, $limit + 1), $offset, $limit);
+}
+
 $root = dirname(__DIR__);
 reference_load($root . '/ap-admin.php', [
     'admin_library_page_bounds',
     'admin_library_fetched_page',
-    'admin_library_source_page',
     'admin_library_favourite_has_more',
     'admin_library_favourite_sentinel',
 ]);

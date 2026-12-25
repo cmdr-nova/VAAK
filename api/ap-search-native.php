@@ -375,6 +375,36 @@ function ap_search_native_collect(string $sq, string $stype, bool $sresolve, int
             return null;
         }
     }
+    // Claude: private, position-bound discovery evidence for PHP revalidation
+    // if the renderer declines a cold actor. Never forward this to the browser.
+    $GLOBALS['vaak_search_account_witnesses'] = [];
+    if (array_key_exists('account_origins', $reply)) {
+        $origins = $reply['account_origins'];
+        $sources = $bundle['_native_components']['account_sources'] ?? null;
+        if ($reply['accounts_php'] || $sresolve || !is_array($origins) || !array_is_list($origins)
+            || !is_array($sources) || !array_is_list($sources) || count($origins) !== count($sources)
+            || count($sources) !== count($bundle['accounts'])) return null;
+        $verified = [];
+        foreach ($origins as $i => $origin) {
+            if ($origin === null) continue;
+            $provider = $sources[$i];
+            if (!is_string($provider) || !str_starts_with($provider, 'https://')
+                || !is_array($bundle['accounts'][$i]) || !is_array($origin)) return null;
+            $table = $origin['table'] ?? null;
+            $host = strtolower((string) parse_url($provider, PHP_URL_HOST));
+            if ($host === '') return null;
+            $source = ['table'=>$table, 'actor_id'=>$provider, 'host'=>$host];
+            if ($table === 'following' || $table === 'followers') {
+                $source['owner_actor_id'] = vaak_actor_id();
+            } elseif ($table === 'events' && ($origin['host'] ?? null) === $host
+                && is_string($origin['id'] ?? null) && ctype_digit($origin['id'])) {
+                $source['id'] = $origin['id'];
+            } else return null;
+            $hash = hash('sha256', json_encode($bundle['accounts'][$i], JSON_THROW_ON_ERROR));
+            $verified[$hash] = ['provider'=>$provider,'source'=>$source];
+        }
+        $GLOBALS['vaak_search_account_witnesses'] = $verified;
+    }
     if ($reply['accounts_php']) {
         if (!is_array($bundle['_native_components'] ?? null)) {
             return null;

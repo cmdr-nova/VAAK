@@ -31,4 +31,31 @@ foreach ($audiences as $kind => $label) {
         throw new RuntimeException("Unexpected nested card audience for $kind");
     }
 }
-echo "notif-embed-audience: 7 cases passed\n";
+// Force the PHP fallback and record any attempt to persist rendered HTML.
+$GLOBALS['admin_notif_inline_cards'] = true;
+$GLOBALS['embed_store'] = new class {
+    public int $writes = 0;
+    public function setex(string $key, int $ttl, string $value): bool {
+        if (str_starts_with($key, 'vaak:notif-embed:')) $this->writes++;
+        return true;
+    }
+};
+if (!function_exists('ap_redis_client')) {
+    function ap_redis_client(string $purpose): object { return $GLOBALS['embed_store']; }
+}
+$render = static function (array $status): string {
+    ob_start();
+    $handled = admin_notif_try_embed_status_card($status, [], true);
+    $html = (string) ob_get_clean();
+    if (!$handled) throw new RuntimeException('nested card was not handled');
+    return $html;
+};
+$card = $cases['plain'];
+$first = $render($card);
+if ($first === '' || $render($card) !== $first || empty($GLOBALS['admin_notif_embed_cache_stats']['hit_memo'])) {
+    throw new RuntimeException('expected request-local reuse');
+}
+$GLOBALS['ap_visibility_audience_memo'][0][$card['uri']] = ['ready' => true, 'local_missing' => true];
+if ($render($card) !== '') throw new RuntimeException('withdrawn card leaked from the memo');
+if ($GLOBALS['embed_store']->writes !== 0) throw new RuntimeException('unexpected shared HTML write');
+echo "notif-embed-audience: 7 audience cases plus reuse, withdrawal and Redis checks passed\n";

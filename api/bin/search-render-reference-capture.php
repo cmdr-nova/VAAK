@@ -1,5 +1,29 @@
 <?php
 declare(strict_types=1);
+
+// Claude: keep this historical summary as the independent PHP fixture for
+// Rust search_render::summary. Live Search renders section headings instead.
+function admin_search_count_label(int $n, bool $more, string $one, string $many): string
+{
+    $word = ($n === 1 && !$more) ? $one : $many;
+    return (string) $n . ($more ? '+' : '') . ' ' . $word;
+}
+
+/**
+ * @param array{accounts?:bool,hashtags?:bool,statuses?:bool} $more
+ * @param array{accounts?:list<mixed>,hashtags?:list<mixed>,statuses?:list<mixed>} $sresults
+ */
+function admin_search_render_summary(string $sq, array $sresults, array $more): void
+{
+    $acctN = count(is_array($sresults['accounts'] ?? null) ? $sresults['accounts'] : []);
+    $tagN = count(is_array($sresults['hashtags'] ?? null) ? $sresults['hashtags'] : []);
+    $stN = count(is_array($sresults['statuses'] ?? null) ? $sresults['statuses'] : []);
+    echo '<div class="meta search-results-meta" style="margin-bottom:.75rem">Results for <b>' . h($sq) . '</b> — '
+        . admin_search_count_label($acctN, !empty($more['accounts']), 'account', 'accounts') . ' · '
+        . admin_search_count_label($tagN, !empty($more['hashtags']), 'tag', 'tags') . ' · '
+        . admin_search_count_label($stN, !empty($more['statuses']), 'post', 'posts')
+        . '</div>';
+}
 /** Actual Search painters, offline SQL transports inherited from the card corpus.
  * No admission claim: this file captures presentation and authoritative helper
  * decisions separately. Cold relationships and authenticated responses remain

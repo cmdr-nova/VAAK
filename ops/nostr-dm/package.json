@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild inbox.mjs --bundle --format=esm --minify --target=es2022 --outfile=../../api/assets/nostr-dm.js",
+    "test": "node --test *.test.mjs"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0",
+    "nostr-tools": "2.27.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1"
+  }
+}

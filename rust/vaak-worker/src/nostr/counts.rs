@@ -202,7 +202,7 @@ pub async fn trending(db: &Client, owner: i64, limit: i64) -> Result<Vec<Value>>
         )
         .await
         .context("nostr trending candidates")?;
-    let mut hidden = super::moderation::hidden_keys(db, owner).await;
+    let mut hidden = super::moderation::hidden_keys(db, owner).await?;
     hidden.extend(downranked_keys(db, owner).await);
     let muted = crate::ranked_warm::load_muted_phrases(db, owner).await;
     let mut picked: Vec<(String, i64, i64, i64)> = Vec::new();

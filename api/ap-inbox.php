@@ -10212,6 +10212,11 @@ function ap_dm_send(
         if (!is_array($doc)) {
             return ['ok' => false, 'error' => 'Could not fetch recipient actor'];
         }
+        $unavailable = ap_dm_actor_status($peer, $doc);
+        if ($unavailable === '') $unavailable = ap_dm_peer_statuses([$peer])[$peer] ?? '';
+        if ($unavailable !== '') {
+            return ['ok'=>false, 'error'=>$unavailable.'. This conversation is read-only.'];
+        }
         $inbox = ap_resolve_personal_inbox_from_actor_doc($doc) ?: ap_resolve_inbox_from_actor_doc($doc);
         if (!$inbox || !str_starts_with($inbox, 'https://')) {
             return ['ok' => false, 'error' => 'Recipient has no inbox'];

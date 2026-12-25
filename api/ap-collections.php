@@ -170,14 +170,6 @@ function ap_collection_by_id(int $id, bool $includeDeleted = false): ?array
     return is_array($row) ? $row : null;
 }
 
-function ap_collection_by_object_id(string $objectId): ?array
-{
-    $st = ap_db()->prepare('SELECT * FROM ap_collections WHERE object_id = ? AND deleted_at IS NULL');
-    $st->execute([rtrim(trim($objectId), '/')]);
-    $row = $st->fetch();
-    return is_array($row) ? $row : null;
-}
-
 /**
  * @return list<array<string,mixed>>
  */

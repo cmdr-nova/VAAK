@@ -146,6 +146,13 @@ $db->exec("INSERT INTO ap_users (id, actor_id, actor_key, username, disabled_at)
     (1, 'https://mkultra.monster/users/nova', 'nova', 'nova', NULL),
     (5, 'https://mkultra.monster/users/juno', 'juno', 'juno', NULL),
     (6, 'https://mkultra.monster/users/gone', 'gone', 'gone', '2026-01-01T00:00:00Z')");
+reference_load($root.'/api/ap-db.php', ['ap_dm_peer_statuses','ap_dm_actor_status']);
+$gone = 'https://mkultra.monster/users/gone';
+$remote = 'https://remote.test/users/ray';
+dm_ws_check(ap_dm_peer_statuses([$gone,$remote,'https://mkultra.monster/users/juno']) === [$gone=>'Account suspended'], 'only disabled local peers marked');
+dm_ws_check(ap_dm_actor_status($remote,['id'=>$remote,'suspended'=>true])==='Account suspended','remote suspension');
+dm_ws_check(ap_dm_actor_status($remote,['id'=>$remote,'deactivated'=>true])==='Account deactivated','remote deactivation');
+dm_ws_check(ap_dm_actor_status($remote,['id'=>$remote.'/notes/5','type'=>'Tombstone'])==='' && ap_dm_actor_status($remote,[])==='','deleted posts and fetch failures are not account states');
 $juno = ap_dm_local_recipient('https://mkultra.monster/users/juno/');
 dm_ws_check(is_array($juno) && $juno['id'] === 5, 'a VAAK account resolves to its user id');
 dm_ws_check(ap_dm_local_recipient('https://remote.test/users/ada') === null, 'a remote actor goes over federation');
@@ -224,7 +231,7 @@ $inbox = (string) file_get_contents($root . '/api/ap-inbox.php');
 $send = substr($inbox, (int) strpos($inbox, 'function ap_dm_send('));
 dm_ws_check(strpos($send, 'ap_dm_local_recipient($peer)') < strpos($send, 'ap_fetch_actor_doc($peer)'), 'local recipients are found before any actor fetch');
 dm_ws_check(str_contains($send, 'ap_dm_deliver_local($localPeerUser'), 'local recipients get a direct copy');
-dm_ws_check(str_contains($admin, "in_array((string) \$_GET['ajax'], ['dm_thread', 'dm_list', 'dm_people', 'bsky_dm_thread'], true)"), 'DM ajax routes exist');
+dm_ws_check(str_contains($admin, "in_array((string) \$_GET['ajax'], ['dm_thread', 'dm_list', 'dm_people', 'dm_nostr', 'bsky_dm_thread'], true)"), 'DM ajax routes exist');
 dm_ws_check(str_contains($admin, "(\$_SERVER['HTTP_X_VAAK_DM'] ?? '') === '1'"), 'fetch sends get a JSON answer');
 $start = strpos($admin, "<?php elseif (\$view === 'dms'): ?>");
 $end = strpos($admin, "<?php elseif (\$view === 'report'): ?>", (int) $start);

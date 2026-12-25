@@ -14,12 +14,12 @@ $api = getenv('VAAK_NOTIF_PREVIEW_API') ?: dirname(__DIR__);
 if (!function_exists('reference_load')) {
     require __DIR__ . '/migration-reference-functions.php';
 }
+require_once __DIR__ . '/notif-reply-legacy-reference.php';
 stream_wrapper_unregister('http');
 stream_wrapper_unregister('https');
 reference_load($api . '/ap-masto-entities.php', [
     'ap_masto_reply_api_text',
     'ap_masto_clean_mention_text',
-    'ap_masto_reply_parent_preview',
     'ap_masto_api_strip_reply_context',
     'ap_masto_status_is_reply',
     'ap_masto_drop_leading_machine_paragraph',

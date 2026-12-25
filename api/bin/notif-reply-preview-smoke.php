@@ -1,12 +1,13 @@
 <?php
 declare(strict_types=1);
-/** Actual producer teaser helper + paragraph formatter + notification stripper.
+/** Legacy producer teaser fixture + paragraph formatter + notification stripper.
  * Empty actor discovery is a fixture boundary; no live bootstrap/network/PG.
  */
 $api=getenv('VAAK_NOTIF_PREVIEW_API')?:dirname(__DIR__);
 if (!function_exists('reference_load')) require __DIR__.'/migration-reference-functions.php';
+require_once __DIR__ . '/notif-reply-legacy-reference.php';
 stream_wrapper_unregister('http');stream_wrapper_unregister('https');
-reference_load($api.'/ap-masto-entities.php',['ap_notification_projection_payload','ap_notification_projection_item','ap_notification_projection_read','ap_masto_notifications_list_redis_key','ap_masto_reply_parent_preview','ap_masto_content_with_mentions','ap_masto_repair_at_hash_tags','ap_masto_unglue_bare_handles','ap_masto_unglue_host_mentions','ap_masto_resolve_bare_username','ap_masto_linkify_hashtags_escaped','ap_masto_tag_url']);
+reference_load($api.'/ap-masto-entities.php',['ap_notification_projection_payload','ap_notification_projection_item','ap_notification_projection_read','ap_masto_notifications_list_redis_key','ap_masto_content_with_mentions','ap_masto_repair_at_hash_tags','ap_masto_unglue_bare_handles','ap_masto_unglue_host_mentions','ap_masto_resolve_bare_username','ap_masto_linkify_hashtags_escaped','ap_masto_tag_url']);
 reference_load($api.'/ap-admin.php',['h','admin_html_to_plain','admin_notif_strip_reply_context_plain','admin_notif_status_strip_reply_bake']);
 $checks=0;
 function preview_check(bool $condition,string $message):void{if(!$condition)throw new RuntimeException($message);$GLOBALS['checks']++;}
@@ -47,4 +48,4 @@ preview_check(ap_notification_projection_read(1,1,['mention'],[])===[],'later le
 $GLOBALS['projection_rows']=[['payload_json'=>$serialized]];
 preview_check(ap_notification_projection_read(1,1,['mention'],[])===[$dto],'versioned projection returns exact public DTO');
 preview_check(str_starts_with(ap_masto_notifications_list_redis_key(1,30,null,null,['mention']),'vaak:notifications:v4:1:'),'actual PHP list namespace bypasses every legacy envelope');
-echo "notif-reply-preview-smoke PASS $checks; legacy multi-paragraph leak reproduced, actual new producer helper/formatter/stripper preserve exact authored HTML\n";
+echo "notif-reply-preview-smoke PASS $checks; legacy multi-paragraph leak reproduced, legacy fixture and live formatter/stripper preserve exact authored HTML\n";

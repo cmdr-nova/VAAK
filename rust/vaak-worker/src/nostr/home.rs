@@ -203,7 +203,7 @@ async fn select_keys<F: Fn(&str) -> bool + Sync>(
     } else {
         HashSet::new()
     };
-    let hidden = super::moderation::hidden_keys(db, owner).await;
+    let hidden = super::moderation::hidden_keys(db, owner).await?;
     let in_graph: Vec<Candidate> = candidates
         .into_iter()
         .filter(|c| reply_in_graph(c, &follows, parent_authors.get(&c.reply_to)))

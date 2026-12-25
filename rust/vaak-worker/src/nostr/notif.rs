@@ -370,6 +370,7 @@ pub async fn sync(db: &mut Client, s: &Settings, now: i64, deadline: Instant) ->
         }
     }
 
+    // Policy errors must propagate before the staging transaction or cursor advance.
     let mut staged: Vec<(i64, &Event, String, String, Value, bool)> = Vec::new();
     let mut keep_targets: HashSet<String> = HashSet::new();
     for l in &links {
@@ -402,7 +403,7 @@ pub async fn sync(db: &mut Client, s: &Settings, now: i64, deadline: Instant) ->
             .iter()
             .map(|r| r.get(0))
             .collect();
-        let hidden = super::moderation::hidden_keys(db, l.owner).await;
+        let hidden = super::moderation::hidden_keys(db, l.owner).await?;
         let mine = |id: &str| targets.get(id).is_some_and(|(pk, _)| pk == &l.pubkey);
         for ev in mine_events {
             let actor = actor_of(ev);
@@ -458,7 +459,7 @@ pub async fn sync(db: &mut Client, s: &Settings, now: i64, deadline: Instant) ->
             .iter()
             .map(|r| r.get(0))
             .collect();
-        let hidden = if seed { HashSet::new() } else { super::moderation::hidden_keys(db, l.owner).await };
+        let hidden = if seed { HashSet::new() } else { super::moderation::hidden_keys(db, l.owner).await? };
         for (author, ev) in lists {
             if known.contains(*author) {
                 continue;
@@ -644,20 +645,58 @@ pub fn note_key(url: &str) -> Option<String> {
     bech32::decode_entity(rest).filter(|(hrp, _)| hrp == "note").map(|(_, hex)| hex)
 }
 
-/// Finish Nostr notification entities: drop ones from keys the owner muted
-/// or hid since, paint the note like a Home card (links, media, quotes),
-/// and show the notifier's Nostr name and avatar. Ids stay as built so
-/// cursors and grouping don't move.
-pub async fn dress_entities(db: &Client, owner: i64, entities: &mut Vec<Value>) {
-    let actor_of = |e: &Value| e.get("account").and_then(|a| a.get("uri")).and_then(Value::as_str).and_then(actor_key);
-    // Follows carry no status: their account (an njump npub) marks them.
-    let is_follow = |e: &Value| e.get("type").and_then(Value::as_str) == Some("follow") && actor_of(e).is_some();
-    let is_nostr = |e: &Value| e.get("status").is_some_and(super::render::is_nostr_status) || is_follow(e);
-    if !entities.iter().any(is_nostr) {
-        return;
+// Raw rows and warm entities share this check with the unread badge.
+// Only the sender fields identify the notifier, never a post's author.
+fn sender_npub(e: &Value) -> Option<&str> {
+    let account = e.get("account");
+    [e.get("actor_id"), e.get("row").and_then(|r| r.get("actor_id")),
+     account.and_then(|a| a.get("uri")), account.and_then(|a| a.get("url"))]
+        .into_iter().flatten().filter_map(Value::as_str)
+        .find_map(|uri| {
+            let raw = uri.strip_prefix(VIEWER).or_else(|| uri.strip_prefix("nostr:"))?;
+            raw.starts_with("npub1").then(|| raw.trim_end_matches('/'))
+        })
+}
+
+fn sender_key(e: &Value) -> Option<String> {
+    let (kind, key) = bech32::decode_entity(sender_npub(e)?)?;
+    (kind == "npub").then_some(key)
+}
+
+fn is_follow(e: &Value) -> bool {
+    e.get("type").and_then(Value::as_str) == Some("follow") && sender_npub(e).is_some()
+}
+
+fn is_nostr(e: &Value) -> bool {
+    e.get("status").is_some_and(super::moderation::contains_nostr)
+        || e.get("activity_id").and_then(Value::as_str).is_some_and(|id| id.starts_with("nostr:"))
+        || sender_npub(e).is_some()
+}
+
+pub(crate) async fn filter_senders(db: &Client, owner: i64, entities: &mut Vec<Value>) -> Option<HashSet<String>> {
+    if !entities.iter().any(is_nostr) { return None; }
+    match super::moderation::hidden_keys(db, owner).await {
+        Ok(hidden) => {
+            entities.retain(|e| {
+                if sender_npub(e).is_some() && sender_key(e).is_none_or(|k| hidden.contains(&k)) {
+                    return false;
+                }
+                !e.get("status").is_some_and(|st| super::moderation::card_hidden(st, &hidden))
+            });
+            Some(hidden)
+        }
+        Err(error) => {
+            tracing::warn!(owner, %error, "Nostr policy unavailable, omitting Nostr notifications");
+            entities.retain(|e| !is_nostr(e));
+            None
+        }
     }
-    let hidden = super::moderation::hidden_keys(db, owner).await;
-    entities.retain(|e| !is_nostr(e) || actor_of(e).is_none_or(|k| !hidden.contains(&k)));
+}
+
+/// Paint Nostr cards and profiles without changing notification IDs.
+pub async fn dress_entities(db: &Client, owner: i64, entities: &mut Vec<Value>) {
+    let Some(hidden) = filter_senders(db, owner, entities).await else { return; };
+    let actor_of = sender_key;
     // Follow back on Nostr reads the viewer's contact list, like card menus.
     let followers: Vec<String> = entities.iter().filter(|e| is_follow(e)).filter_map(actor_of).collect();
     let followed_back: HashSet<String> = if followers.is_empty() {
@@ -733,6 +772,8 @@ pub async fn dress_entities(db: &Client, owner: i64, entities: &mut Vec<Value>) 
             );
         }
     }
+    // Hydration can introduce a quoted author after the sender check.
+    entities.retain(|e| !e.get("status").is_some_and(|st| super::moderation::card_hidden(st, &hidden)));
 }
 
 fn overlay(into: &mut Value, from: &Value, keys: &[&str]) {

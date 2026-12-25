@@ -462,18 +462,3 @@ function ap_bite_ingest(array $activity): array
 
     return ['ok' => true, 'kind' => $kind];
 }
-
-/**
- * @return list<array<string,mixed>>
- */
-function ap_bites_recent(int $limit = 40): array
-{
-    $limit = max(1, min(100, $limit));
-    try {
-        $st = ap_db()->prepare('SELECT * FROM ap_bites ORDER BY id DESC LIMIT ?');
-        $st->execute([$limit]);
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
-    }
-}

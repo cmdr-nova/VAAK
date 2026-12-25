@@ -435,31 +435,6 @@ function ap_redis_set_add(string $setKey, string $member, int $ttlSeconds): void
     }
 }
 
-/** @return list<string> */
-function ap_redis_set_members(string $setKey): array
-{
-    $redis = ap_redis_client('cache');
-    if (!$redis || $setKey === '') {
-        return [];
-    }
-    try {
-        $members = $redis->sMembers($setKey);
-        if (!is_array($members)) {
-            return [];
-        }
-        $out = [];
-        foreach ($members as $member) {
-            if (is_string($member) && $member !== '') {
-                $out[] = $member;
-            }
-        }
-        return $out;
-    } catch (Throwable $e) {
-        ap_redis_fail('cache', $e, 'set members');
-        return [];
-    }
-}
-
 /** Increment a short-lived counter; null means Redis is unavailable. */
 /** Shared with rust/vaak-worker/src/inbox_key_fetch.rs (RATE_INCR_LUA). */
 const AP_REDIS_RATE_INCR_LUA = "local c = redis.call('INCR', KEYS[1])\n"

@@ -1429,36 +1429,8 @@ pub async fn mentions_html_fill(
     {
         return Ok(None);
     }
-    // Fragment cache is a side effect of a page we actually return. A miss
-    // must not publish HTML that skipped the final audience grant.
-    {
-        let mut embeds = Vec::new();
-        for item in &report.items {
-            if !item.is_object() {
-                continue;
-            }
-            if let Some(st) = item.get("status").filter(|v| v.is_object()) {
-                let n_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                let hide = matches!(n_type, "mention" | "quote");
-                let uri = st
-                    .get("uri")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| st.get("url").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .trim_end_matches('/');
-                let sid = st.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let fav = st.get("favourited").and_then(|v| v.as_bool()).unwrap_or(false);
-                let reblog = st.get("reblogged").and_then(|v| v.as_bool()).unwrap_or(false);
-                let bookmarked = st.get("bookmarked").and_then(|v| v.as_bool()).unwrap_or(false);
-                if !uri.is_empty() {
-                    let key = notif_embed::frag_key(owner_user_id, uri, hide, fav, reblog, bookmarked, sid);
-                    let frag = paint_lean_embed_from(st, hide, "mentions", &viewer_actor, true);
-                    embeds.push((key, frag));
-                }
-            }
-        }
-        let _ = notif_embed::set_embed_html_many(&mut redis, &embeds).await;
-    }
+    // Only paint the admitted groups below. Both renderers stopped reading
+    // shared HTML because audience and moderation checks must stay live.
     // Like/boost avatar-stack grouping (0.7.3) — parity with PHP stream.
     for grouped in grouped_rows {
         let card = if grouped.count > 1 {

@@ -1261,27 +1261,42 @@ pub fn notification_sender_bsky_identity(item: &Value) -> (Option<String>, Optio
     (None, handle)
 }
 
-pub fn notification_sender_did(item: &Value, handles: &HashMap<String, String>) -> Option<String> {
-    let (did, handle) = notification_sender_bsky_identity(item);
-    if did.is_some() {
-        return did;
-    }
-    handle.and_then(|name| handles.get(&name).cloned()).filter(|did| did.starts_with("did:"))
+// Keep the page aligned with PHP ap_notifications_drop_bsky_hidden_senders.
+// Capture after Wafrn deduplication, before the one batched handle lookup.
+type SenderIdentity = (Option<String>, Option<String>);
+
+fn pending_sender_handles(senders: &[SenderIdentity]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    senders.iter()
+        .filter_map(|(_, handle)| handle.as_ref())
+        .filter(|handle| seen.insert(handle.as_str()))
+        .cloned()
+        .collect()
 }
 
-/// Drop notifications whose Bluesky sender is in `hide`. `handles` is the
-/// page's local handle→DID cache. Senders that are not Bluesky stay.
-pub fn drop_bsky_hidden_senders(
+fn notification_sender_did<'a>(
+    (did, handle): &'a SenderIdentity,
+    handles: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    did.as_deref().or_else(|| {
+        handles.get(handle.as_ref()?).map(String::as_str).filter(|did| did.starts_with("did:"))
+    })
+}
+
+fn retain_visible_senders(
     items: &mut Vec<Value>,
+    senders: &[SenderIdentity],
     hide: &HashSet<String>,
     handles: &HashMap<String, String>,
 ) {
     if hide.is_empty() {
         return;
     }
-    items.retain(|item| match notification_sender_did(item, handles) {
-        Some(did) => !hide.contains(&did),
-        None => true,
+    // Vec::retain visits each original row exactly once in its original order.
+    let mut rows = senders.iter();
+    items.retain(|_| {
+        let sender = rows.next().expect("one sender identity per notification");
+        notification_sender_did(sender, handles).is_none_or(|did| !hide.contains(did))
     });
 }
 
@@ -1299,6 +1314,8 @@ pub async fn drop_bsky_hidden_notifications(
     owner: i64,
     items: &mut Vec<Value>,
 ) -> Result<()> {
+    // This shared entry point also serves Nostr-only pages and badge rows.
+    crate::nostr::notif::filter_senders(db, owner, items).await;
     if owner < 1 || items.is_empty() || !items.iter().any(notification_may_be_bluesky) {
         return Ok(());
     }
@@ -1317,17 +1334,8 @@ pub async fn drop_bsky_hidden_notifications(
     if hide.is_empty() {
         return Ok(());
     }
-    let mut pending = Vec::new();
-    for item in items.iter() {
-        let (did, handle) = notification_sender_bsky_identity(item);
-        if did.is_none() {
-            if let Some(handle) = handle {
-                if !pending.contains(&handle) {
-                    pending.push(handle);
-                }
-            }
-        }
-    }
+    let senders: Vec<_> = items.iter().map(notification_sender_bsky_identity).collect();
+    let pending = pending_sender_handles(&senders);
     let handles = if pending.is_empty() {
         HashMap::new()
     } else {
@@ -1339,7 +1347,7 @@ pub async fn drop_bsky_hidden_notifications(
             }
         }
     };
-    drop_bsky_hidden_senders(items, &hide, &handles);
+    retain_visible_senders(items, &senders, &hide, &handles);
     Ok(())
 }
 
@@ -1348,9 +1356,8 @@ async fn load_bsky_handle_dids(db: &Client, handles: &[String]) -> Result<HashMa
     if handles.is_empty() {
         return Ok(found);
     }
-    let handle_list = handles.to_vec();
     for row in db
-        .query(BSKY_HANDLE_DID_SQL, &[&handle_list])
+        .query(BSKY_HANDLE_DID_SQL, &[&handles])
         .await
         .context("bsky handle dids")?
     {
@@ -2087,11 +2094,38 @@ mod bridgy_block_tests {
 #[cfg(test)]
 mod bsky_hide_notification_tests {
     use super::{
-        drop_bsky_hidden_senders, notification_sender_did, BSKY_HANDLE_DID_SQL, BSKY_HIDE_DIDS_SQL,
+        notification_sender_bsky_identity, notification_sender_did, pending_sender_handles,
+        retain_visible_senders, BSKY_HANDLE_DID_SQL, BSKY_HIDE_DIDS_SQL,
         BSKY_PROFILE_DID_SQL,
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
+
+    fn drop_bsky_hidden_senders(
+        items: &mut Vec<Value>,
+        hide: &HashSet<String>,
+        handles: &HashMap<String, String>,
+    ) {
+        let senders: Vec<_> = items.iter().map(notification_sender_bsky_identity).collect();
+        retain_visible_senders(items, &senders, hide, handles);
+    }
+
+    #[test]
+    fn repeated_handles_share_a_lookup_but_keep_their_own_positions() {
+        let mut items = vec![
+            json!({"id":"1","actor_id":"https://bsky.app/profile/blocked.bsky.social"}),
+            json!({"id":"2","actor_id":"https://remote.test/users/alice"}),
+            json!({"id":"3","actor_id":"https://bsky.app/profile/friend.bsky.social"}),
+            json!({"id":"4","actor_id":"https://bsky.app/profile/blocked.bsky.social"}),
+            json!({"id":"5","actor_id":"https://bsky.app/profile/blocked.bsky.social",
+                   "activity_id":"at://did:plc:friend/app.bsky.feed.post/key"}),
+        ];
+        let senders: Vec<_> = items.iter().map(notification_sender_bsky_identity).collect();
+        assert_eq!(pending_sender_handles(&senders), ["blocked.bsky.social", "friend.bsky.social"]);
+        retain_visible_senders(&mut items, &senders, &hide(), &handles());
+        let ids: Vec<_> = items.iter().map(|item| item["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["2", "3", "5"]);
+    }
 
     fn hide() -> HashSet<String> {
         HashSet::from([
@@ -2227,7 +2261,7 @@ mod bsky_hide_notification_tests {
             "row": {"actor_id": "https://bsky.app/profile/renamed.example"},
         });
         assert_eq!(
-            notification_sender_did(&item, &HashMap::new()).as_deref(),
+            notification_sender_did(&notification_sender_bsky_identity(&item), &HashMap::new()),
             Some("did:plc:listblock")
         );
         let unresolved = json!({
@@ -2235,7 +2269,7 @@ mod bsky_hide_notification_tests {
             "type": "mention",
             "account": {"uri": "https://bsky.app/profile/unknown.bsky.social"},
         });
-        assert_eq!(notification_sender_did(&unresolved, &HashMap::new()), None);
+        assert_eq!(notification_sender_did(&notification_sender_bsky_identity(&unresolved), &HashMap::new()), None);
         let mut items = vec![unresolved, json!({"id": "3", "type": "follow", "account": {"uri": "https://remote.test/users/ann"}})];
         drop_bsky_hidden_senders(&mut items, &hide(), &HashMap::new());
         assert_eq!(items.len(), 2);

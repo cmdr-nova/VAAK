@@ -1,7 +1,7 @@
 <?php
 /**
- * SQLite store for mkultra.monster ActivityPub sink.
- * Path is outside the web root. Never stores remote media bytes.
+ * VAAK application storage. Production uses PostgreSQL via AP_DB_DSN.
+ * The legacy SQLite file is available for explicit local development only.
  */
 declare(strict_types=1);
 
@@ -53,8 +53,8 @@ function ap_php_cli_binary(): string
 const AP_DB_PATH = '/var/lib/mkultra/ap/ap.sqlite';
 
 /**
- * PostgreSQL is opt-in during the migration. An unset value deliberately keeps
- * the production application on its established SQLite store.
+ * An unset DSN returns null so ap_db() can check the AP_ALLOW_SQLITE opt-in.
+ * A malformed DSN or failed PostgreSQL connection must never switch databases.
  */
 function ap_db_postgres_dsn(): ?string
 {
@@ -7448,32 +7448,6 @@ function ap_notification_bsky_sender_refs(array $item): array
 }
 
 /**
- * Bluesky DID for this notification's sender. `$handleToDid` is a page-level
- * cache (`handle => did`); pass [] to read only DIDs already on the item.
- *
- * @param array<string,mixed> $item
- * @param array<string,string> $handleToDid
- */
-function ap_notification_bsky_sender_did(array $item, array $handleToDid = []): ?string
-{
-    $handle = null;
-    foreach (ap_notification_bsky_sender_refs($item) as $ref) {
-        $identity = ap_notification_bsky_ref_identity($ref);
-        if (is_string($identity['did']) && $identity['did'] !== '') {
-            return $identity['did'];
-        }
-        if ($handle === null && is_string($identity['handle']) && $identity['handle'] !== '') {
-            $handle = $identity['handle'];
-        }
-    }
-    if ($handle !== null && isset($handleToDid[$handle]) && is_string($handleToDid[$handle])
-        && str_starts_with($handleToDid[$handle], 'did:')) {
-        return $handleToDid[$handle];
-    }
-    return null;
-}
-
-/**
  * Owner hide set from ap_bsky_hide_did_set when that helper is loaded, otherwise
  * the same one-query cache (`$GLOBALS['ap_bsky_hide_did_cache']`).
  *
@@ -7643,6 +7617,9 @@ function ap_notifications_drop_bsky_hidden_senders(array $items, int $ownerUserI
     if ($items === [] || $ownerUserId < 1) {
         return $items;
     }
+    // This shared sender pass also guards cached pages and the unread badge.
+    // Keep indexes aligned until Wafrn deduplication and Bluesky filtering.
+    $nostrHidden = null;
     $pendingHandles = [];
     $idents = [];
     $sawBluesky = false;
@@ -7653,6 +7630,22 @@ function ap_notifications_drop_bsky_hidden_senders(array $items, int $ownerUserI
         $did = null;
         $handle = null;
         foreach (ap_notification_bsky_sender_refs($item) as $ref) {
+            if (str_starts_with($ref, 'https://njump.me/npub1') || str_starts_with($ref, 'nostr:npub1')) {
+                if ($nostrHidden === null) {
+                    try {
+                        if (!function_exists('ap_nostr_hidden_keys')) require_once __DIR__ . '/ap-nostr.php';
+                        $nostrHidden = ap_nostr_hidden_keys(ap_db(), $ownerUserId);
+                    } catch (Throwable $e) {
+                        $nostrHidden = false;
+                        error_log('[nostr] notification policy unavailable');
+                    }
+                }
+                $key = $nostrHidden === false ? null : (ap_nostr_parse_pubkey(
+                    substr(rtrim($ref, '/'), strpos($ref, 'npub1'))
+                )['pubkey'] ?? null);
+                if ($key === null || isset($nostrHidden[$key])) unset($items[$index]);
+                continue 2;
+            }
             $identity = ap_notification_bsky_ref_identity($ref);
             if (is_string($identity['did']) && $identity['did'] !== '') {
                 $did = $identity['did'];
@@ -7670,7 +7663,7 @@ function ap_notifications_drop_bsky_hidden_senders(array $items, int $ownerUserI
         }
     }
     if (!$sawBluesky) {
-        return $items;
+        return $nostrHidden === null ? $items : array_values($items);
     }
     // Wafrn users with a linked Bluesky account reach the owner twice for one
     // mention. Keep the fediverse copy, as timelines and profiles do.
@@ -18639,6 +18632,55 @@ function ap_dm_thread_after(string $peerActorId, int $afterId, int $limit = 50, 
     return $st->fetchAll();
 }
 
+// Claude: absence, a blocked host or a failed fetch is not a suspension.
+// Bind a remote statement to the exact actor, never a handle or inbox URL.
+function ap_dm_actor_status(string $peer, array $doc): string
+{
+    if (rtrim((string)($doc['id'] ?? ''), '/') !== rtrim($peer, '/')) return '';
+    if (($doc['suspended'] ?? false) === true) return 'Account suspended';
+    if (($doc['deactivated'] ?? false) === true) return 'Account deactivated';
+    return ($doc['type'] ?? '') === 'Tombstone' ? 'Account deleted' : '';
+}
+
+// Web DM sidebar and active thread share one bounded lookup. No profile
+// requests, and no extra work on Mastodon conversation or timeline reads.
+function ap_dm_peer_statuses(array $peers): array
+{
+    $local = $remote = $out = [];
+    foreach (array_unique($peers) as $peer) {
+        $peer = rtrim((string)$peer, '/');
+        if (!str_starts_with($peer, 'https://')) continue;
+        if (preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+$#', $peer)) {
+            $local[] = $peer;
+            $local[] = $peer.'/';
+        } else {
+            $remote[$peer] = 'vaak:actor-doc:'.hash('sha256', $peer);
+        }
+    }
+    if ($local) {
+        $marks = implode(',', array_fill(0, count($local), '?'));
+        $st = ap_db()->prepare("SELECT actor_id FROM ap_users WHERE actor_id IN ($marks) AND disabled_at IS NOT NULL AND disabled_at <> ''");
+        $st->execute($local);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $id) $out[rtrim($id, '/')] = 'Account suspended';
+    }
+    if ($remote && function_exists('ap_redis_client')) {
+        try {
+            $redis = ap_redis_client('cache');
+            $states = array_map(static fn($peer) => 'vaak:dm-actor:v1:'.hash('sha256',$peer),array_keys($remote));
+            $docs = $redis ? $redis->mGet([...array_values($remote), ...$states]) : [];
+            foreach (array_keys($remote) as $i => $peer) {
+                $raw = $docs[$i] ?? null;
+                if (!is_string($raw)) $raw = $docs[count($remote)+$i] ?? null;
+                $doc = is_string($raw) ? json_decode($raw, true) : null;
+                if (is_array($doc) && ($label = ap_dm_actor_status($peer, $doc)) !== '') $out[$peer] = $label;
+            }
+        } catch (Throwable $e) {
+            // Sending still checks the recipient's actual actor document.
+        }
+    }
+    return $out;
+}
+
 /**
  * Conversation list for Mastodon API / admin.
  * @return list<array{peer_actor_id:string,last:array,unread:int}>
@@ -19691,6 +19733,13 @@ function ap_remote_actor_store_doc(string $actorId, array $doc): void
     $actorId = rtrim(trim($actorId), '/');
     if ($actorId === '' || !str_starts_with($actorId, 'https://')) {
         return;
+    }
+    // Share explicit state observed by an existing profile refresh. Never
+    // request a remote actor simply because a private thread was opened.
+    if (function_exists('ap_redis_json_set') && rtrim((string)($doc['id'] ?? ''),'/')===$actorId
+        && (isset($doc['suspended']) || isset($doc['deactivated']) || ($doc['type'] ?? '')==='Tombstone')) {
+        ap_redis_json_set('vaak:dm-actor:v1:'.hash('sha256',$actorId),
+            array_intersect_key($doc,array_flip(['id','type','suspended','deactivated'])),900);
     }
     $before = ap_remote_actor_get($actorId);
     $wasPlaceholder = !is_array($before)
@@ -20926,10 +20975,12 @@ function ap_search_current_accounts(array $accounts, int $ownerUserId, ?array $s
                     if (!is_array($witness) || ($witness['actor_id'] ?? null)!==$provider) continue;
                     $table=$witness['table'] ?? null;
                     if (in_array($table,['following','followers'],true) && is_string($witness['owner_actor_id'] ?? null)) {
-                        $witnessQuery=ap_db()->prepare('SELECT actor_id FROM '.$table.' WHERE owner_actor_id=? AND actor_id=? LIMIT 1');
-                        $witnessQuery->execute([$witness['owner_actor_id'],$provider]);
+                        if ($witness['owner_actor_id']!==vaak_actor_id()) continue;
+                        $witnessQuery=ap_db()->prepare("SELECT actor_id FROM ".$table." WHERE owner_actor_id=? AND actor_id=? AND lower(COALESCE(host,''))=? LIMIT 1");
+                        $witnessQuery->execute([$witness['owner_actor_id'],$provider,strtolower((string)parse_url($provider,PHP_URL_HOST))]);
                     } elseif ($table==='events' && is_string($witness['id'] ?? null) && is_string($witness['host'] ?? null)) {
-                        $witnessQuery=ap_db()->prepare("SELECT actor_id FROM events WHERE id=? AND actor_id=? AND lower(COALESCE(host,''))=? LIMIT 1");
+                        $witnessQuery=ap_db()->prepare("SELECT actor_id FROM events WHERE id=? AND actor_id=? AND lower(COALESCE(host,''))=?
+                            AND visibility='public' AND type IN ('Create','Update') AND action_taken='log' LIMIT 1");
                         $witnessQuery->execute([$witness['id'],$provider,$witness['host']]);
                     } elseif ($table==='mentions' && is_string($witness['id'] ?? null)) {
                         $witnessQuery=ap_db()->prepare('SELECT actor_id FROM mentions WHERE id=? AND actor_id=? AND deleted_at IS NULL LIMIT 1');

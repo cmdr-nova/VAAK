@@ -254,7 +254,9 @@ async fn statuses(db:&Client,owner:&Owner,raw_q:&str,cfg:Option<&crate::config::
     // ap_search_fts_query runs the backfill and recent-event index writers
     // first. Native Search only reads an index those writers have finished.
     if search_meta(db,"backfill_phase").await?.as_deref()!=Some("done"){bail!("PHP fallback: Search index backfill not done")}
-    let latest=db.query_opt("SELECT id FROM events WHERE type IN ('Create','Announce','Update','Quote','QuotePost') AND action_taken IN ('log','local_observe','compose','local_fav_update') AND summary IS NOT NULL AND summary <> '' ORDER BY id DESC LIMIT 1",&[]).await?.map(|r|r.get::<_,i64>(0)).unwrap_or(0);
+    // Claude: the collector decodes i64 and binds Vec<i64> on both PG widths.
+    // Cast results and parameters, leaving indexed columns bare in predicates.
+    let latest=db.query_opt("SELECT id::bigint FROM events WHERE type IN ('Create','Announce','Update','Quote','QuotePost') AND action_taken IN ('log','local_observe','compose','local_fav_update') AND summary IS NOT NULL AND summary <> '' ORDER BY id DESC LIMIT 1",&[]).await?.map(|r|r.get::<_,i64>(0)).unwrap_or(0);
     if latest>0&&db.query_opt("SELECT 1 FROM ap_search_docs WHERE source='event' AND source_pk=$1",&[&latest]).await?.is_none(){bail!("PHP fallback: newest event not indexed yet")}
 
     let hits=crate::search::ranked_candidates(db,owner.id,&q,&tag,(STATUS_FETCH*3).max(40) as i64).await?;
@@ -269,9 +271,9 @@ async fn statuses(db:&Client,owner:&Owner,raw_q:&str,cfg:Option<&crate::config::
         for row in db.query(sql,&[&list]).await?{let v:Value=row.get(0);map.insert(crate::library::card::integer(&v,key),v);}
         Ok(map)
     };
-    let status_rows=load("SELECT to_jsonb(s) FROM masto_statuses s WHERE local_id=ANY($1)","local_id",ids.remove("status").unwrap_or_default()).await?;
-    let mention_rows=load("SELECT to_jsonb(m) FROM mentions m WHERE id=ANY($1) AND deleted_at IS NULL","id",ids.remove("mention").unwrap_or_default()).await?;
-    let event_rows=load("SELECT to_jsonb(e) FROM events e WHERE id=ANY($1)","id",ids.remove("event").unwrap_or_default()).await?;
+    let status_rows=load("SELECT to_jsonb(s) FROM masto_statuses s WHERE local_id=ANY($1::bigint[])","local_id",ids.remove("status").unwrap_or_default()).await?;
+    let mention_rows=load("SELECT to_jsonb(m) FROM mentions m WHERE id=ANY($1::bigint[]) AND deleted_at IS NULL","id",ids.remove("mention").unwrap_or_default()).await?;
+    let event_rows=load("SELECT to_jsonb(e) FROM events e WHERE id=ANY($1::bigint[])","id",ids.remove("event").unwrap_or_default()).await?;
     // Announce/Like hits remap to the Note's own Create or Update.
     let mut objects:Vec<String>=Vec::new();
     for row in event_rows.values(){
@@ -385,19 +387,24 @@ fn host_is_our_typo(host:&str)->bool{
     ["mkultra.monster","vaak.monster"].iter().any(|ours|host.len().abs_diff(ours.len())<=2&&levenshtein(&host,ours)<=2)
 }
 
-struct Accounts{rows:Vec<Value>,more:bool,sources:Vec<String>}
+#[path="search_collect_host.rs"]
+mod host_discovery;
+
+#[derive(Default)]
+struct Accounts{rows:Vec<Value>,more:bool,sources:Vec<String>,origins:Vec<Value>}
 
 /// admin_search_account_results. Ok(None) leaves the section to PHP.
 async fn accounts(db:&Client,owner:&Owner,raw_q:&str,resolve:bool,limit:usize,offset:usize,warm:Option<&crate::profile_enrichment::WarmContext>,dns:&dyn crate::direct_preview::PreviewDns,cfg:Option<&crate::config::Config>)->Result<Option<Accounts>>{
     let stop=80usize.min(offset+limit+1);let scan=80usize.min(stop.max(limit*4)) as i64;
     let q=trim(raw_q);
-    if q.is_empty(){return Ok(Some(Accounts{rows:vec![],more:false,sources:vec![]}))}
+    if q.is_empty(){return Ok(Some(Accounts::default()))}
     let q=chars_prefix(q,200);
     static HANDLE:OnceLock<regex::Regex>=OnceLock::new();
     static URL:OnceLock<regex::Regex>=OnceLock::new();
     static PATH:OnceLock<regex::Regex>=OnceLock::new();
     static WWW:OnceLock<regex::Regex>=OnceLock::new();
     static HOST:OnceLock<regex::Regex>=OnceLock::new();
+    let host_pattern=HOST.get_or_init(||regex::Regex::new(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$").unwrap());
     let (mut handle,mut host,mut is_host)=(None::<String>,None::<String>,false);
     if let Some(m)=HANDLE.get_or_init(||regex::Regex::new(r"^@?([A-Za-z0-9_.\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})$").unwrap()).captures(&q){
         handle=Some(m[1].into());host=Some(m[2].to_ascii_lowercase());
@@ -407,14 +414,14 @@ async fn accounts(db:&Client,owner:&Owner,raw_q:&str,resolve:bool,limit:usize,of
         else if path.is_empty()||path=="/"{is_host=true;}
     }else{
         let cand=q.trim_start_matches('@');let cand=WWW.get_or_init(||regex::Regex::new(r"(?i)^www\.").unwrap()).replace(cand,"").into_owned();
-        if HOST.get_or_init(||regex::Regex::new(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$").unwrap()).is_match(&cand)&&!cand.contains('@'){host=Some(cand.to_ascii_lowercase());is_host=true;}
+        if host_pattern.is_match(&cand)&&!cand.contains('@'){host=Some(cand.to_ascii_lowercase());is_host=true;}
     }
     let policy=crate::search_context::SearchAccountPolicy::load(db,owner.id,&owner.actor,&owner.key).await?;
     let mut collector=AccountCollector{db,policy,stop,out:vec![],seen:HashSet::new(),sources:HashMap::new(),projector:crate::profile_materialize::SearchProjector::new(db,owner.id,cfg),warm,dns};
     let handle=handle.filter(|h|!h.is_empty());let host=host.filter(|h|!h.is_empty());
     let done=|c:AccountCollector|{let more=c.out.len()>offset+limit;let rows:Vec<Value>=c.out.into_iter().skip(offset).take(limit).collect();
         let sources=rows.iter().map(|a|c.sources.get(&a.to_string()).cloned().unwrap_or_else(||{let v=match a.get("uri"){Some(v) if !v.is_null()=>string(Some(v)),_=>string(a.get("url"))};v.trim_end_matches('/').to_owned()})).collect();
-        Some(Accounts{rows,more,sources})};
+        Some(Accounts{rows,more,sources,..Accounts::default()})};
     if let (Some(h),Some(hs))=(&handle,&host){
         if host_is_ours(hs){collector.local(h).await?;return Ok(done(collector))}
         if host_is_our_typo(hs){collector.local(h).await?;if !collector.out.is_empty(){return Ok(done(collector))}}
@@ -423,11 +430,16 @@ async fn accounts(db:&Client,owner:&Owner,raw_q:&str,resolve:bool,limit:usize,of
         for row in db.query("SELECT actor_key FROM ap_users WHERE disabled_at IS NULL ORDER BY id ASC LIMIT $1",&[&scan]).await?{collector.local(&row.get::<_,Option<String>>(0).unwrap_or_default()).await?;}
         return Ok(done(collector))
     }
-    // Remote host listings and WebFinger resolution reach the network.
-    if is_host&&host.is_some(){return Ok(None)}
+    // Resolve may need a linked Bluesky session. Keep that and WebFinger
+    // outside this database-only branch, including ambiguous URL shapes.
+    if let Some(h)=host.as_deref().filter(|_|is_host){
+        let h=if q.contains("://"){h.strip_prefix("www.").unwrap_or(h)}else{h};
+        if resolve || host_is_ours(h) || !host_pattern.is_match(h){return Ok(None)}
+        return collector.browse_host(h,&owner.actor,scan,offset,limit).await.map(Some)
+    }
     if handle.is_some()&&host.is_some()&&resolve{return Ok(None)}
     let needle=lower(q.trim_start_matches('@'));
-    if needle.is_empty(){return Ok(Some(Accounts{rows:vec![],more:false,sources:vec![]}))}
+    if needle.is_empty(){return Ok(Some(Accounts::default()))}
     for row in db.query("SELECT actor_key FROM ap_users WHERE disabled_at IS NULL AND (strpos(lower(actor_key), $1) > 0 OR strpos(lower(COALESCE(username, '')), $1) > 0) ORDER BY id ASC LIMIT $2",&[&needle,&scan]).await?{
         collector.local(&row.get::<_,Option<String>>(0).unwrap_or_default()).await?;
     }
@@ -435,19 +447,33 @@ async fn accounts(db:&Client,owner:&Owner,raw_q:&str,resolve:bool,limit:usize,of
     static LOCAL:OnceLock<regex::Regex>=OnceLock::new();
     static LOCAL_KEY:OnceLock<regex::Regex>=OnceLock::new();
     for row in db.query("SELECT actor_id FROM remote_actors WHERE lower(COALESCE(host, '')) NOT IN ('mkultra.monster', 'www.mkultra.monster', 'vaak.monster', 'www.vaak.monster') AND (strpos(lower(COALESCE(username, '')), $1) > 0 OR strpos(lower(COALESCE(display_name, '')), $1) > 0) ORDER BY updated_at DESC NULLS LAST LIMIT $2",&[&needle,&scan]).await?{
+        if collector.out.len() >= stop { break; }
         let actor=row.get::<_,Option<String>>(0).unwrap_or_default();let actor=actor.trim_end_matches('/');
         if actor.is_empty(){continue}
         if LOCAL.get_or_init(||regex::Regex::new(r"^https://mkultra\.monster/users/[A-Za-z0-9_]+(?:/|$)").unwrap()).is_match(actor){
             if let Some(m)=LOCAL_KEY.get_or_init(||regex::Regex::new(r"/users/([A-Za-z0-9_]+)$").unwrap()).captures(actor){collector.local(&m[1]).await?;}
             continue;
         }
-        let account=match collector.projector.remote_account(actor,warm,dns).await{
-            Ok(a)=>a,
-            Err(e) if format!("{e:#}").contains("PHP fallback")=>return Ok(None),
-            Err(e)=>return Err(e),
+        // Claude: count visible rows for pagination, but only commit effects
+        // for the requested page. A lookahead row needs no mapping or warm.
+        let position = collector.out.len();
+        let mut admitted = false;
+        let result = collector.projector.remote_account_if(actor, warm, dns, |account| {
+            admitted = AccountCollector::admit(&mut collector.seen, account)
+                && !collector.policy.hidden_provider(account, actor);
+            admitted && (offset..offset + limit).contains(&position)
+        }).await;
+        let account = match result {
+            Ok(a) => a,
+            Err(e) if format!("{e:#}").contains("PHP fallback") => return Ok(None),
+            Err(e) => return Err(e),
         };
-        collector.sources.entry(account.to_string()).or_insert_with(||actor.to_owned());
-        collector.push(account);
+        if admitted {
+            if (offset..offset + limit).contains(&position) {
+                collector.sources.entry(account.to_string()).or_insert_with(|| actor.to_owned());
+            }
+            collector.out.push(account);
+        }
     }
     Ok(done(collector))
 }
@@ -457,15 +483,21 @@ struct AccountCollector<'a>{
     projector:crate::profile_materialize::SearchProjector<'a>,warm:Option<&'a crate::profile_enrichment::WarmContext>,dns:&'a dyn crate::direct_preview::PreviewDns,
 }
 impl AccountCollector<'_>{
-    fn push(&mut self,account:Value){
-        if self.out.len()>=self.stop{return}
-        let uri=string(account.get("uri"));let uri=uri.trim_end_matches('/');
-        let host=reqwest::Url::parse(uri).ok().and_then(|u|u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
-        if host=="vaak.monster"||host=="www.vaak.monster"{return}
-        let id=string(account.get("id"));let key=if uri.is_empty(){id}else{uri.to_owned()};
-        if key.is_empty()||!self.seen.insert(key){return}
-        if self.policy.hidden(&account){return}
-        self.out.push(account);
+    fn admit(seen: &mut HashSet<String>, account: &Value) -> bool {
+        let uri = string(account.get("uri"));
+        let uri = uri.trim_end_matches('/');
+        let host = reqwest::Url::parse(uri).ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+        if matches!(host.as_str(), "vaak.monster" | "www.vaak.monster") { return false; }
+        let key = if uri.is_empty() { string(account.get("id")) } else { uri.to_owned() };
+        !key.is_empty() && seen.insert(key)
+    }
+
+    fn push(&mut self, account: Value) {
+        if self.out.len() < self.stop && Self::admit(&mut self.seen, &account)
+            && !self.policy.hidden(&account) {
+            self.out.push(account);
+        }
     }
     /// admin_search_local_account.
     async fn local(&mut self,raw:&str)->Result<()>{
@@ -530,7 +562,7 @@ async fn run(db:&Client,cfg:Option<&crate::config::Config>,warm:Option<&crate::p
     if need_tags&&!have_tags{bundle_tags=hashtags(db,&owner,&sq).await?;have_tags=true;dirty=true;}
     // Accounts come before the cache write here (PHP writes first); an
     // account section PHP has to finish never needs a second status pass.
-    let account_section=if need_accounts{accounts(db,&owner,&sq,request.resolve,limit,offset,warm,dns,cfg).await?}else{Some(Accounts{rows:vec![],more:false,sources:vec![]})};
+    let account_section=if need_accounts{accounts(db,&owner,&sq,request.resolve,limit,offset,warm,dns,cfg).await?}else{Some(Accounts::default())};
     if dirty{
         let mut payload=Map::new();
         payload.insert("accounts".into(),json!([]));
@@ -558,9 +590,9 @@ async fn run(db:&Client,cfg:Option<&crate::config::Config>,warm:Option<&crate::p
     if need_tags{tag_more=bundle_tags.len()>offset+limit;tags_out=bundle_tags.iter().skip(offset).take(limit).cloned().collect();}
 
     let collector=if need_statuses&&!statuses_out.is_empty(){collector_descriptor(&path,cache_dir,&statuses_out,request,offset,limit)}else{Value::Null};
-    let (accounts_php,account_rows,account_more,account_sources)=match account_section{
-        Some(a)=>(false,a.rows,a.more,a.sources),
-        None=>(true,vec![],false,vec![]),
+    let (accounts_php,account_rows,account_more,account_sources,origins)=match account_section{
+        Some(a)=>(false,a.rows,a.more,a.sources,a.origins),
+        None=>(true,vec![],false,vec![],vec![]),
     };
     let bundle=json!({
         "_native_collector":collector,
@@ -568,7 +600,9 @@ async fn run(db:&Client,cfg:Option<&crate::config::Config>,warm:Option<&crate::p
         "accounts":account_rows,"hashtags":tags_out,"statuses":statuses_out,
         "has_more":{"accounts":account_more,"hashtags":tag_more,"statuses":st_more},
     });
-    Ok(json!({"protocol_version":1,"bundle":bundle,"accounts_php":accounts_php}))
+    let mut reply=json!({"protocol_version":1,"bundle":bundle,"accounts_php":accounts_php});
+    if !origins.is_empty(){reply["account_origins"]=Value::Array(origins);}
+    Ok(reply)
 }
 
 /// The selected page's ordinals in the cache file the render bridge rereads.

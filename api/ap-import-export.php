@@ -50,14 +50,6 @@ function ap_ie_follow_state_read_path(): string
 
 /* ===================== CSV primitives ===================== */
 
-function ap_ie_csv_escape(string $value): string
-{
-    if (str_contains($value, '"') || str_contains($value, ',') || str_contains($value, "\n") || str_contains($value, "\r")) {
-        return '"' . str_replace('"', '""', $value) . '"';
-    }
-    return $value;
-}
-
 /**
  * @param list<string> $header
  * @param list<list<string>> $rows

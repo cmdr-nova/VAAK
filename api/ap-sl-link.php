@@ -553,16 +553,6 @@ function ap_sl_viewer_profile_url(string $agentId): string
     return 'secondlife:///app/agent/' . rawurlencode($agentId) . '/about';
 }
 
-function ap_sl_maps_name_url(string $username): string
-{
-    // my.secondlife.com uses First.Last style
-    $u = trim($username);
-    if ($u === '') {
-        return 'https://secondlife.com/';
-    }
-    return 'https://my.secondlife.com/' . rawurlencode($u);
-}
-
 /**
  * Lookup verified SL link by local actor_key (public profile badge).
  *

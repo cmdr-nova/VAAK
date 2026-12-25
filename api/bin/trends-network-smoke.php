@@ -34,7 +34,6 @@ function ap_muted_words_match(int $owner, string ...$texts): ?string
     return null;
 }
 function ap_nostr_search_visible(int $owner): bool { return $GLOBALS['nostr_linked']; }
-function admin_trend_nostr_hidden_keys(int $owner): array { return ['bad' => true]; }
 function admin_trend_downrank_ref_set(int $owner): array { return []; }
 function admin_trend_status_hidden(array $item, int $owner, array $refs, int $depth = 0): bool { return ($item['account']['acct'] ?? '') === 'blocked@x.social'; }
 function admin_status_href(string $url, string $from = 'home'): string { return '?view=status&url=' . rawurlencode($url) . '&from=' . $from; }

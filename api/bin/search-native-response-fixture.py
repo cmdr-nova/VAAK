@@ -14,7 +14,7 @@ class SearchTransportServer(ThreadingHTTPServer):
         if upstream:
             parsed=urlsplit(upstream)
             if (parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1','::1')
-                or parsed.path != '/internal/search/render' or parsed.username
+                or parsed.path not in ('/internal/search/render','/internal/search/collect') or parsed.username
                 or parsed.password or parsed.query or parsed.fragment):
                 raise ValueError('upstream must be isolated loopback Search endpoint')
         self.mode, self.upstream, self.log = mode, upstream, log
@@ -63,6 +63,12 @@ class SearchTransportHandler(BaseHTTPRequestHandler):
         if mode=='forward': record['response_base64']=base64.b64encode(response).decode()
         if self.server.log:
             with pathlib.Path(self.server.log).open('a') as f: f.write(json.dumps(record)+'\n')
+        # Worker acceptance can withhold a valid reply until cURL gives up.
+        # Record actual client disconnects, never synthesize an HTTP timeout.
+        if mode == 'forward' and getattr(self.server, 'hold_reply', False):
+            self.connection.settimeout(15)
+            record['disconnected'] = self.connection.recv(1) == b''
+            return
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(response)))

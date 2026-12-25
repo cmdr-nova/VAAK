@@ -46,10 +46,13 @@ impl<'a> SearchProjector<'a> {
         let mut wrapped=self.finish(json!({"account":account}),warm,dns).await?;Ok(wrapped["account"].take())
     }
 
-    /// ap_masto_remote_account($actor, false).
-    pub(crate) async fn remote_account(&mut self,actor:&str,warm:Option<&crate::profile_enrichment::WarmContext>,dns:&dyn crate::direct_preview::PreviewDns)->Result<Value>{
+    // Both name search and host browse can inspect identity and moderation before committing any
+    // mapping or warming effects. In particular an alias must not overwrite
+    // the mapping of the first selected result.
+    pub(crate) async fn remote_account_if(&mut self,actor:&str,warm:Option<&crate::profile_enrichment::WarmContext>,dns:&dyn crate::direct_preview::PreviewDns,selected:impl FnOnce(&Value)->bool)->Result<Value>{
         let p=&mut self.projector;p.source_index+=1;p.path.clear();
         let account=p.remote_account(actor).await?;
+        if !selected(&account){self.discard();return Ok(account)}
         let mut wrapped=self.finish(json!({"account":account}),warm,dns).await?;Ok(wrapped["account"].take())
     }
 

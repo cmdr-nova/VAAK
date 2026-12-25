@@ -208,6 +208,94 @@ fn parse_job(item: &str, default_owner: i64) -> Option<WarmJob> {
     None
 }
 
+// A DM status job carries just a public DID. Never send a conversation ID,
+// viewer identity or session to a relay, or turn a failed lookup into a ban.
+fn dm_repo_status(did: &str, body: &Value) -> Option<&'static str> {
+    if body.get("did")?.as_str()? != did {
+        return None;
+    }
+    if body.get("active")?.as_bool()? {
+        return Some("active");
+    }
+    match body.get("status")?.as_str()? {
+        "suspended" | "takendown" => Some("suspended"),
+        "deactivated" => Some("deactivated"),
+        "deleted" => Some("deleted"),
+        _ => None,
+    }
+}
+
+fn refresh_dm_status(cfg: &Config, did: &str) {
+    // Dropping excess, best-effort cache fills keeps the ordinary warm queue
+    // moving even during outages. PHP coalesces identical jobs for 5 minutes.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return;
+    };
+    if !did.starts_with("did:") || did.len() > 512 || did.chars().any(char::is_whitespace) {
+        return;
+    }
+    let did = did.to_owned();
+    let redis_url = cfg.redis_url.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let lookup = async {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let mut response = client
+                .get("https://bsky.network/xrpc/com.atproto.sync.getRepoStatus")
+                .query(&[("did", &did)])
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if bytes.len() + chunk.len() > 8192 {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if let Some(state) = dm_repo_status(&did, &serde_json::from_slice(&bytes)?) {
+                let mut cache = redis_util::connect(&redis_url).await?;
+                let key = format!("vaak:dm-repo:v1:{}", sha256_hex(&did));
+                redis_util::json_set(&mut cache, &key, &json!({"did":did,"status":state}), 900)
+                    .await?;
+            }
+            Ok(())
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), lookup).await;
+    });
+}
+
+#[test]
+fn dm_status_requires_matching_did_and_explicit_reason() {
+    let did = "did:plc:abc";
+    for status in ["suspended", "deactivated", "deleted"] {
+        assert_eq!(
+            dm_repo_status(did, &json!({"did":did,"active":false,"status":status})),
+            Some(status)
+        );
+    }
+    assert_eq!(
+        dm_repo_status(did, &json!({"did":did,"active":false,"status":"takendown"})),
+        Some("suspended")
+    );
+    assert_eq!(
+        dm_repo_status(did, &json!({"did":did,"active":true})),
+        Some("active")
+    );
+    for body in [
+        json!({"did":"did:plc:other","active":false,"status":"deleted"}),
+        json!({"did":did,"active":false,"status":"throttled"}),
+        json!({"did":did,"active":false}),
+        json!({"did":did,"status":"deleted"}),
+        json!({"error":"RepoNotFound"}),
+    ] {
+        assert_eq!(dm_repo_status(did, &body), None);
+    }
+}
+
 /// Fetch profiles (batched getProfiles, single getProfile fallback) and persist.
 pub async fn process_batch(cfg: &Config, jobs: &[WarmJob]) -> Result<(usize, usize)> {
     if jobs.is_empty() {
@@ -217,6 +305,10 @@ pub async fn process_batch(cfg: &Config, jobs: &[WarmJob]) -> Result<(usize, usi
     let mut owner_by_actor: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
     for job in jobs {
+        if job.source == "dm-repo-status" {
+            refresh_dm_status(cfg, &job.did);
+            continue;
+        }
         let Some(a) = normalize_actor_ref(&job.actor_ref()) else {
             continue;
         };

@@ -7,7 +7,7 @@ declare(strict_types=1);
  * No Redis or database: both are stubbed.
  */
 require __DIR__ . '/migration-reference-functions.php';
-reference_load(dirname(__DIR__) . '/ap-masto-entities.php', ['ap_masto_suggestions_v2', 'ap_masto_suggestions_v2_store', 'ap_masto_suggestions_fresh_secs', 'ap_masto_suggestions_stale_secs']);
+reference_load(dirname(__DIR__) . '/ap-masto-entities.php', ['ap_masto_suggestions_cached_page', 'ap_masto_suggestions_v2', 'ap_masto_suggestions_v2_store', 'ap_masto_suggestions_fresh_secs', 'ap_masto_suggestions_stale_secs']);
 function ap_masto_suggestions_can_defer(): bool { return true; }
 function ap_db_masto_owner_user_id(): int { return 1; }
 $GLOBALS['gen'] = '1';
@@ -32,6 +32,23 @@ putenv('VAAK_SUGGESTIONS_STALE_SECS=3600');
 $key = 'vaak:recommend:v1:suggestions:1:0:1:12';
 $fail = [];
 $id = static fn (array $items): string => (string) ($items[0]['account']['id'] ?? '');
+
+require_once dirname(__DIR__) . '/ap-nostr.php';
+function ap_db(): PDO { return $GLOBALS['policyDb']; }
+$policyDb = new PDO('sqlite::memory:');
+$policyDb->exec("CREATE TABLE nostr_mutes(owner_user_id int,pubkey text,on_nostr int,hidden_vaak int);
+    CREATE TABLE nostr_blocks(pubkey text);
+    CREATE TABLE masto_lists(id int,owner_user_id int,list_kind text,bsky_moderation_action text);
+    CREATE TABLE masto_list_accounts(list_id int,actor_id text)");
+$pk = str_repeat('a',64);
+$GLOBALS['redis'][$key] = ['created_at'=>time(),'items'=>[
+    ['account'=>['uri'=>'https://mostr.pub/users/'.$pk]],['account'=>['id'=>'other']]]];
+if (count(ap_masto_suggestions_v2(12)) !== 2) $fail[] = 'empty policy';
+$policyDb->exec("INSERT INTO nostr_blocks VALUES('$pk')");
+if ($id(ap_masto_suggestions_v2(12)) !== 'other') $fail[] = 'cached Nostr block';
+$policyDb->exec("DROP TABLE nostr_blocks");
+if ($id(ap_masto_suggestions_v2(12)) !== 'other') $fail[] = 'cached Nostr outage';
+unset($GLOBALS['redis'][$key]);
 
 // 1. Nothing cached: inline build.
 if ($id(ap_masto_suggestions_v2(12)) !== 'build1' || $GLOBALS['builds'] !== 1) $fail[] = 'cold build';

@@ -1,5 +1,5 @@
 //! Request-private source binding for actual authenticated PHP Search sections.
-//! Original display snapshots stay unchanged; withdrawn sources/policy fall back.
+//! Original display snapshots stay unchanged; withdrawn sources or unstable policy fall back.
 use anyhow::{bail,Context,Result};
 use serde_json::{json,Value};
 use tokio_postgres::Client;
@@ -13,7 +13,7 @@ pub(crate) struct ComponentCollectorDescriptor {
 }
 pub(crate) struct ComponentsGrant {
     owner:i64,actor:String,key:String,accounts:Vec<Value>,tags:Vec<Value>,
-    descriptor:ComponentCollectorDescriptor,account_html:Vec<String>,viewer_profile:Value,raw_scope:crate::search_context::selection::final_facts::Scope,raw_snapshot:Value,component_profile_dependency:bool,component_graph_snapshot:Value,
+    visibility:Vec<bool>,descriptor:ComponentCollectorDescriptor,account_html:Vec<String>,viewer_profile:Value,raw_scope:crate::search_context::selection::final_facts::Scope,raw_snapshot:Value,component_profile_dependency:bool,component_graph_snapshot:Value,
 }
 impl ComponentsGrant {
  pub(crate) async fn load(db:&Client,owner:i64,actor:String,key:String,accounts:&[Value],tags:&[Value],descriptor:ComponentCollectorDescriptor)->Result<Self>{
@@ -32,8 +32,11 @@ impl ComponentsGrant {
   let raw_snapshot=raw_scope.read(db).await?;
   let account_html=accounts.iter().enumerate().map(|(index,account)|{context.require_source(account,&descriptor.account_sources[index])?;Ok(crate::search_render::render_account(&context.resolve_account(account)?))}).collect::<Result<Vec<_>>>()?;
   let viewer_profile=db.query_opt("SELECT to_jsonb(p) FROM actor_profile p WHERE actor_key=$1 LIMIT 1",&[&key]).await?.map(|r|r.get::<_,Value>(0)).unwrap_or(Value::Null);
-  let grant=Self{owner,actor,key,viewer_profile,raw_scope,raw_snapshot,component_profile_dependency,component_graph_snapshot,accounts:accounts.to_vec(),tags:tags.to_vec(),descriptor,account_html};
-  grant.require_current(db).await?;Ok(grant)
+  let mut grant=Self{visibility:Vec::new(),owner,actor,key,viewer_profile,raw_scope,raw_snapshot,component_profile_dependency,component_graph_snapshot,accounts:accounts.to_vec(),tags:tags.to_vec(),descriptor,account_html};
+  grant.visibility=grant.checked_visibility(db).await?;
+  let after=grant.raw_scope.read(db).await?;
+  crate::search_context::selection::final_facts::Scope::require_same(&grant.raw_snapshot,&after,Some(&grant.viewer_profile))?;
+  Ok(grant)
  }
  pub(crate) fn final_scope(&self,statuses:&[Value])->crate::search_context::selection::final_facts::Scope{
   let mut scope=crate::search_context::selection::final_facts::Scope::new(self.owner,&self.key,&self.actor,statuses,&self.accounts,&self.descriptor.account_sources,!self.tags.is_empty());
@@ -42,16 +45,23 @@ impl ComponentsGrant {
  pub(crate) fn raw_binding(&self)->(&crate::search_context::selection::final_facts::Scope,&Value){(&self.raw_scope,&self.raw_snapshot)}
  // Bind the bytes actually painted by the bridge's second context, not only
  // the first/final contexts. This equality is synchronous after final proof.
- pub(crate) fn require_painted_accounts(&self,painted:&[String])->Result<()>{
-  if painted!=self.account_html.as_slice(){bail!("Search painted account facts differ from retained component grant")}Ok(())
+ pub(crate) fn finish_accounts(&self,painted:&mut [String])->Result<()>{
+  if painted!=self.account_html.as_slice() || painted.len()!=self.visibility.len(){
+   bail!("Search painted account facts differ from retained component grant")
+  }
+  // Claude: an empty slot preserves PHP's raw cursor and response cardinality.
+  // Never skip source/paint verification, even for a suppressed row.
+  for (row,visible) in painted.iter_mut().zip(&self.visibility){
+   if !*visible {row.clear();}
+  }
+  Ok(())
  }
 
- pub(crate) async fn require_current(&self,db:&Client)->Result<()> {
-  self.require_ordered_current(db).await?;
-  let after=self.raw_scope.read(db).await?;
-  crate::search_context::selection::final_facts::Scope::require_same(&self.raw_snapshot,&after,Some(&self.viewer_profile))
- }
  pub(crate) async fn require_ordered_current(&self,db:&Client)->Result<()> {
+  if self.checked_visibility(db).await?!=self.visibility{bail!("Search account policy changed during paint")}
+  Ok(())
+ }
+ async fn checked_visibility(&self,db:&Client)->Result<Vec<bool>> {
   if !self.tags.is_empty(){
    let current=current_tags(db,self.owner,&self.actor,&self.key,&self.descriptor).await?;
    let names:Vec<(&str,bool)>=self.tags.iter().map(|tag|(super::text(tag,"name"),crate::library::card::boolean(tag,"following"))).collect();
@@ -64,12 +74,14 @@ impl ComponentsGrant {
   if owner.get::<_,String>(0)!=self.actor||owner.get::<_,String>(1)!=self.key{bail!("Search component owner identity changed")}
   for (index,account) in self.accounts.iter().enumerate(){context.require_source(account,&self.descriptor.account_sources[index])?;}
   let source_refs=self.descriptor.account_sources.iter().map(|provider|context.source_policy_refs(provider)).collect::<Vec<_>>();
-  crate::search_context::require_component_accounts(db,self.owner,&self.actor,&self.key,&self.accounts,&source_refs).await?;
+  let visible=crate::search_context::component_account_visibility(db,self.owner,&self.actor,&self.key,&self.accounts,&source_refs).await?;
   for (index,account) in self.accounts.iter().enumerate(){
    context.require_source(account,&self.descriptor.account_sources[index])?;
    if crate::search_render::render_account(&context.resolve_account(account)?)!=self.account_html[index]{bail!("Search account relationship/presentation changed")}
   }
-  Ok(())
+  // Mixed results retain whole-batch refusal before any preview work.
+  if self.descriptor.section!="accounts" && visible.contains(&false){bail!("Search account policy changed")}
+  Ok(visible)
  }
 }
 

@@ -18,19 +18,9 @@ use super::sync::{fan_out, verified, Settings};
 
 const RUN_SECS: u64 = 45;
 
-async fn blocked_keys(db: &Client) -> HashSet<String> {
-    let ready = db
-        .query_one("SELECT to_regclass('public.nostr_blocks') IS NOT NULL", &[])
-        .await
-        .map(|r| r.get::<_, bool>(0))
-        .unwrap_or(false);
-    if !ready {
-        return HashSet::new();
-    }
-    match db.query("SELECT pubkey FROM nostr_blocks", &[]).await {
-        Ok(rows) => rows.iter().map(|r| r.get::<_, String>(0)).collect(),
-        Err(_) => HashSet::new(),
-    }
+async fn blocked_keys(db: &Client) -> Result<HashSet<String>> {
+    db.query("SELECT pubkey FROM nostr_blocks", &[]).await?
+        .iter().map(|r| Ok(r.try_get::<_, &str>(0)?.trim().to_ascii_lowercase())).collect()
 }
 
 /// `rows` = (note id, likes, reposts, replies) in nostr.wine's order.
@@ -57,7 +47,7 @@ pub async fn trending_cards(db: &Client, rows: &[(String, i64, i64, i64)], now: 
     if rejected > 0 {
         tracing::warn!(rejected, "trending nostr notes failed verification");
     }
-    let blocked = blocked_keys(db).await;
+    let blocked = blocked_keys(db).await?;
     let authors: Vec<String> = notes
         .values()
         .map(|ev| ev.pubkey.clone())
