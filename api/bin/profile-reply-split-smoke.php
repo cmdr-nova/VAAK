@@ -7,6 +7,7 @@ declare(strict_types=1);
  * No Postgres, Redis, or worker.
  */
 require_once __DIR__ . '/migration-reference-functions.php';
+require_once __DIR__ . '/classic-profile-page-reference.php';
 
 $root = dirname(__DIR__, 2);
 $failures = [];
@@ -39,9 +40,9 @@ function ap_redis_json_set(string $key, array $value, int $ttlSeconds): bool
 }
 
 reference_load($root . '/api/ap-db.php', [
+    'ap_outbox_prefix_pattern',
     'ap_outbox_note_is_reply',
     'ap_outbox_note_on_public_profile',
-    'ap_outbox_replies_list_page',
     'ap_outbox_replies_count',
     'ap_outbox_count_for_actor',
     'ap_outbox_count_all_for_actor',
@@ -98,7 +99,7 @@ $check(str_contains($replySql, "COALESCE(visibility,'public')='public'"), 'reply
 $check(str_contains($totalSql, "COALESCE(visibility,'public')='public'"), 'profile total is public-only');
 $check(!str_contains($replySql, 'Mention') && !str_contains($replySql, 'mention'), 'reply count drops mention and hashtag scans');
 $check(!str_contains($totalSql, 'in_reply_to'), 'public total does not filter replies itself');
-$check($allSql === "SELECTCOUNT(*)FROMoutbox_notesWHEREidLIKE?", 'Your Posts still counts every visibility');
+$check($allSql === "SELECTCOUNT(*)FROMoutbox_notesWHEREidLIKE?ESCAPE'!'", 'Your Posts still counts every visibility');
 $check(!str_contains($php, 'ap_outbox_note_is_reply_or_mention'), 'mention classifier is gone');
 $check(!str_contains($php, 'reply-count:v1'), 'reply cache key moved to v2');
 
@@ -172,7 +173,7 @@ $GLOBALS['redis'] = [];
 $GLOBALS['redis_gets'] = [];
 $GLOBALS['redis_sets'] = [];
 $GLOBALS['redis_pass'] = false;
-$check(ap_outbox_replies_count('') === 0 && ap_outbox_count_for_actor(' ') === 0 && ap_outbox_replies_list_page('', 10, 0) === [], 'blank actor counts are zero');
+$check(ap_outbox_replies_count('') === 0 && ap_outbox_count_for_actor(' ') === 0 && classic_profile_page_reference('replies', '', 10, 0) === [], 'blank actor counts are zero');
 $replies = ap_outbox_replies_count('Juno_Flux');
 $total = ap_outbox_count_for_actor('Juno_Flux');
 $profileGets = $GLOBALS['redis_gets'];
@@ -182,7 +183,7 @@ $check($total === 5, 'public total skips local-only and private notes, got ' . $
 $check($posts === 2, 'Posts keeps top-level hashtag and mention posts, got ' . $posts);
 $all = ap_outbox_count_all_for_actor($actor);
 $check($all === 7, 'Your Posts count keeps local-only and private notes, got ' . $all);
-$listed = array_map(static fn(array $row): string => (string) $row['id'], ap_outbox_replies_list_page($actor, 20, 0));
+$listed = array_map(static fn(array $row): string => (string) $row['id'], classic_profile_page_reference('replies', $actor, 20, 0));
 $check($listed === [$prefix . 'reply-mention', $prefix . 'reply-hashtag', $prefix . 'reply'], 'replies tab lists real replies that also have hashtags or mentions');
 $check(!in_array($prefix . 'hashtag', $listed, true) && !in_array($prefix . 'mention', $listed, true), 'top-level hashtag and mention posts stay off the replies list');
 $check(!in_array('vaak:profile:reply-count:v1:' . $actor, $profileGets, true), 'reply count does not read the v1 cache');

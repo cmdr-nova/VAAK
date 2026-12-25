@@ -398,7 +398,7 @@ async fn fetch_outbox_tab(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<OutboxPaintRow>> {
-    let like = format!("{prefix}%");
+    let like = crate::profile_source::outbox_prefix_pattern(prefix);
     // Match the PHP profile page provider. NULL and blank in_reply_to are
     // posts, and so is a self-reply (a thread continuation), which the
     // self-thread planner below groups under its parent. Every reply,
@@ -409,7 +409,7 @@ async fn fetch_outbox_tab(
                 "SELECT id, COALESCE(published::text, ''), COALESCE(content, ''),
                         COALESCE(raw_create_json, ''), COALESCE(in_reply_to, '')
                  FROM outbox_notes
-                 WHERE id LIKE $1 AND COALESCE(visibility, 'public') = 'public' AND raw_create_json LIKE '%\"attachment\"%'
+                 WHERE id LIKE $1 ESCAPE '!' AND COALESCE(visibility, 'public') = 'public' AND raw_create_json LIKE '%\"attachment\"%'
                  ORDER BY published DESC
                  LIMIT $2 OFFSET $3",
                 &[&like, &limit, &offset],
@@ -426,7 +426,7 @@ async fn fetch_outbox_tab(
                 "SELECT id, COALESCE(published::text, ''), COALESCE(content, ''),
                         COALESCE(raw_create_json, ''), COALESCE(in_reply_to, '')
                  FROM outbox_notes
-                 WHERE id LIKE $1 AND COALESCE(visibility, 'public') = 'public'
+                 WHERE id LIKE $1 ESCAPE '!' AND COALESCE(visibility, 'public') = 'public'
                    AND TRIM(COALESCE(in_reply_to, '')) <> ''
                  ORDER BY published DESC
                  LIMIT $2 OFFSET $3",
@@ -438,14 +438,14 @@ async fn fetch_outbox_tab(
         _ => {
             debug_assert_eq!(
                 crate::profile_source::PROFILE_POSTS_REPLY_SQL,
-                "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%'))"
+                "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%') ESCAPE '!')"
             );
             db.query(
                 "SELECT id, COALESCE(published::text, ''), COALESCE(content, ''),
                         COALESCE(raw_create_json, ''), COALESCE(in_reply_to, '')
                  FROM outbox_notes
-                 WHERE id LIKE $1 AND COALESCE(visibility, 'public') = 'public'
-                   AND (TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%'))
+                 WHERE id LIKE $1 ESCAPE '!' AND COALESCE(visibility, 'public') = 'public'
+                   AND (TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%') ESCAPE '!')
                  ORDER BY published DESC
                  LIMIT $2 OFFSET $3",
                 &[&like, &limit, &offset],
@@ -1053,6 +1053,43 @@ pub async fn fetch_outbox_statuses_by_uris(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires PROFILE_TEST_DATABASE_URL for temporary tables"]
+    async fn literal_profile_owner_in_both_providers() -> Result<()> {
+        let url = std::env::var("PROFILE_TEST_DATABASE_URL")?;
+        let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        db.batch_execute(r#"
+            CREATE TEMP TABLE outbox_notes (id text, published text, content text,
+                raw_create_json text, in_reply_to text, visibility text);
+            CREATE TEMP TABLE masto_statuses (note_id text, local_id bigint,
+                spoiler_text text, sensitive integer, visibility text, content_text text);
+            INSERT INTO outbox_notes
+            SELECT 'https://mkultra.monster/users/' || name || '/notes/' || suffix,
+                   stamp, '', raw, parent, 'public'
+            FROM (VALUES ('a_b'), ('axb')) actors(name)
+            CROSS JOIN (VALUES
+                ('post','1','{"attachment":[]}',NULL),
+                ('reply','2','{}','https://mkultra.monster/users/axb/notes/post'),
+                ('thread','3','{}','https://mkultra.monster/users/a_b/notes/post')
+            ) notes(suffix,stamp,raw,parent);
+        "#).await?;
+        let prefix = "https://mkultra.monster/users/a_b/";
+        for (tab, suffixes) in [
+            ("posts", vec!["thread", "post"]),
+            ("replies", vec!["thread", "reply"]),
+            ("media", vec!["post"]),
+        ] {
+            let expected: Vec<_> = suffixes.iter().map(|s| format!("{prefix}notes/{s}")).collect();
+            let painted = fetch_outbox_tab(&db, prefix, tab, 10, 0).await?;
+            assert_eq!(painted.into_iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            let selected = crate::profile_source::select(&db, "a_b", prefix, tab, 10, 0).await?;
+            let ids: Vec<_> = selected.rows().iter().map(|row| row["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, expected);
+        }
+        Ok(())
+    }
 
     /// Seeded by hand: a cached Fediverse boost, an uncached one, and a cached
     /// Bluesky repost (see the PR for the seed SQL). Run with

@@ -114,11 +114,11 @@ pub async fn fetch_newer_home(
     }
 
     // Own outbox notes.
-    let prefix = format!("{owner_actor}/notes/%");
+    let prefix = format!("{owner_actor}/notes/");
     let outbox_rows = db
         .query(
             "SELECT id, published FROM outbox_notes
-             WHERE id LIKE $1 AND published > $2
+             WHERE id ^@ $1 AND published > $2
              ORDER BY published DESC
              LIMIT $3",
             &[&prefix, &since_at, &limit],

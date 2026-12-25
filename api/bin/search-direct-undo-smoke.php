@@ -6,6 +6,7 @@ putenv('VAAK_LIBRARY_NATIVE_RENDER=0');
 require_once dirname(__DIR__).'/ap-library-native.php';
 ob_start();require __DIR__.'/search-render-reference-capture.php';
 $captures=json_decode((string)ob_get_clean(),true,512,JSON_THROW_ON_ERROR)['captures'];
+reference_load(dirname(__DIR__) . '/ap-db.php', ['ap_outbox_prefix_pattern']);
 reference_load(dirname(__DIR__).'/ap-db.php',['ap_events_mark_interaction_undone','ap_events_mark_object_deleted','ap_mention_interaction_object_id','ap_mention_soft_delete_interaction']);
 $socket=getenv('LIBRARY_FIXTURE_SOCKET');
 if($socket){

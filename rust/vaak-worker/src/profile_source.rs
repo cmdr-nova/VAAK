@@ -40,10 +40,10 @@ async fn secondary_owner(db:&Client,key:&str,actor:&str)->Result<Option<Value>>{
 async fn secondary_rows(db:&Client,key:&str,owner:i64,kind:&str)->Result<(Vec<Value>,Vec<Value>,Vec<Value>)>{
  if owner<1{return Ok((vec![],vec![],vec![]))}
  if kind=="pinned"{
-  let prefix=format!("https://mkultra.monster/users/{key}/notes/%");let rows=db.query("SELECT to_jsonb(s) FROM masto_pins p INNER JOIN masto_statuses s ON s.local_id=p.status_local_id WHERE p.owner_user_id=$1::bigint AND s.note_id LIKE $2 ORDER BY p.pinned_at DESC LIMIT 5",&[&owner,&prefix]).await?.into_iter().map(|row|row.get(0)).collect();return Ok((rows,vec![],vec![]))
+  let prefix=outbox_prefix_pattern(&format!("https://mkultra.monster/users/{key}/notes/"));let rows=db.query("SELECT to_jsonb(s) FROM masto_pins p INNER JOIN masto_statuses s ON s.local_id=p.status_local_id WHERE p.owner_user_id=$1::bigint AND s.note_id LIKE $2 ESCAPE '!' ORDER BY p.pinned_at DESC LIMIT 5",&[&owner,&prefix]).await?.into_iter().map(|row|row.get(0)).collect();return Ok((rows,vec![],vec![]))
  }
  let asks:Vec<Value>=db.query("SELECT jsonb_build_object('answer_note_id',answer_note_id,'question',question,'asker_actor',asker_actor,'created_at',created_at) FROM ap_asks WHERE owner_user_id=$1::bigint AND answered=1 AND answer_note_id IS NOT NULL AND answer_note_id<>'' ORDER BY created_at DESC LIMIT 200",&[&owner]).await?.into_iter().map(|row|row.get(0)).collect();
- let prefix=format!("https://mkultra.monster/users/{key}/%");let preload:Vec<Value>=db.query("SELECT to_jsonb(n) FROM outbox_notes n WHERE id LIKE $1 ORDER BY published DESC LIMIT 80",&[&prefix]).await?.into_iter().map(|row|row.get(0)).collect();
+ let prefix=outbox_prefix_pattern(&format!("https://mkultra.monster/users/{key}/"));let preload:Vec<Value>=db.query("SELECT to_jsonb(n) FROM outbox_notes n WHERE id LIKE $1 ESCAPE '!' ORDER BY published DESC LIMIT 80",&[&prefix]).await?.into_iter().map(|row|row.get(0)).collect();
  let known=preload.iter().filter_map(|row|row["id"].as_str()).map(|id|id.trim_end_matches('/')).collect::<std::collections::HashSet<_>>();
  let missing_ids=asks.iter().filter_map(|ask|ask["answer_note_id"].as_str()).map(|id|id.trim_end_matches('/')).filter(|id|!id.is_empty()&&!known.contains(id)).flat_map(|id|[id.to_owned(),format!("{id}/")]).collect::<Vec<_>>();
  let missing=if missing_ids.is_empty(){vec![]}else{db.query("SELECT to_jsonb(n) FROM outbox_notes n WHERE id=ANY($1)",&[&missing_ids]).await?.into_iter().map(|row|row.get(0)).collect()};Ok((asks,preload,missing))
@@ -108,12 +108,25 @@ pub(crate) fn profile_scroll_status(has_more: bool) -> &'static str {
     if has_more { "Scroll for more…" } else { "End of profile" }
 }
 
+/// Match PHP ap_outbox_prefix_pattern. The only wildcard is the trailing %.
+pub(crate) fn outbox_prefix_pattern(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 2);
+    for ch in prefix.chars() {
+        if matches!(ch, '!' | '_' | '%') {
+            pattern.push('!');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// NULL and blank `in_reply_to` are posts, and so is a self-reply: a note
 /// whose parent is one of the same account's own notes (a thread
 /// continuation), like Mastodon and Bluesky profiles. `$1` is the profile's
 /// `https://mkultra.monster/users/{key}/%` id prefix, so the self-reply test
 /// is that prefix plus `notes/`. Self-replies also stay on Replies.
-pub(crate) const PROFILE_POSTS_REPLY_SQL: &str = "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%'))";
+pub(crate) const PROFILE_POSTS_REPLY_SQL: &str = "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%') ESCAPE '!')";
 /// Any other `in_reply_to` is a reply, including whitespace-padded URLs.
 pub(crate) const PROFILE_REPLIES_REPLY_SQL: &str = "TRIM(COALESCE(in_reply_to, '')) <> ''";
 pub(crate) async fn select(db:&Client,key:&str,actor:&str,tab:&str,limit:i64,offset:i64)->Result<SelectedProfilePage>{
@@ -127,8 +140,8 @@ pub(crate) async fn select(db:&Client,key:&str,actor:&str,tab:&str,limit:i64,off
         db.query("SELECT to_jsonb(e) FROM (SELECT DISTINCT ON(object_id) * FROM events WHERE type='Announce' AND actor_id IN ($1,$2) ORDER BY object_id,CASE WHEN action_taken='boost_ok' THEN 0 ELSE 1 END,created_at DESC,id DESC) e ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4",&[&actor,&slash,&(limit+1),&offset]).await?
     }else{
         let predicate=match tab{"posts"=>PROFILE_POSTS_REPLY_SQL,"replies"=>PROFILE_REPLIES_REPLY_SQL,"media"=>"raw_create_json LIKE '%\"attachment\"%'",_=>bail!("invalid canonical profile tab")};
-        let prefix=format!("https://mkultra.monster/users/{key}/%");
-        db.query(&format!("SELECT to_jsonb(n) FROM outbox_notes n WHERE id LIKE $1 AND COALESCE(visibility,'public')='public' AND {predicate} ORDER BY published DESC LIMIT $2 OFFSET $3"),&[&prefix,&(limit+1),&offset]).await?
+        let prefix=outbox_prefix_pattern(&format!("https://mkultra.monster/users/{key}/"));
+        db.query(&format!("SELECT to_jsonb(n) FROM outbox_notes n WHERE id LIKE $1 ESCAPE '!' AND COALESCE(visibility,'public')='public' AND {predicate} ORDER BY published DESC LIMIT $2 OFFSET $3"),&[&prefix,&(limit+1),&offset]).await?
     }.into_iter().map(|row|row.get(0)).collect();
     let more=rows.len()>limit as usize;rows.truncate(limit as usize);
     let page=crate::profile_context::ProfilePage::from_current_ledger(offset,limit,rows.len(),more,SourceLedger{table,rows:rows.clone(),actor_key:key.into(),source_actor:selected_actor.clone(),ordinals:None,secondary:None,digest:Default::default()})?;
@@ -182,8 +195,14 @@ mod tests {
   assert_eq!(profile_scroll_status(false), "End of profile");
  }
  #[test]
+ fn prefix_only_matches_literal_actor() {
+  assert_eq!(outbox_prefix_pattern("users/a_b/"), "users/a!_b/%");
+  assert_eq!(outbox_prefix_pattern("users/a!%/"), "users/a!!!%/%");
+ }
+
+ #[test]
  fn profile_reply_predicates_match_the_count_rule() {
-  assert_eq!(PROFILE_POSTS_REPLY_SQL, "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%'))");
+  assert_eq!(PROFILE_POSTS_REPLY_SQL, "(TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim($1, '%') || 'notes/%') ESCAPE '!')");
   assert_eq!(PROFILE_REPLIES_REPLY_SQL, "TRIM(COALESCE(in_reply_to, '')) <> ''");
   let html = include_str!("profile_html.rs");
   assert!(html.contains(PROFILE_POSTS_REPLY_SQL) && html.contains(PROFILE_REPLIES_REPLY_SQL));

@@ -2973,6 +2973,24 @@ $vaakAdminOnlyActions = [
                 }
             }
         }
+    } elseif ($action === 'refresh_profile_instance') {
+        $view = 'profile';
+        if (!defined('AP_INBOX_LIB_ONLY')) {
+            define('AP_INBOX_LIB_ONLY', true);
+        }
+        require_once __DIR__ . '/ap-inbox.php';
+        $host = $_POST['instance_host'] ?? '';
+        try {
+            $fan = ap_publish_profile_update((string) ($vaakUser['actor_key'] ?? ''), true,
+                is_string($host) ? $host : '', $vaakOwnerId);
+            if (!empty($fan['ok'])) {
+                $notice = 'Profile refresh queued for ' . $fan['host'] . '. The remote server decides when to update its cache.';
+            } else {
+                $error = $fan['error'] ?? 'Could not queue the profile refresh.';
+            }
+        } catch (Throwable $e) {
+            $error = 'Could not confirm the profile refresh. Please try again later.';
+        }
     } elseif ($action === 'repush_profile') {
         $view = 'profile';
         if (!defined('AP_INBOX_LIB_ONLY')) {
@@ -2983,10 +3001,10 @@ $vaakAdminOnlyActions = [
             ? ap_publish_profile_update($vaakActorKey)
             : ap_cmdr_publish_profile_update($vaakActorKey);
         if (!empty($fan['ok'])) {
-            $notice = 'Profile Update pushed (no movedTo). Delivered to ' . (int) ($fan['delivered'] ?? 0)
+            $notice = 'Profile Update delivered to ' . (int) ($fan['delivered'] ?? 0)
                 . ' inbox(es)' . (!empty($fan['queued']) ? ', ' . (int) $fan['queued'] . ' more queued' : '') . ' — followers'
                 . ' + known remote shared inboxes'
-                . '. Remotes that still show “moved” should clear after they process the Update or re-fetch the actor.';
+                . '. Remote servers decide when to refresh their caches.';
         } else {
             $error = $fan['error'] ?? 'Profile re-push failed.';
         }
@@ -10509,14 +10527,18 @@ function admin_home_signal_actor_weights(int $ownerUserId): array
     }
 }
 
-/** The Home owner's own actor URL (no trailing slash), or ''. */
+/** Request-local owner identity shared by Home and card menus. Never cache moderation decisions here. */
 function admin_home_owner_actor(int $ownerUserId): string
 {
     static $cache = [];
     if ($ownerUserId < 1 || !function_exists('ap_db_owner_actor_id_for_user_id')) {
         return '';
     }
-    return $cache[$ownerUserId] ??= ap_db_owner_actor_id_for_user_id($ownerUserId);
+    if (isset($cache[$ownerUserId])) return $cache[$ownerUserId];
+    $actor = ap_db_owner_actor_id_for_user_id($ownerUserId);
+    // A transient lookup failure should not suppress later self checks.
+    if ($actor !== '') $cache[$ownerUserId] = $actor;
+    return $actor;
 }
 
 /**
@@ -10633,7 +10655,8 @@ function admin_home_foaf_actor_weights(int $ownerUserId): array
     if ($ownerUserId < 1) {
         return [];
     }
-    $redisKey = 'vaak:recommend:v1:foaf:' . $ownerUserId;
+    // Retire entries computed from a possibly different shell actor.
+    $redisKey = 'vaak:recommend:v2:foaf:' . $ownerUserId;
     if (function_exists('ap_redis_json_get')) {
         $cached = ap_redis_json_get($redisKey);
         if (is_array($cached)) {
@@ -10641,12 +10664,8 @@ function admin_home_foaf_actor_weights(int $ownerUserId): array
         }
     }
     try {
-        $ownerActor = rtrim((string) ($GLOBALS['vaak_actor_id'] ?? ''), '/');
-        if ($ownerActor === '' || !str_starts_with($ownerActor, 'https://')) {
-            $stOwner = ap_db()->prepare('SELECT actor_id FROM ap_users WHERE id = ? LIMIT 1');
-            $stOwner->execute([$ownerUserId]);
-            $ownerActor = rtrim((string) ($stOwner->fetchColumn() ?: ''), '/');
-        }
+        // Match ranked_warm.rs by using the requested owner's follow graph.
+        $ownerActor = admin_home_owner_actor($ownerUserId);
         if ($ownerActor === '' || !str_starts_with($ownerActor, 'https://')) {
             return [];
         }
@@ -12306,11 +12325,11 @@ function admin_tl_lean_ranked_warm(string $view, array $following, string $cache
             try {
                 $st = $db->prepare(
                     "SELECT * FROM outbox_notes
-                     WHERE id LIKE ?
+                     WHERE id LIKE ? ESCAPE '!'
                      ORDER BY published DESC
                      LIMIT 40"
                 );
-                $st->execute([$self . '/notes/%']);
+                $st->execute([ap_outbox_prefix_pattern($self . '/notes/')]);
                 foreach ($st->fetchAll() ?: [] as $nrow) {
                     if (!is_array($nrow)) {
                         continue;
@@ -13118,7 +13137,7 @@ function admin_tl_extend_ranked(string $view, array $following, array $ranked, i
 
     if ($view === 'feed') {
         try {
-            $ownActorLike = '%mkultra.monster/users/' . vaak_actor_key() . '%';
+            $ownActor = 'https://mkultra.monster/users/' . vaak_actor_key();
             $st = $db->prepare(
                 "SELECT * FROM events
                  WHERE type IN ('Create', 'Quote', 'QuotePost')
@@ -13129,12 +13148,12 @@ function admin_tl_extend_ranked(string $view, array $following, array $ranked, i
                      OR (spoiler_text IS NOT NULL AND spoiler_text != '')
                      OR (sensitive IS NOT NULL AND sensitive != 0)
                    )
-                   AND (actor_id IS NULL OR actor_id NOT LIKE ?)
+                   AND (actor_id IS NULL OR actor_id NOT IN (?, ?))
                    AND (created_at < ? OR (created_at = ? AND id < ?))
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?"
             );
-            $st->execute([$ownActorLike, $beforeAt, $beforeAt, max(0, $beforeId), $want * 2]);
+            $st->execute([$ownActor, $ownActor . '/', $beforeAt, $beforeAt, max(0, $beforeId), $want * 2]);
             $rows = $st->fetchAll() ?: [];
         } catch (Throwable $e) {
             error_log('[ap-admin] feed extend: ' . $e->getMessage());
@@ -13758,12 +13777,12 @@ if (!$wantNewerPoll && !$adminTlFromCache && ($view === 'home' || ($isPartial &&
         $stOb = $db->prepare(
             "SELECT * FROM outbox_notes
              WHERE id LIKE 'https://mkultra.monster/users/%'
-               AND id NOT LIKE ?
+               AND id NOT LIKE ? ESCAPE '!'
                AND COALESCE(kind, 'compose') <> 'blog'
                AND COALESCE(visibility, 'public') IN ('public', 'unlisted', 'local')
              ORDER BY published DESC LIMIT 40"
         );
-        $stOb->execute(['https://mkultra.monster/users/' . $vaakActorKey . '/%']);
+        $stOb->execute([ap_outbox_prefix_pattern('https://mkultra.monster/users/' . $vaakActorKey . '/')]);
         foreach ($stOb->fetchAll() ?: [] as $n) {
             if ($localAdded >= 40) {
                 break;
@@ -14544,9 +14563,9 @@ if (empty($GLOBALS['vaak_guest_profile']) && (int) ($vaakOwnerId ?? 0) > 0
         $phyrianPendingNav = 0;
     }
 }
-// Profile shells discard the left rail. Skip the 200-row draft scan.
-if (empty($GLOBALS['vaak_profile_shell']) && function_exists('ap_blog_posts_list')) {
-    $draftsCountNav += count(array_filter(ap_blog_posts_list($vaakActorKey, false, 200), static fn(array $row): bool => (string) ($row['status'] ?? '') === 'draft'));
+// Profile shells omit the rail. At 99+ blog drafts cannot change the badge.
+if (empty($GLOBALS['vaak_profile_shell']) && $draftsCountNav < 100 && function_exists('ap_blog_draft_badge_count')) {
+    $draftsCountNav += ap_blog_draft_badge_count((int) $vaakOwnerId, (string) $vaakActorKey);
 }
 $profile = ap_profile_get($vaakActorKey);
 
@@ -14614,15 +14633,6 @@ function admin_mascot_empty(string $message, string $variant = 'neutral'): strin
 {
     $variant = in_array($variant, ['neutral', 'welcome', 'error'], true) ? $variant : 'neutral';
     return '<div class="mascot-empty"><img src="/api/assets/mascot/vaak-' . $variant . '.png" alt=""><span>' . h($message) . '</span></div>';
-}
-
-function admin_blog_excerpt(string $markdown, int $limit = 420): string
-{
-    $plain = trim(html_entity_decode(strip_tags($markdown), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
-    $plain = preg_replace('/^\s{0,3}#+\s*/m', '', $plain) ?? $plain;
-    $plain = preg_replace('/\[([^\]]+)\]\([^\)]+\)/', '$1', $plain) ?? $plain;
-    $plain = preg_replace('/\s+/u', ' ', $plain) ?? $plain;
-    return function_exists('mb_strimwidth') ? mb_strimwidth($plain, 0, $limit, '…') : substr($plain, 0, $limit);
 }
 
 function admin_blog_markdown_html(string $markdown): string
@@ -20197,30 +20207,6 @@ function admin_federated_timeline_item_allowed(array $item): bool
     return true;
 }
 
-/** Viewer preference: highlight anti-AI posters. Removed from the UI. */
-function admin_viewer_anti_ai_enabled(): bool
-{
-    return false;
-}
-
-/** Cheap heuristic: current post text contains slop/clanker (etc.). */
-function admin_text_looks_anti_ai(string $text): bool
-{
-    return function_exists('ap_text_looks_anti_ai')
-        ? ap_text_looks_anti_ai($text)
-        : ($text !== '' && (bool) preg_match('/\b(?:slop|clankers?)\b/iu', $text));
-}
-
-/**
- * Small timeline tag when viewer opted in and either:
- * - this actor is marked from cached posts (≥3 slang hits), or
- * - this specific post matches the heuristic (early signal before mark).
- */
-function admin_anti_ai_tag_html(string $text, ?string $actorId = null): string
-{
-    return '';
-}
-
 /**
  * Wrap post body + media + quotes + link cards so long posts can fold as one unit.
  */
@@ -20836,7 +20822,7 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
             && $qStatusPlain === ''
             && function_exists('ap_bsky_post_preview_from_url')
             && function_exists('ap_bsky_at_uri_from_any_url')
-            && ap_bsky_at_uri_from_any_url($quotedStatusUrl) !== null
+            && ap_bsky_at_uri_from_any_url($quotedStatusUrl, false) !== null
         ) {
             $ownerForBsky = function_exists('admin_owner_user_id') ? admin_owner_user_id() : 0;
             $quotedBsky = ap_bsky_post_preview_from_url($quotedStatusUrl, $ownerForBsky, false);
@@ -20930,7 +20916,6 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
                   <?php if ($isOtherLocal): ?>
                     <span class="tag" title="Posted by another account on this instance">local</span>
                   <?php endif; ?>
-                  <?= admin_anti_ai_tag_html($summaryRaw, $aid !== '' ? $aid : null) ?>
                 </div>
                 <div class="meta">
                   <?= h((string) $e['host']) ?>
@@ -21242,16 +21227,6 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
     }
 }
 
-/** True when host is this VAAK/home instance (never offer "Block instance" for it). */
-function admin_is_home_instance_host(?string $host): bool
-{
-    $host = strtolower(trim((string) $host));
-    if ($host === '') {
-        return false;
-    }
-    return $host === 'mkultra.monster' || str_ends_with($host, '.mkultra.monster');
-}
-
 /** Return the current server-wide actor control without querying per menu item. */
 function admin_global_actor_control(string $actorId): ?array
 {
@@ -21327,23 +21302,6 @@ function admin_is_local_admin_actor(string $actorId): bool
         }
     }
     return isset($admins[$actorId]);
-}
-
-function admin_global_domain_control(string $host): ?array
-{
-    static $controls = null;
-    if ($controls === null) {
-        $controls = [];
-        foreach (function_exists('ap_block_list') ? ap_block_list() : [] as $row) {
-            if (($row['scope'] ?? '') === 'domain') {
-                $controls[strtolower((string) ($row['value'] ?? ''))] = $row;
-            }
-        }
-    }
-    $key = strtolower(trim($host));
-    return $key !== '' && isset($controls[$key]) && is_array($controls[$key])
-        ? $controls[$key]
-        : null;
 }
 
 /** True when an overflow "Remote" target is this instance's own actor or note. */
@@ -21436,18 +21394,10 @@ function block_quick_actions(?string $actorId, ?string $host, string $returnView
     $isLocal = $actorId !== '' && function_exists('vaak_is_local_url') && vaak_is_local_url($actorId);
     $isSelf = $actorId !== '' && function_exists('vaak_actor_id')
         && rtrim(vaak_actor_id(), '/') === $actorId;
-    // Owner bind may lag vaak_actor_id() on some paints — also match ap_users row.
+    // Shell binding may lag the account. Share one actor lookup per owner
+    // across the page, including nested cards, without sharing viewer state.
     if (!$isSelf && $actorId !== '' && $ownerUserId > 0 && function_exists('ap_db')) {
-        try {
-            $ownSt = ap_db()->prepare('SELECT actor_id FROM ap_users WHERE id = ? LIMIT 1');
-            $ownSt->execute([$ownerUserId]);
-            $ownActor = rtrim((string) ($ownSt->fetchColumn() ?: ''), '/');
-            if ($ownActor !== '' && $ownActor === $actorId) {
-                $isSelf = true;
-            }
-        } catch (Throwable $e) {
-            // keep prior isSelf
-        }
+        $isSelf = admin_home_owner_actor($ownerUserId) === $actorId;
     }
     // Local admins must remain reachable for moderation. Personal blocks are
     // therefore never offered (or accepted) against an admin actor.
@@ -23838,7 +23788,6 @@ function admin_render_masto_status_card(
                       <span class="meta" title="<?= h((string) $st['edited_at']) ?>"> · edited</span>
                     <?php endif; ?>
                     <?php if (!empty($st['vaak_from_followed_tag'])): ?><span class="tag" title="Matched a hashtag you follow">followed tag</span><?php endif; ?>
-                    <?= admin_anti_ai_tag_html($plain, $actorRef !== '' ? $actorRef : null) ?>
                   <?php else: ?>
                     <span class="who"><?= admin_emoji_html($display, $actorRef !== '' ? $actorRef : null) ?><?php if (!$isLocal && admin_remote_account_is_bot($st['account'] ?? null, $actorRef) && !str_contains($display, '🤖')): ?> <span class="automated-badge" title="Automated account" aria-label="Automated account">🤖</span><?php endif; ?></span>
                     <?php if ($acct !== ''): ?><span class="meta"> @<?= h($acct) ?></span><?php endif; ?>
@@ -23848,7 +23797,6 @@ function admin_render_masto_status_card(
                       <span class="meta" title="<?= h((string) $st['edited_at']) ?>"> · edited</span>
                     <?php endif; ?>
                     <?php if (!empty($st['vaak_from_followed_tag'])): ?><span class="tag" title="Matched a hashtag you follow">followed tag</span><?php endif; ?>
-                    <?= admin_anti_ai_tag_html($plain, $actorRef !== '' ? $actorRef : null) ?>
                   <?php endif; ?>
                 </div>
                 <?php if ($isRss && $rssHost !== ''): ?>
@@ -23859,11 +23807,10 @@ function admin_render_masto_status_card(
             </div>
             <?php else: ?>
               <?php
-                // Mentions nest: author lives on the notif header. Audience /
-                // anti-AI chips only — no Bluesky/RSS network badges.
-                $embedChips = $isRss ? '' : admin_visibility_badge_html($isBsky ? 'public' : ($st['visibility'] ?? 'public'));
-                $embedChips .= admin_anti_ai_tag_html($plain, $actorRef !== '' ? $actorRef : null);
-                if (trim(strip_tags($embedChips)) !== '') {
+                // Claude: match notif_embed.rs and library_card.rs. Nested RSS has
+                // no badge. Other embedded posts retain their audience label.
+                if (!$isRss) {
+                    $embedChips = admin_visibility_badge_html($isBsky ? 'public' : ($st['visibility'] ?? 'public'));
                     echo '<div class="meta meta-row tweet-embed-chips" style="margin:.15rem 0 .35rem">' . $embedChips . '</div>';
                 }
               ?>
@@ -24015,7 +23962,7 @@ function admin_render_masto_status_card(
                   } elseif (is_string($st['vaak_bsky_uri'] ?? null) && str_starts_with((string) $st['vaak_bsky_uri'], 'at://')) {
                       $stBskyAt = (string) $st['vaak_bsky_uri'];
                   } elseif (function_exists('ap_bsky_at_uri_from_any_url')) {
-                      $converted = ap_bsky_at_uri_from_any_url($uri);
+                      $converted = ap_bsky_at_uri_from_any_url($uri, false);
                       if (is_string($converted) && str_starts_with($converted, 'at://')) {
                           $stBskyAt = $converted;
                       }
@@ -24266,7 +24213,7 @@ function admin_reblog_display_time(array $rb): string
     if ($objectId === '' || !function_exists('ap_bsky_at_uri_from_any_url') || !function_exists('ap_bsky_post_item_by_uri')) {
         return $created;
     }
-    $at = ap_bsky_at_uri_from_any_url($objectId);
+    $at = ap_bsky_at_uri_from_any_url($objectId, false);
     if (!is_string($at) || $at === '') {
         return $created;
     }
@@ -24349,7 +24296,7 @@ function admin_render_boost_card(array $rb, array $followingIds, string $returnV
     // reasonRepost header (original author + text/media), not an empty Fedi shell.
     if (admin_reblog_is_bsky($rb) && $objectId !== ''
         && function_exists('ap_bsky_at_uri_from_any_url') && function_exists('ap_bsky_post_item_by_uri')) {
-        $at = ap_bsky_at_uri_from_any_url($objectId);
+        $at = ap_bsky_at_uri_from_any_url($objectId, false);
         $item = is_string($at) && $at !== '' ? ap_bsky_post_item_by_uri($at) : null;
         if (is_array($item) && is_array($item['post'] ?? null)) {
             // Ensure reasonRepost is present so the card shows as a boost.
@@ -25231,7 +25178,6 @@ function admin_render_outbox_card(array $n, string $returnView): void
                   <?php if ($ownPinned): ?>
                     <span class="tag" style="margin-left:.35rem" title="Pinned on profile">pinned</span>
                   <?php endif; ?>
-                  <?= admin_anti_ai_tag_html($bodyPlain, $actor !== '' ? $actor : null) ?>
                 </div>
                 <div class="meta">mkultra.monster</div>
               </div>
@@ -25787,7 +25733,6 @@ function admin_render_bsky_feed_item(array $item, string $feedKey = 'following',
             <?php if ($displayCreated !== ''): ?>
               <span class="meta"> · <?= h(relative_time($displayCreated)) ?></span>
             <?php endif; ?>
-            <?= admin_anti_ai_tag_html($text, $authorDid !== '' ? $authorDid : null) ?>
             <?php if ($quote !== null): ?>
               <span class="tag" title="<?= $isQuoteBoost ? 'Quote post' : 'Quote with commentary' ?>">quote</span>
             <?php endif; ?>
@@ -26370,11 +26315,6 @@ function admin_bsky_thread_extract_at(string $object): ?string
     return null;
 }
 
-function admin_bsky_thread_like_literal(string $value): string
-{
-    return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $value);
-}
-
 /** Resolve only the requested identity, never a same-rkey cache fallback. */
 function admin_bsky_thread_target_uri(string $object, bool $allowNetwork = true): ?string
 {
@@ -26386,27 +26326,10 @@ function admin_bsky_thread_target_uri(string $object, bool $allowNetwork = true)
     if($rkey==='.'||$rkey==='..')return null;
     if(str_starts_with($actor,'did:'))$did=$actor;
     else{
-        if(ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME)==='pgsql'){
-            $q=ap_db()->prepare("SELECT bsky_uri FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ? AND lower(author_handle)=lower(?) LIMIT 2");
-            $q->execute([$rkey,$actor]);
-        }else{
-            $q=ap_db()->prepare("SELECT bsky_uri FROM bsky_posts WHERE lower(author_handle)=lower(?) AND bsky_uri LIKE ? ESCAPE '\\' LIMIT 2");
-            $q->execute([$actor,'%/app.bsky.feed.post/'.admin_bsky_thread_like_literal($rkey)]);
-        }
-        $matches=$q->fetchAll(PDO::FETCH_COLUMN);
-        if(count($matches)===1)return admin_bsky_thread_extract_at((string)$matches[0]);
-        // Notification Open links use the handle URL; the notification row
-        // keeps the post's at:// URI, so no handle lookup is needed.
-        $owner=function_exists('admin_owner_user_id')?(int)admin_owner_user_id():0;
-        if($owner>0){
-            try{
-                $q=ap_db()->prepare("SELECT activity_id FROM mentions WHERE owner_user_id=? AND object_id=? AND activity_id LIKE 'at://%' LIMIT 2");
-                $q->execute([$owner,$object]);
-                $found=$q->fetchAll(PDO::FETCH_COLUMN);
-                $at=count($found)===1?admin_bsky_thread_extract_at((string)$found[0]):null;
-                if(is_string($at)&&str_ends_with($at,'/app.bsky.feed.post/'.$rkey))return $at;
-            }catch(Throwable $e){}
-        }
+        // Historical notification URLs can also outlive a handle transfer.
+        // Direct notification AT URIs are already handled above.
+        $cached=ap_bsky_at_uri_from_https($object,0,false);
+        if(is_string($cached))return $cached;
         if(!$allowNetwork)return null;
         $r=ap_bsky_xrpc(AP_BSKY_PUBLIC_API,'com.atproto.identity.resolveHandle','GET',['handle'=>$actor],null,null,4);
         $did=!empty($r['ok'])?($r['json']['did']??null):null;
@@ -27187,10 +27110,10 @@ function admin_tl_fetch_newer(string $view, array $following, int $sinceTs, int 
             // posting never shows your own card until a hard refresh.
             $ownActor = rtrim((string) ($GLOBALS['vaak_actor_id'] ?? ''), '/');
             if ($ownActor !== '' && str_starts_with($ownActor, 'https://mkultra.monster/users/')) {
-                $prefix = $ownActor . '/notes/%';
+                $prefix = ap_outbox_prefix_pattern($ownActor . '/notes/');
                 $st = $db->prepare(
                     "SELECT * FROM outbox_notes
-                     WHERE id LIKE ?
+                     WHERE id LIKE ? ESCAPE '!'
                        AND published > ?
                      ORDER BY published DESC
                      LIMIT ?"
@@ -35080,6 +35003,20 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
         </form>
 
         <form class="composer" method="post" action="?view=profile" style="margin-top:1rem">
+          <input type="hidden" name="action" value="refresh_profile_instance">
+          <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+          <label for="profile-instance">Refresh my profile on one Fediverse instance</label>
+          <input type="text" name="instance_host" id="profile-instance" required maxlength="253"
+                 placeholder="social.example.org" autocapitalize="none" spellcheck="false" aria-describedby="profile-instance-help">
+          <p class="meta" id="profile-instance-help">Enter a hostname from a follower’s server or VAAK’s Wafrn directory.
+            VAAK sends your public profile, including any active account move, to that server’s shared inbox only.
+            The server may keep its cached handle.</p>
+          <div class="composer-actions">
+            <button class="btn btn-ghost" type="submit">Queue one refresh</button>
+          </div>
+        </form>
+
+        <form class="composer" method="post" action="?view=profile" style="margin-top:1rem">
           <input type="hidden" name="action" value="repush_profile">
           <div class="meta" style="margin-bottom:.75rem">
             <b style="color:var(--primary)">Re-push profile Update</b><br>
@@ -37472,10 +37409,10 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                       // has-more. Deep history continues via infinite-scroll partials.
                       $stOb = ap_db()->prepare(
                           "SELECT * FROM outbox_notes
-                          WHERE id LIKE ?
+                          WHERE id LIKE ? ESCAPE '!'
                            ORDER BY published DESC LIMIT 80"
                       );
-                      $stOb->execute(['https://mkultra.monster/users/' . $rpLocalKey . '/%']);
+                      $stOb->execute([ap_outbox_prefix_pattern('https://mkultra.monster/users/' . $rpLocalKey . '/')]);
                       $rpOutboxPosts = $stOb->fetchAll() ?: [];
                   } catch (Throwable $e) {
                       error_log('[ap-admin] remote_profile local outbox: ' . $e->getMessage());
@@ -37643,9 +37580,9 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                       $rpHost = parse_url($rpActor, PHP_URL_HOST);
                       $rpPath = trim((string) (parse_url($rpActor, PHP_URL_PATH) ?? ''), '/');
                       if (is_string($rpHost) && ($rpPath === '' || $rpPath === $rpHost || $rpPath === 'actor')) {
-                          $hostSql = "SELECT * FROM events WHERE type IN ('Create','Announce') AND actor_id LIKE ? AND (type = 'Announce' OR summary IS NOT NULL AND summary != '' OR media_urls IS NOT NULL AND media_urls != '' AND media_urls != '[]')
+                          $hostSql = "SELECT * FROM events WHERE type IN ('Create','Announce') AND actor_id LIKE ? ESCAPE '!' AND (type = 'Announce' OR summary IS NOT NULL AND summary != '' OR media_urls IS NOT NULL AND media_urls != '' AND media_urls != '[]')
                                ORDER BY id DESC LIMIT 80";
-                          $like = ['https://' . strtolower($rpHost) . '/%'];
+                          $like = [ap_outbox_prefix_pattern('https://' . strtolower($rpHost) . '/')];
                           if (function_exists('ap_db_execute_retry')) {
                               $st = ap_db_execute_retry($hostSql, $like);
                               $rpPosts = $st ? $st->fetchAll() : [];

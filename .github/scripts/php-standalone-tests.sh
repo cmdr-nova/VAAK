@@ -222,6 +222,10 @@ php_tests=(
   api/bin/masto-local-acct-smoke.php
   api/bin/notif-list-epoch-smoke.php
   api/bin/notif-page-speed-smoke.php
+  api/bin/notif-embed-audience-smoke.php
+  api/bin/profile-instance-refresh-smoke.php
+  api/bin/literal-account-isolation-smoke.php
+  api/bin/bsky-record-owner-smoke.php
   api/bin/notif-db-page-parity-smoke.php
   api/bin/notif-reply-content-smoke.php
   api/bin/notif-reply-preview-smoke.php
@@ -237,6 +241,7 @@ php_tests=(
   api/bin/pin-federation-behavior-smoke.php
   api/bin/public-doc-cache-smoke.php
   api/bin/pluraldawn-decode-smoke.php
+  api/bin/menu-owner-reads-smoke.php
   api/bin/post-single-overflow-smoke.php
   api/bin/privacy-moderation-smoke.php
   api/bin/profile-native-first-paint-empty-test.php

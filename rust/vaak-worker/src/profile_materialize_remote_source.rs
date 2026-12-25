@@ -60,8 +60,8 @@ pub(crate) async fn select_remote_ap(db:&Client,session:&dyn RemoteApSourceSessi
     let mut collector=if roots.is_empty(){vec![]}else{let key=json!({"actors":roots});let rows=Dependency::read(db,ORDINARY,&key).await?;dependencies.push(Dependency::new(ORDINARY,key,rows.clone()));rows};
     let(host,path)=remote_parts(&canonical)?;
     if path.is_empty()||path==host||path=="actor"{
-        const GATEWAY:&str="SELECT to_jsonb(e) FROM events e WHERE type IN ('Create','Announce') AND actor_id LIKE $1::jsonb->>'prefix' AND (type='Announce' OR summary IS NOT NULL AND summary!='' OR media_urls IS NOT NULL AND media_urls!='' AND media_urls!='[]') ORDER BY id DESC LIMIT 80";
-        let key=json!({"prefix":format!("https://{}/%",host.to_ascii_lowercase())});collector=Dependency::read(db,GATEWAY,&key).await?;dependencies.push(Dependency::new(GATEWAY,key,collector.clone()));
+        const GATEWAY:&str="SELECT to_jsonb(e) FROM events e WHERE type IN ('Create','Announce') AND actor_id ^@ ($1::jsonb->>'prefix') AND (type='Announce' OR summary IS NOT NULL AND summary!='' OR media_urls IS NOT NULL AND media_urls!='' AND media_urls!='[]') ORDER BY id DESC LIMIT 80";
+        let key=json!({"prefix":format!("https://{}/",host.to_ascii_lowercase())});collector=Dependency::read(db,GATEWAY,&key).await?;dependencies.push(Dependency::new(GATEWAY,key,collector.clone()));
     }
     let buckets=classify(&collector,&own_actor);let normalized=crate::library::card::php_trim(tab).to_ascii_lowercase();let tab=if matches!(normalized.as_str(),"posts"|"replies"|"boosts"|"media"){normalized}else{"posts".into()};let rows=buckets[&tab].clone();
     let page=SelectedRemoteApPage{requested,canonical,own_actor,owner:session.owner_id(),tab,aliases,collector,rows,buckets,ledger:ProjectionLedger{dependencies,static_counts:vec![]}};page.require_current(db,session).await?;Ok(page)

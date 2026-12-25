@@ -1109,10 +1109,9 @@ function ap_bsky_crosspost_by_note_id(string $noteId): ?array
 function ap_bsky_crosspost_by_uri(string $bskyUri, bool $allowOutboxScan = false): ?array
 {
     $bskyUri = trim($bskyUri);
-    // Accept bsky.app HTTPS and normalize to at:// when possible via map table scan of https… no —
-    // callers should normalize first. Also accept our stored at://.
+    // Outbox repair permission does not enable a remote handle lookup.
     if (str_starts_with($bskyUri, 'https://bsky.app/')) {
-        $resolved = ap_bsky_at_uri_from_https($bskyUri);
+        $resolved = ap_bsky_at_uri_from_https($bskyUri, 0, false);
         if ($resolved !== null) {
             $bskyUri = $resolved;
         }
@@ -1143,11 +1142,11 @@ function ap_bsky_crosspost_by_uri(string $bskyUri, bool $allowOutboxScan = false
     try {
         $st = ap_db()->prepare(
             "SELECT id, raw_create_json FROM outbox_notes
-             WHERE raw_create_json LIKE ?
+             WHERE raw_create_json LIKE ? ESCAPE '!'
              ORDER BY published DESC
              LIMIT 5"
         );
-        $st->execute(['%' . $bskyUri . '%']);
+        $st->execute(['%' . ap_outbox_prefix_pattern($bskyUri)]);
         while ($row = $st->fetch()) {
             $raw = (string) ($row['raw_create_json'] ?? '');
             $j = json_decode($raw, true);
@@ -1183,115 +1182,87 @@ function ap_bsky_cached_at_uri_for_web_url(string $url): ?string
     if (str_starts_with($url, 'at://')) {
         return $url;
     }
-    if (!preg_match('~^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)~i', trim($url), $m)) {
-        return null;
-    }
-    $actor = rawurldecode($m[1]);
-    $rkey = rawurldecode($m[2]);
-    if (str_starts_with($actor, 'did:')) {
-        return 'at://' . $actor . '/app.bsky.feed.post/' . $rkey;
-    }
+    return ap_bsky_at_uri_from_https($url, 0, false);
+}
+
+/**
+ * Post rows and old notifications preserve historical handles. Confirm the
+ * alias against the public profile cache, never owner-scoped viewer state.
+ * Keep this in sync with bsky_post_identity::Owners::confirm in the worker.
+ */
+function ap_bsky_post_handle_confirmed(string $handle, string $uri): bool
+{
+    if (!preg_match('~^at://(did:[^/\s?#]+)/app\.bsky\.feed\.post/[^/]+$~D', $uri, $m)) return false;
+    $did = $m[1];
+    $handle = strtolower($handle);
+    $base = 'https://bsky.app/profile/';
     try {
-        $pg = ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
-        $st = ap_db()->prepare($pg
-            ? "SELECT bsky_uri FROM bsky_posts
-               WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ? AND lower(author_handle) = lower(?) LIMIT 1"
-            : 'SELECT bsky_uri FROM bsky_posts WHERE bsky_uri LIKE ? AND lower(author_handle) = lower(?) LIMIT 1');
-        $st->execute([$pg ? $rkey : ('%/app.bsky.feed.post/' . $rkey), $actor]);
-        $uri = $st->fetchColumn();
-        return is_string($uri) && str_starts_with($uri, 'at://') ? $uri : null;
+        $st = ap_db()->prepare('SELECT did, profile_json, updated_at FROM bsky_actor_profiles WHERE actor_ref IN (?,?,?,?)');
+        $st->execute([$handle, $base . $handle, $did, $base . $did]);
+        $now = time();
+        $confirmed = false;
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $stamp = (string) $row['updated_at'];
+            if (!preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/D', $stamp)) return false;
+            $at = strtotime($stamp);
+            if ($at === false || $at > $now + 60) return false;
+            if ($at < $now - 86400) continue;
+            $profile = json_decode((string) $row['profile_json'], true);
+            if ($row['did'] !== $did || ($profile['did'] ?? null) !== $did
+                || !is_string($profile['handle'] ?? null) || strtolower($profile['handle']) !== $handle) return false;
+            $confirmed = true;
+        }
+        return $confirmed;
     } catch (Throwable $e) {
-        return null;
+        return false;
     }
 }
 
 /**
- * Convert https://bsky.app/profile/{actor}/post/{rkey} → at://did…/app.bsky.feed.post/{rkey}.
- * Resolves handles via identity.resolveHandle when needed.
+ * Record keys are repository-local. Match a single handle + full key, or
+ * resolve the requested handle in callers that explicitly permit network IO.
+ * Never infer the author from a crosspost suffix or the first same-key row.
  */
-function ap_bsky_at_uri_from_https(string $url, int $ownerUserId = 0): ?string
+function ap_bsky_at_uri_from_https(string $url, int $ownerUserId = 0, bool $allowResolve = true): ?string
 {
-    $url = trim($url);
-    if (!preg_match('~^https://bsky\.app/profile/([^/]+)/post/([^/?#]+)~i', $url, $m)) {
+    if (!preg_match('#^https://bsky\.app/profile/([^/?\#]+)/post/([^/?\#]+)/?(?:[?\#].*)?$#iD', trim($url), $m)) {
         return null;
     }
     $actor = rawurldecode($m[1]);
     $rkey = rawurldecode($m[2]);
+    if (!preg_match('#^[A-Za-z0-9._~:-]{1,512}$#D', $rkey) || $rkey === '.' || $rkey === '..') {
+        return null;
+    }
+    $suffix = '/app.bsky.feed.post/' . $rkey;
     if (str_starts_with($actor, 'did:')) {
-        return 'at://' . $actor . '/app.bsky.feed.post/' . $rkey;
+        return preg_match('~^did:[^/\s?#]+$~D', $actor) ? 'at://' . $actor . $suffix : null;
     }
-    // Handle → look up our crossposts by rkey first (cheap, no network).
-    ap_bsky_crossposts_migrate();
+    if (!preg_match('/^[a-z0-9._-]+$/iD', $actor)) {
+        return null;
+    }
     try {
-        $st = ap_db()->prepare('SELECT * FROM bsky_crossposts WHERE bsky_uri LIKE ? LIMIT 1');
-        $st->execute(['%/app.bsky.feed.post/' . $rkey]);
-        $row = $st->fetch();
-        if (is_array($row) && !empty($row['bsky_uri'])) {
-            return (string) $row['bsky_uri'];
+        // Keep the PostgreSQL expression index used by Rust and Ice Cubes.
+        $pg = ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+        $st = ap_db()->prepare($pg
+            ? "SELECT bsky_uri FROM bsky_posts
+               WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ? AND lower(author_handle) = lower(?) LIMIT 2"
+            : "SELECT bsky_uri FROM bsky_posts
+               WHERE substr(bsky_uri, -length(?)) = ? AND lower(author_handle) = lower(?) LIMIT 2");
+        $st->execute($pg ? [$rkey, $actor] : [$suffix, $suffix, $actor]);
+        $matches = $st->fetchAll(PDO::FETCH_COLUMN);
+        if (count($matches) === 1 && is_string($matches[0]) && str_ends_with($matches[0], $suffix)
+            && ap_bsky_post_handle_confirmed($actor, $matches[0])) {
+            return $matches[0];
         }
     } catch (Throwable $e) {
-        // ignore
+        // Missing cache data never authorizes a different actor.
     }
-    // Quote objects frequently retain the bsky.app web permalink even when
-    // the post exists only in the shared bsky_posts cache. Resolve by handle
-    // and rkey before attempting identity resolution or a network fetch.
-    try {
-        if (ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
-            // Same expression as idx_bsky_posts_post_rkey. One lookup for this
-            // permalink; Home batches many rkeys with = ANY($1).
-            $st = ap_db()->prepare(
-                "SELECT bsky_uri, COALESCE(author_handle, '')
-                 FROM bsky_posts
-                 WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2) = ?"
-            );
-            $st->execute([$rkey]);
-            $fallback = null;
-            foreach ($st->fetchAll() ?: [] as $row) {
-                if (!is_array($row)) {
-                    continue;
-                }
-                $cachedUri = (string) ($row['bsky_uri'] ?? '');
-                if (!str_starts_with($cachedUri, 'at://')) {
-                    continue;
-                }
-                $handle = (string) ($row['author_handle'] ?? '');
-                if ($handle !== '' && strcasecmp($handle, $actor) === 0) {
-                    return $cachedUri;
-                }
-                if ($fallback === null) {
-                    $fallback = $cachedUri;
-                }
-            }
-            if (is_string($fallback)) {
-                return $fallback;
-            }
-        } else {
-            $st = ap_db()->prepare(
-                'SELECT bsky_uri FROM bsky_posts
-                 WHERE bsky_uri LIKE ? AND lower(author_handle) = lower(?)
-                 LIMIT 1'
-            );
-            $st->execute(['%/' . $rkey, $actor]);
-            $cachedUri = $st->fetchColumn();
-            if (is_string($cachedUri) && str_starts_with($cachedUri, 'at://')) {
-                return $cachedUri;
-            }
-            $st = ap_db()->prepare('SELECT bsky_uri FROM bsky_posts WHERE bsky_uri LIKE ? LIMIT 1');
-            $st->execute(['%/' . $rkey]);
-            $cachedUri = $st->fetchColumn();
-            if (is_string($cachedUri) && str_starts_with($cachedUri, 'at://')) {
-                return $cachedUri;
-            }
-        }
-    } catch (Throwable $e) {
-        // ignore cache lookup failures; identity resolution remains the fallback
+    if (!$allowResolve) {
+        return null;
     }
-    // Resolve handle → DID (uses existing ap_bsky_resolve_handle_did later in this file).
-    $did = ap_bsky_resolve_handle_did($actor, $ownerUserId);
-    if ($did !== null && str_starts_with($did, 'did:')) {
-        return 'at://' . $did . '/app.bsky.feed.post/' . $rkey;
-    }
-    return null;
+    // A saved login may still name the previous holder of this handle.
+    $did = ap_bsky_resolve_handle_did($actor, $ownerUserId, false);
+    return is_string($did) && preg_match('~^did:[^/\s?#]+$~D', $did) ? 'at://' . $did . $suffix : null;
 }
 
 /**
@@ -1302,7 +1273,7 @@ function ap_bsky_local_note_id_for_at_uri(string $atUri, int $ownerUserId = 0, b
     $atUri = trim($atUri);
     if (!str_starts_with($atUri, 'at://')) {
         if (str_starts_with($atUri, 'https://bsky.app/')) {
-            $converted = ap_bsky_at_uri_from_https($atUri);
+            $converted = ap_bsky_at_uri_from_https($atUri, $ownerUserId, $allowFetch);
             if ($converted === null) {
                 return null;
             }
@@ -2727,9 +2698,11 @@ function ap_bsky_own_posts_backfill_maybe_enqueue(int $ownerUserId, string $did)
     try {
         $st = ap_db()->prepare(
             "SELECT 1 FROM bsky_actor_refresh_queue
-             WHERE owner_user_id = ? AND actor_ref LIKE ? LIMIT 1"
+             WHERE owner_user_id = ? AND (actor_ref = ? OR actor_ref LIKE ? ESCAPE '!') LIMIT 1"
         );
-        $st->execute([$ownerUserId, '__vaak_own_posts__:' . $did . '%']);
+        // The queue marker itself contains underscores. Require a full DID or its cursor delimiter.
+        $ref = '__vaak_own_posts__:' . $did;
+        $st->execute([$ownerUserId, $ref, ap_outbox_prefix_pattern($ref . ':')]);
         if ($st->fetchColumn() === false) {
             ap_bsky_own_posts_backfill_enqueue($ownerUserId, $did);
         }
@@ -9738,18 +9711,25 @@ function ap_bsky_quote_preview(array $post): ?array
 /**
  * Extract an AT-URI post from bsky.app / Bridgy Fed / raw at:// URLs.
  */
-function ap_bsky_at_uri_from_any_url(string $url): ?string
+function ap_bsky_at_uri_from_any_url(string $url, bool $allowResolve = true, int $ownerUserId = 0): ?string
 {
     $url = trim($url);
     if ($url === '') {
         return null;
     }
     if (str_starts_with($url, 'at://')) {
-        return preg_match('~^at://[^/]+/app\.bsky\.feed\.post/[A-Za-z0-9]+~', $url) ? $url : null;
+        return preg_match('~^at://[^/]+/app\.bsky\.feed\.post/[A-Za-z0-9._:\~-]{1,512}(?:[/?#]|$)~', $url) ? $url : null;
+    }
+    if (str_starts_with($url, 'https://bsky.app/')) {
+        return ap_bsky_at_uri_from_https($url, $ownerUserId, $allowResolve);
+    }
+    // Bridgy redirect wrapper → bsky.app
+    if (preg_match('#^https://bsky\.brid\.gy/r/(https://bsky\.app/.+)$#i', $url, $m)) {
+        return ap_bsky_at_uri_from_https($m[1], $ownerUserId, $allowResolve);
     }
     // Bridgy: https://bsky.brid.gy/convert/ap/at://did:…/app.bsky.feed.post/rkey
     if (preg_match(
-        '~(?:^|/)(?:convert/ap/)?at://(did:[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)(?:[/?#]|$)~i',
+        '~(?:^|/)(?:convert/ap/)?at://(did:[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:\~-]{1,512})(?:[/?#]|$)~i',
         $url,
         $m
     )) {
@@ -9757,19 +9737,12 @@ function ap_bsky_at_uri_from_any_url(string $url): ?string
     }
     // URL-encoded at:// inside a Bridgy path
     if (preg_match(
-        '~at%3A%2F%2F(did%3A[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)~i',
+        '~at%3A%2F%2F(did%3A[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:\~-]{1,512})(?:[/?#]|$)~i',
         $url,
         $m
     )) {
         $did = rawurldecode($m[1]);
         return 'at://' . $did . '/app.bsky.feed.post/' . $m[2];
-    }
-    if (str_starts_with($url, 'https://bsky.app/')) {
-        return ap_bsky_at_uri_from_https($url);
-    }
-    // Bridgy redirect wrapper → bsky.app
-    if (preg_match('#^https://bsky\.brid\.gy/r/(https://bsky\.app/.+)$#i', $url, $m)) {
-        return ap_bsky_at_uri_from_https($m[1]);
     }
     return null;
 }
@@ -9861,7 +9834,7 @@ function ap_bsky_post_as_quote_preview(array $post): ?array
  */
 function ap_bsky_post_preview_from_url(string $url, int $ownerUserId = 0, bool $allowFetch = false): ?array
 {
-    $atUri = ap_bsky_at_uri_from_any_url($url);
+    $atUri = ap_bsky_at_uri_from_any_url($url, $allowFetch, $ownerUserId);
     if ($atUri === null) {
         return null;
     }
@@ -9905,7 +9878,7 @@ function ap_bsky_post_preview_from_url(string $url, int $ownerUserId = 0, bool $
  */
 function ap_bsky_post_preview_warm_enqueue(string $url, int $ownerUserId = 0): bool
 {
-    $atUri = function_exists('ap_bsky_at_uri_from_any_url') ? ap_bsky_at_uri_from_any_url($url) : null;
+    $atUri = function_exists('ap_bsky_at_uri_from_any_url') ? ap_bsky_at_uri_from_any_url($url, false) : null;
     if (!is_string($atUri) || !str_starts_with($atUri, 'at://')) {
         return false;
     }
@@ -9972,10 +9945,7 @@ function ap_bsky_feed_item_from_any_url(string $url, int $ownerUserId = 0, bool 
     if ($hash !== false) {
         $url = substr($url, 0, $hash);
     }
-    $atUri = function_exists('ap_bsky_at_uri_from_any_url') ? ap_bsky_at_uri_from_any_url($url) : null;
-    if ($atUri === null && str_starts_with($url, 'https://bsky.app/') && function_exists('ap_bsky_at_uri_from_https')) {
-        $atUri = ap_bsky_at_uri_from_https($url, $ownerUserId);
-    }
+    $atUri = ap_bsky_at_uri_from_any_url($url, $allowFetch, $ownerUserId);
     if (!is_string($atUri) || !str_starts_with($atUri, 'at://')) {
         return null;
     }
@@ -11331,22 +11301,25 @@ function ap_bsky_resolve_target_did(string $actorOrHandle, int $ownerUserId = 0)
     return null;
 }
 
-function ap_bsky_resolve_handle_did(string $handle, int $ownerUserId = 0): ?string
+function ap_bsky_resolve_handle_did(string $handle, int $ownerUserId = 0, bool $allowSession = true): ?string
 {
     $handle = ltrim(trim($handle), '@');
     if ($handle === '') {
         return null;
     }
-    // VAAK's own connected accounts: no network at all.
-    try {
-        $st = ap_db()->prepare('SELECT did FROM bsky_sessions WHERE lower(handle) = lower(?) LIMIT 1');
-        $st->execute([$handle]);
-        $own = trim((string) ($st->fetchColumn() ?: ''));
-        if (str_starts_with($own, 'did:')) {
-            return $own;
+    if ($allowSession) {
+        // VAAK's own connected accounts: no network at all.
+        try {
+            $st = ap_db()->prepare('SELECT DISTINCT did FROM bsky_sessions WHERE lower(handle) = lower(?) LIMIT 2');
+            $st->execute([$handle]);
+            $dids = $st->fetchAll(PDO::FETCH_COLUMN);
+            $own = count($dids) === 1 ? trim((string) $dids[0]) : '';
+            if (str_starts_with($own, 'did:')) {
+                return $own;
+            }
+        } catch (Throwable $e) {
+            // fall through to the network
         }
-    } catch (Throwable $e) {
-        // fall through to the network
     }
     $tok = null;
     $pds = AP_BSKY_PUBLIC_API;
@@ -12540,7 +12513,7 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
         $db->prepare("UPDATE bsky_actor_refresh_queue SET status = ?, attempts = ?, next_attempt_at = ?, locked_at = NULL, last_error = 'Worker lease expired' WHERE owner_user_id = ? AND actor_ref = ? AND status = 'processing'")
             ->execute([$dead ? 'failed' : 'pending', $attempt, gmdate('c', time() + $delay), $owner, $actorRef]);
     }
-    $st = $db->prepare("SELECT owner_user_id, actor_ref FROM bsky_actor_refresh_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY CASE WHEN actor_ref LIKE '__vaak_sync__:%' THEN 0 ELSE 1 END, queued_at LIMIT ?");
+    $st = $db->prepare("SELECT owner_user_id, actor_ref FROM bsky_actor_refresh_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY CASE WHEN actor_ref LIKE '!_!_vaak!_sync!_!_:%' ESCAPE '!' THEN 0 ELSE 1 END, queued_at LIMIT ?");
     $st->bindValue(1, $now);
     $st->bindValue(2, $limit, PDO::PARAM_INT);
     $st->execute();
@@ -17272,15 +17245,15 @@ function ap_bsky_subject_post_preview_text(string $subjectAtOrUrl, int $ownerUse
     $at = $subjectAtOrUrl;
     if (!str_starts_with($at, 'at://')) {
         $resolved = function_exists('ap_bsky_at_uri_from_any_url')
-            ? ap_bsky_at_uri_from_any_url($subjectAtOrUrl)
-            : (function_exists('ap_bsky_at_uri_from_https') ? ap_bsky_at_uri_from_https($subjectAtOrUrl, $ownerUserId) : null);
+            ? ap_bsky_at_uri_from_any_url($subjectAtOrUrl, false, $ownerUserId)
+            : (function_exists('ap_bsky_at_uri_from_https') ? ap_bsky_at_uri_from_https($subjectAtOrUrl, $ownerUserId, false) : null);
         if (is_string($resolved) && str_starts_with($resolved, 'at://')) {
             $at = $resolved;
         }
     }
     // Local twin (dual-publish or Bluesky→VAAK import).
     if ($ownerUserId > 0 && str_starts_with($at, 'at://')) {
-        $noteId = ap_bsky_local_note_id_for_at_uri($at, $ownerUserId);
+        $noteId = ap_bsky_local_note_id_for_at_uri($at, $ownerUserId, false);
         if (is_string($noteId) && str_starts_with($noteId, 'https://')
             && function_exists('ap_masto_status_by_note_id')) {
             $local = ap_masto_status_by_note_id($noteId);
@@ -17499,7 +17472,7 @@ function ap_bsky_interaction_is_twin_echo(
              WHERE owner_user_id = ?
                AND deleted_at IS NULL
                AND (actor_id = ? OR actor_id = ?)
-               AND object_id LIKE ?
+               AND object_id LIKE ? ESCAPE '!'
                AND (
                  lower(coalesce(activity_type, '')) IN ('like', 'announce', 'emojireact')
                  OR lower(coalesce(type, '')) IN ('like', 'announce', 'emojireact')
@@ -17510,7 +17483,7 @@ function ap_bsky_interaction_is_twin_echo(
             $ownerUserId,
             $localActor,
             $localActor . '/',
-            $localNoteId . '#' . $kind . '-%',
+            ap_outbox_prefix_pattern($localNoteId . '#' . $kind . '-'),
         ]);
         return (bool) $st->fetchColumn();
     } catch (Throwable $e) {

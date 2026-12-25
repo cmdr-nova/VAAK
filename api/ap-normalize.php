@@ -82,12 +82,6 @@ function ap_normalize_attach_ask(array $status): array
     return $status;
 }
 
-/** @deprecated use ap_normalize_attach_ask */
-function ap_normalize_attach_local_ask(array $status): array
-{
-    return ap_normalize_attach_ask($status);
-}
-
 /**
  * Map Bluesky adult/graphic labels onto Mastodon sensitive (CW gate).
  * Bridgy/AP mirrors often omit `sensitive`; focus views that load ATProto
@@ -123,7 +117,7 @@ function ap_normalize_apply_bsky_sensitivity(array $status): array
         }
         $post = null;
         if (function_exists('ap_bsky_at_uri_from_any_url') && function_exists('ap_bsky_post_item_by_uri')) {
-            $at = ap_bsky_at_uri_from_any_url($uri);
+            $at = ap_bsky_at_uri_from_any_url($uri, false);
             if (is_string($at) && $at !== '') {
                 $item = ap_bsky_post_item_by_uri($at);
                 if (is_array($item) && is_array($item['post'] ?? null)) {

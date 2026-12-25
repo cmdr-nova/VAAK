@@ -16,6 +16,7 @@ $GLOBALS['pdo']->exec('CREATE TABLE outbox_notes (id TEXT PRIMARY KEY, in_reply_
 function ap_db(): PDO { return $GLOBALS['pdo']; }
 
 reference_load($root . '/api/ap-db.php', [
+    'ap_outbox_prefix_pattern',
     'ap_outbox_not_bsky_thread_sql',
     'ap_outbox_parent_in_bluesky_thread',
     'ap_outbox_drop_bluesky_thread_rows',

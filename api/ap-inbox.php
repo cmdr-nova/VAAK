@@ -7200,15 +7200,13 @@ function ap_deliver_action_via_rust(array $activity, array $inboxes, string $key
 }
 
 /**
- * Queue remaining inbox deliveries in a background PHP worker so admin compose
- * can return to "Your posts" immediately after priority (followers) fan-out.
- *
- * Uses nohup + CLI php so jobs survive FPM request end (media/poll Creates
- * previously jammed here when PHP_BINARY pointed at php-fpm).
+ * Queue inbox deliveries for the Rust worker or the PHP worker during migration.
  *
  * @param list<string> $inboxUrls
+ * @param bool $requireDurable Only report success for a new queue row. Never
+ *                             use the legacy file fallback in this mode.
  */
-function ap_deliver_fanout_background(array $activity, array $inboxUrls, string $keyId, string $privPath, ?int $priorityOverride = null): bool
+function ap_deliver_fanout_background(array $activity, array $inboxUrls, string $keyId, string $privPath, ?int $priorityOverride = null, bool $requireDurable = false): bool
 {
     $inboxUrls = array_values(array_unique(array_filter($inboxUrls, static fn($u) => is_string($u) && str_starts_with($u, 'https://'))));
     if (!$inboxUrls) {
@@ -7252,11 +7250,18 @@ function ap_deliver_fanout_background(array $activity, array $inboxUrls, string 
                 continue;
             }
             if ($decision === 'probe') {
-                $queued++;
+                // A health probe may reuse an unrelated activity for this inbox.
+                if (!$requireDurable) {
+                    $queued++;
+                }
                 continue;
             }
             $st->execute([$activityKey, $inbox, $json, $keyId, $privPath, $priority, $now, $now, $now]);
             $queued += $st->rowCount();
+        }
+        // A manual refresh must distinguish a host-policy skip from a queued job.
+        if ($requireDurable && !$queued) {
+            return false;
         }
         if ($queued > 0 && function_exists('ap_redis_queue_push')) {
             ap_redis_queue_push('fanout-delivery', $activityKey);
@@ -7275,6 +7280,9 @@ function ap_deliver_fanout_background(array $activity, array $inboxUrls, string 
     } catch (Throwable $e) {
         // During rollout, older schemas use the legacy ephemeral fallback.
         ap_log('deliver_durable_unavailable ' . $e->getMessage());
+        if ($requireDurable) {
+            return !empty($queued);
+        }
     }
     $dir = '/tmp/ap-deliver-jobs';
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -10324,20 +10332,76 @@ function ap_dm_send(
 }
 
 /**
- * Fan out Person Update so remotes refresh @cmdr_nova (clears stale movedTo).
- *
- * @return array{ok:bool,delivered?:int,error?:string,update_id?:string,targets?:int}
+ * Claude / Rust migration: resolve locally, never discover an inbox from form input.
+ * Only the current owner's followers and the configured Wafrn directory qualify.
  */
+function ap_profile_refresh_inbox(string $host, string $actorId, int $ownerId): ?string
+{
+    if (strlen($host) > 253 || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+        || !preg_match('/\.[a-z][a-z0-9-]*$/D', $host)
+        || preg_match('/(?:^|\.)(?:mkultra\.monster|vaak\.monster|localhost|internal|local|home\.arpa|onion|invalid|test)$/D', $host)
+        || ap_fanout_host_is_suspended_host($host)
+        || ap_fanout_host_is_bluesky_host($host)
+        || ap_actor_is_content_blocked(null, $host, $ownerId)
+        || ap_is_globally_muted_actor(null, $host)) {
+        return null;
+    }
+    $prefix = 'https://' . $host . '/';
+    $eligible = static fn(string $url): bool => str_starts_with($url, $prefix)
+        && strlen($url) <= 2048 && preg_match('~^https://[^/]+/[a-zA-Z0-9_./-]+$~D', $url)
+        && !preg_match('~/(?:\.{1,2})(?:/|$)~', $url)
+        && !ap_is_blocked_inbox($url);
+    $st = ap_db()->prepare("SELECT actor_id, shared_inbox FROM followers
+        WHERE owner_actor_id = ? AND host = ? AND shared_inbox IS NOT NULL
+        ORDER BY followed_at DESC LIMIT 16");
+    $st->execute([$actorId, $host]);
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $remote = (string) $row['actor_id'];
+        $url = (string) $row['shared_inbox'];
+        if (str_starts_with($remote, $prefix) && $eligible($url)
+            && !ap_actor_is_content_blocked($remote, $host, $ownerId)
+            && !ap_is_globally_muted_actor($remote, $host)
+            && !ap_is_muted_actor($remote, $ownerId)) {
+            return $url;
+        }
+    }
+    foreach (ap_wafrn_friend_inboxes(40) as $url) {
+        if ($eligible($url)) {
+            return $url;
+        }
+    }
+    return null;
+}
+
 /**
  * Fan out ActivityPub Update(Person) for a local actor.
  * Defaults to the VAAK/OAuth session actor (not hard-coded cmdr_nova).
  *
  * @param bool $background Queue delivery in the detached worker instead of
  *                         waiting on remote inboxes (used by profile saves).
+ * @param ?string $targetHost A non-null hostname forces single-inbox durable delivery.
+ * @param int $ownerId Authenticated user ID required for targeted requests.
  * @return array{ok:bool,error?:string,delivered?:int,queued?:int,update_id?:string,targets?:int}
  */
-function ap_publish_profile_update(?string $actorKey = null, bool $background = false): array
+function ap_publish_profile_update(?string $actorKey = null, bool $background = false, ?string $targetHost = null, int $ownerId = 0): array
 {
+    // Null alone selects normal fan-out. A blank or invalid targeted POST must fail closed.
+    if ($targetHost !== null) {
+        $expected = 'https://mkultra.monster/users/' . $actorKey;
+        if ($ownerId < 1 || !preg_match('/^[a-z0-9_]+$/D', (string) $actorKey)
+            || ap_db_owner_actor_id_for_user_id($ownerId) !== $expected
+            || !function_exists('ap_actor_as2_document')) {
+            return ['ok' => false, 'error' => 'Cannot verify profile ownership.'];
+        }
+        if (!ap_rate_limit('profile_refresh_' . $ownerId, 6, 600)) {
+            return ['ok' => false, 'error' => 'Too many refresh requests. Try again in 10 minutes.'];
+        }
+        $targetHost = strtolower(trim($targetHost));
+        $inbox = ap_profile_refresh_inbox($targetHost, $expected, $ownerId);
+        if ($inbox === null) {
+            return ['ok' => false, 'error' => 'No eligible shared inbox for that instance. Enter a known server hostname only.'];
+        }
+    }
     $actorKey = strtolower(trim((string) $actorKey));
     $actorKey = preg_replace('/[^a-z0-9_]/', '', $actorKey) ?? '';
     if ($actorKey === '') {
@@ -10402,6 +10466,20 @@ function ap_publish_profile_update(?string $actorKey = null, bool $background = 
             ],
             'object' => $actor,
         ];
+
+        if ($targetHost !== null) {
+            if ($actorId !== $expected || $keyId !== $expected . '#main-key' || $priv !== $paths['private']) {
+                return ['ok' => false, 'error' => 'Profile signing identity mismatch.'];
+            }
+            // Public Update, without a followers collection for forwarding.
+            $update['to'] = ['https://www.w3.org/ns/activitystreams#Public'];
+            $queued = ap_deliver_fanout_background($update, [$inbox], $keyId, $priv, null, true);
+            if (!$queued) {
+                return ['ok' => false, 'error' => 'The instance is unavailable or the refresh could not be queued.'];
+            }
+            ap_log("profile_refresh actor=$actorKey id=$updateId host=$targetHost queued=1");
+            return ['ok' => true, 'delivered' => 0, 'queued' => 1, 'targets' => 1, 'update_id' => $updateId, 'host' => $targetHost];
+        }
 
         $targets = ap_delivery_targets_filtered(
             ap_followers_list($actorId),

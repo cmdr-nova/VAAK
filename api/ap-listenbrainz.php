@@ -278,13 +278,6 @@ function ap_listenbrainz_profile_html(?array $display): string
     return $html . '</span></a></div>';
 }
 
-/** Header entry: lookup + display + markup. '' on any failure. */
-function ap_listenbrainz_profile_html_for_actor_key(string $actorKey, ?int $now = null): string
-{
-    $display = ap_listenbrainz_display(ap_listenbrainz_link_for_actor_key($actorKey), $now ?? time());
-    return ap_listenbrainz_profile_html($display);
-}
-
 // ---------------------------------------------------------------------------
 // Worker side. Only api/ap-listenbrainz-worker.php calls below this line.
 // ---------------------------------------------------------------------------

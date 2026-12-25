@@ -850,15 +850,15 @@ async fn fetch_own_outbox(db: &Client, self_actor: &str) -> Result<Vec<TimelineI
     if !self_actor.starts_with("https://mkultra.monster/users/") {
         return Ok(Vec::new());
     }
-    let like = format!("{self_actor}/notes/%");
+    let note_prefix = format!("{self_actor}/notes/");
     let rows = db
         .query(
             "SELECT id, published, COALESCE(content, '')
              FROM outbox_notes
-             WHERE id LIKE $1
+             WHERE id ^@ $1
              ORDER BY published DESC
              LIMIT 40",
-            &[&like],
+            &[&note_prefix],
         )
         .await
         .context("select own outbox")?;
@@ -4328,11 +4328,11 @@ async fn load_one_owner_mark(db: &Client, owner: i64) -> Result<OwnerWarmMark> {
         .context("ranked-warm fresh follow count")?
         .get(0)
     };
-    let like = format!("{}/notes/%", actor_id.trim_end_matches('/'));
+    let note_prefix = format!("{}/notes/", actor_id.trim_end_matches('/'));
     let own = db
         .query_one(
-            "SELECT COALESCE(MAX(published), ''), COUNT(*) FROM outbox_notes WHERE id LIKE $1",
-            &[&like],
+            "SELECT COALESCE(MAX(published), ''), COUNT(*) FROM outbox_notes WHERE id ^@ $1",
+            &[&note_prefix],
         )
         .await
         .context("ranked-warm own posts watermark")?;
@@ -4709,7 +4709,7 @@ pub(crate) async fn filter_ranked_warm_owners(
                  OR EXISTS (
                    SELECT 1 FROM outbox_notes n
                    WHERE n.published >= $2
-                     AND n.id LIKE rtrim(u.actor_id, '/') || '/notes/%'
+                     AND n.id ^@ (rtrim(u.actor_id, '/') || '/notes/')
                  )
                  OR EXISTS (
                    SELECT 1 FROM oauth_tokens t
@@ -5154,6 +5154,24 @@ pub async fn run_loop(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires PROFILE_TEST_DATABASE_URL for temporary tables"]
+    async fn literal_home_owner_outbox() -> anyhow::Result<()> {
+        let url = std::env::var("PROFILE_TEST_DATABASE_URL")?;
+        let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        db.batch_execute("CREATE TEMP TABLE outbox_notes(id text, published text, content text);
+            INSERT INTO outbox_notes VALUES
+            ('https://mkultra.monster/users/a_b/notes/ok',now()::text,'mine'),
+            ('https://mkultra.monster/users/axb/notes/no',now()::text,'other')").await?;
+        db.execute("UPDATE outbox_notes SET published=$1", &[&chrono::Utc::now().to_rfc3339()]).await?;
+        let actor = "https://mkultra.monster/users/a_b";
+        let rows = super::fetch_own_outbox(&db, actor).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, format!("{actor}/notes/ok"));
+        Ok(())
+    }
+
     #[test]
     fn own_fresh_post_outranks_max_nudged_older_items() {
         let now = 1_800_000_000;

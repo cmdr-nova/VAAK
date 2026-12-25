@@ -544,9 +544,8 @@ pub(crate) fn local_key(url:&str)->Option<String>{
 fn imported_bsky(row:&Value)->bool{
     serde_json::from_str::<Value>(s(row,"raw_create_json")).ok().is_some_and(|r|r["object"]["vaakOrigin"]=="bluesky")
 }
-/// Selection membership is already fixed by the SQL provider. In particular,
-/// an underscore in its LIKE prefix remains a wildcard; source author identity
-/// comes from this row's URL, independently of the requested target profile.
+/// The SQL provider matches literal actor prefixes. Still obtain the source
+/// author from each row independently of the requested target profile.
 pub(crate) async fn materialize(db:&Client,viewer:&ProfileViewer<'_>,selection:crate::profile_source::SelectedProfilePage)->Result<MaterializedProfilePage>{
     if selection.actor_key()!=viewer.key()||selection.source_actor()!=viewer.source_actor(){bail!("PHP fallback: selected profile request differs from trusted target")}
     selection.page().require_current_ledger(db).await?;
@@ -802,7 +801,7 @@ impl Projector<'_>{
         let following=self.rows("SELECT jsonb_build_object('c',COUNT(*)) FROM following WHERE owner_actor_id IN($1::jsonb->>'actor',($1::jsonb->>'actor')||'/')",json!({"actor":actor})).await?;
         // Same cap as ap_outbox_list(200): the count is the page length, not the
         // full note bodies. Re-checking this snapshot must stay a count.
-        let capped=self.rows("SELECT jsonb_build_object('c', COUNT(*)) FROM (SELECT 1 FROM outbox_notes n WHERE id LIKE $1::jsonb->>'prefix' ORDER BY published DESC LIMIT 200) capped",json!({"prefix":format!("https://mkultra.monster/users/{key}/%")})).await?;
+        let capped=self.rows("SELECT jsonb_build_object('c', COUNT(*)) FROM (SELECT 1 FROM outbox_notes n WHERE id LIKE ($1::jsonb->>'prefix') ESCAPE '!' ORDER BY published DESC LIMIT 200) capped",json!({"prefix":crate::profile_source::outbox_prefix_pattern(&format!("https://mkultra.monster/users/{key}/"))})).await?;
         let mut count:usize=i(capped.first().context("status count snapshot absent")?,"c").try_into().context("PHP fallback: status count exceeds native range")?;
         if key=="cmdr_nova"{
             // Same server-owned root as the private process warm transport.

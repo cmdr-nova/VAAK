@@ -83,6 +83,7 @@ function ap_db_owner_user_id_for_actor(?string $actorIdOrKey): int
     return rtrim((string) $actorIdOrKey, '/') === 'https://mkultra.monster/users/ada' ? 7 : 0;
 }
 
+reference_load(dirname(__DIR__) . '/ap-db.php', ['ap_outbox_prefix_pattern']);
 reference_load($api . '/ap-db.php', [
     'ap_notification_is_local_note',
     'ap_notification_target_object_id',

@@ -28,6 +28,7 @@ function ap_db_now(): string { return gmdate('c', $GLOBALS['clock'] ?? time()); 
 function ap_db_last_insert_id(string $t, string $c): int { return (int) ap_db()->lastInsertId(); }
 reference_load($api . '/ap-db.php', [
     'ap_blog_v2_columns', 'ap_blog_slug', 'ap_blog_tags_decode', 'ap_blog_post_get', 'ap_blog_create', 'ap_blog_set_note',
+    'ap_blog_draft_badge_count',
     'ap_blog_update_fields', 'ap_blog_claim_status', 'ap_blog_slug_taken', 'ap_blog_delete_row', 'ap_blog_scheduled_rows', 'ap_blog_posts_list',
 ]);
 foreach (ap_blog_v2_columns() as $col => [$ddl]) {
@@ -169,6 +170,34 @@ $check($bad['status'] === 422, 'API validation error');
 
 // 9. Excerpt strips the new Markdown.
 $check(ap_blog_excerpt("## Hi **there**\n\n> quoted `code`\n\n![img](https://x.test/a.png)\n\n1. [link](https://x.test) ~~old~~") === 'Hi there quoted code link old', 'excerpt strips Markdown');
+
+// 10. The web badge counts drafts even beyond the newest 200 posts.
+$insert = ap_db()->prepare("INSERT INTO vaak_blog_posts
+    (owner_user_id, actor_key, slug, title, status, created_at, updated_at)
+    VALUES (?, ?, ?, 'Badge fixture', ?, ?, ?)");
+$add = static function (int $owner, string $actor, string $slug, string $status) use ($insert): void {
+    $time = $status === 'draft' ? '2025-01-01' : '2026-01-01';
+    $insert->execute([$owner, $actor, $slug, $status, $time, $time]);
+};
+$add(40, 'writer', 'old-draft', 'draft');
+$add(40, 'writer', 'queued', 'scheduled');
+$add(41, 'writer', 'different-owner', 'draft');
+$add(40, 'other', 'different-actor', 'draft');
+for ($i = 0; $i < 201; $i++) {
+    $add(40, 'writer', 'published-' . $i, 'published');
+}
+$check(ap_blog_draft_badge_count(40, 'writer') === 1, 'only this owner and actor, including older drafts');
+$check(ap_blog_draft_badge_count(0, 'writer') === 0 && ap_blog_draft_badge_count(40, '') === 0, 'no guest or missing actor fallback');
+$check(ap_blog_post_get('writer', 'old-draft', true) === null, 'draft stays private on profile detail');
+$page = ap_blog_posts_list('writer', true, 10, 200);
+$check(count($page) === 1 && $page[0]['status'] === 'published', 'public paging excludes drafts and scheduled posts');
+for ($i = 0; $i < 98; $i++) {
+    $add(40, 'writer', 'draft-' . $i, 'draft');
+}
+$check(ap_blog_draft_badge_count(40, 'writer') === 99, 'last exact badge count');
+$add(40, 'writer', 'hundred', 'draft');
+$add(40, 'writer', 'overflow', 'draft');
+$check(ap_blog_draft_badge_count(40, 'writer') === 100, '99+ does not need a full count');
 
 if ($failures) {
     fwrite(STDERR, "blog-service-smoke: FAIL\n - " . implode("\n - ", $failures) . "\n");

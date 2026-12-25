@@ -159,11 +159,13 @@ function admin_bsky_thread_local_twin(string $uri): ?string
     return is_string($twin) && $twin !== '' ? $twin : null;
 }
 
+require_once __DIR__ . '/bsky-handle-fixture.php';
+fixture_bsky_handle('alice.bsky.test', 'did:plc:fixture');
+reference_load(dirname(__DIR__) . '/ap-bsky.php', ['ap_bsky_at_uri_from_https']);
 reference_load(dirname(__DIR__) . '/ap-bsky-urls.php', ['ap_bsky_https_url_from_at_uri']);
 reference_load(dirname(__DIR__) . '/ap-admin.php', [
     'admin_bsky_thread_at_uri_ok',
     'admin_bsky_thread_extract_at',
-    'admin_bsky_thread_like_literal',
     'admin_bsky_thread_target_uri',
     'h',
     'vaak_is_local_url',
@@ -182,6 +184,7 @@ check(admin_bsky_thread_target_uri('https://bsky.app/profile/alice.bsky.test/pos
 check($GLOBALS['resolve_calls'] === 0, 'unique cached handle does not call resolveHandle');
 check(admin_bsky_thread_target_uri('https://bsky.app/profile/other.test/post/focus') === null, 'same rkey different handle cannot borrow cached source');
 check($GLOBALS['resolve_calls'] === 1, 'unknown handle uses one bounded resolve');
+check(admin_bsky_thread_target_uri('https://bsky.app/profile/alice.bsky.test/post/A_b', false) === null, 'case-sensitive thread key');
 check(admin_bsky_thread_target_uri('https://bsky.app/profile/alice.bsky.test/post/a_b') === 'at://did:plc:fixture/app.bsky.feed.post/a_b', 'underscore rkey does not match a shorter rkey');
 check(admin_bsky_thread_target_uri('https://bsky.app/profile/alice.bsky.test/post/ab') === 'at://did:plc:fixture/app.bsky.feed.post/ab', 'shorter rkey stays unique beside an underscore rkey');
 

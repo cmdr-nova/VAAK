@@ -280,7 +280,7 @@ $check(str_contains($send, 'ap_dm_activity_audience_is_direct'), 'send refuses a
 $check(str_contains($send, 'ap_dm_build_activity'), 'send builds the direct Create');
 $check(!str_contains($send, 'ap_media_attach_to_status'), 'DM uploads are not attached to a status');
 
-$gallery = $functionSource($api . '/ap-db.php', 'ap_outbox_media_list_page');
+$gallery = $functionSource($api . '/ap-db.php', 'ap_local_profile_tab_page');
 $galleryCount = $functionSource($api . '/ap-db.php', 'ap_outbox_media_count');
 foreach (['list' => $gallery, 'count' => $galleryCount] as $label => $source) {
     $check(str_contains($source, 'outbox_notes'), 'profile media ' . $label . ' reads outbox notes');

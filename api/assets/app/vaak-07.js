@@ -683,6 +683,40 @@
     }
   }
 
+  // A suspended tab can lose its timeout or receive headers but never finish
+  // reading the body. Release the UI independently of fetch honoring abort.
+  const timelineReads = new Set();
+  function expireTimelineReads() {
+    if (document.hidden) return;
+    for (const read of timelineReads) {
+      if (Date.now() >= read.deadline) read.abort();
+    }
+  }
+  async function timelineRead(url, options, poll = false) {
+    const controller = typeof AbortController === 'undefined' ? null : new AbortController();
+    let rejectRead;
+    const deadline = new Promise((_, reject) => { rejectRead = reject; });
+    const read = {
+      deadline: Date.now() + 20000,
+      abort() {
+        rejectRead(Object.assign(new Error('Timeline read timed out'), { name: 'AbortError' }));
+        if (controller) controller.abort();
+      }
+    };
+    timelineReads.add(read);
+    if (poll) activeTimelinePollAbort = read;
+    const timer = window.setTimeout(() => read.abort(), 20000);
+    try {
+      const request = fetch(url, { ...options, signal: controller ? controller.signal : undefined })
+        .then(async res => ({ res, html: res.ok && res.headers.get('X-VAAK-Auth') !== 'required' ? await res.text() : '' }));
+      return await Promise.race([request, deadline]);
+    } finally {
+      window.clearTimeout(timer);
+      timelineReads.delete(read);
+      if (activeTimelinePollAbort === read) activeTimelinePollAbort = null;
+    }
+  }
+
   let pollPromise = null;
   let lastTimelinePollAt = null;
   let timelinePollSuspended = false;
@@ -692,6 +726,7 @@
   let timelineHiddenAt = document.hidden ? Date.now() : 0;
   let timelineSawHidden = !!document.hidden;
   let timelineCatchUpTimer = 0;
+  let timelineCatchUpDue = 0;
   let timelineCatchUpForce = false;
   let timelinePollStartedHidden = false;
   let timelinePollStartedAt = 0;
@@ -757,6 +792,11 @@
   }
   function scheduleTimelineCatchUp(force) {
     if (!timelineHeadPollView()) return;
+    // A frozen browser may discard the timeout but leave its ID behind.
+    if (timelineCatchUpTimer && Date.now() > timelineCatchUpDue + 1000) {
+      window.clearTimeout(timelineCatchUpTimer);
+      timelineCatchUpTimer = 0;
+    }
     if (timelineCatchUpTimer) {
       if (force) timelineCatchUpForce = true;
       return;
@@ -764,6 +804,7 @@
     const wantForce = !!force || timelineCatchUpForce;
     timelineCatchUpForce = false;
     const jitter = 200 + Math.floor(Math.random() * CATCHUP_JITTER_MS);
+    timelineCatchUpDue = Date.now() + jitter;
     timelineCatchUpTimer = window.setTimeout(() => {
       timelineCatchUpTimer = 0;
       const forced = wantForce || timelineCatchUpForce;
@@ -822,20 +863,16 @@
     timelinePollStartedAt = lastTimelinePollAt;
     timelinePollCompleted = false;
     pollBusy = true;
-    const ac = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    activeTimelinePollAbort = ac;
-    const abortTimer = ac ? window.setTimeout(() => { try { ac.abort(); } catch (e) {} }, 20000) : 0;
     try {
       const url = '?view=' + encodeURIComponent(viewName)
         + '&partial=1&newer=1&since=' + encodeURIComponent(String(since))
         + (force ? '&fresh_post=1' : '')
         + '&limit=' + encodeURIComponent(String(Math.min(24, limit)));
-      const res = await fetch(url, {
+      const { res, html: raw } = await timelineRead(url, {
         credentials: 'same-origin',
         headers: { 'Accept': 'text/html' },
-        cache: 'no-store',
-        signal: ac ? ac.signal : undefined
-      });
+        cache: 'no-store'
+      }, true);
       if (res.status === 401 || res.headers.get('X-VAAK-Auth') === 'required') {
         if (typeof window.vaakRedirectToLogin === 'function') window.vaakRedirectToLogin('poll');
         return;
@@ -845,8 +882,6 @@
       if (items !== requestItems || liveViewNow() !== requestView || timelineGeneration !== requestGeneration || !requestItems.isConnected) return;
       timelinePollCompleted = true;
       const newestHdr = parseInt(res.headers.get('X-Newest') || '0', 10) || 0;
-      const raw = await res.text();
-      if (items !== requestItems || liveViewNow() !== requestView || timelineGeneration !== requestGeneration || !requestItems.isConnected) return;
       if (typeof window.vaakLooksLikeLoginHtml === 'function' && window.vaakLooksLikeLoginHtml(raw)) {
         window.vaakRedirectToLogin('poll-html');
         return;
@@ -867,8 +902,6 @@
       // A frozen or aborted hidden poll must not count as a fresh check.
       if (timelinePollStartedHidden || (e && e.name === 'AbortError')) lastTimelinePollAt = null;
     } finally {
-      if (abortTimer) window.clearTimeout(abortTimer);
-      if (activeTimelinePollAbort === ac) activeTimelinePollAbort = null;
       pollBusy = false;
     }
   }
@@ -935,6 +968,7 @@
     // that was yanking the viewport back to the sentinel in a loop.
     if (stickToTop) return;
     loading = true;
+    let readTimedOut = false;
     const skeleton = document.createElement('div');
     skeleton.className = 'timeline-skeleton';
     skeleton.setAttribute('aria-hidden', 'true');
@@ -978,13 +1012,12 @@
               + '&tab=' + encodeURIComponent(items.dataset.tab || 'posts');
           }
         }
-        const res = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'text/html' } });
+        const { res, html } = await timelineRead(url, { credentials: 'same-origin', headers: { 'Accept': 'text/html' } });
         if (res.status === 401 || res.headers.get('X-VAAK-Auth') === 'required') {
           if (typeof window.vaakRedirectToLogin === 'function') window.vaakRedirectToLogin('loadMore');
           return;
         }
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const html = await res.text();
         if (typeof window.vaakLooksLikeLoginHtml === 'function' && window.vaakLooksLikeLoginHtml(html)) {
           window.vaakRedirectToLogin('loadMore-html');
           return;
@@ -1088,6 +1121,11 @@
         else status.textContent = 'End of timeline';
       }
     } catch (e) {
+      if (e && e.name === 'AbortError') {
+        readTimedOut = true;
+        if (status) status.textContent = 'Loading timed out. Scroll to retry.';
+        return;
+      }
       if (status) status.textContent = 'Could not load more — try Refresh';
       hasMore = false;
     } finally {
@@ -1095,7 +1133,7 @@
       loading = false;
       // The page we were filling may have been parked. Do not scroll the
       // window the reader is looking at now, and do not chain another fetch.
-      if (!items || !items.isConnected) return;
+      if (readTimedOut || !items || !items.isConnected) return;
       if (stickToTop) {
         sc.setTop(0, false);
       } else {
@@ -1710,6 +1748,11 @@
     stopTimelineStream();
     stopTimelinePollTimer();
   });
+  for (const event of ['pageshow', 'focus', 'online', 'resume']) {
+    window.addEventListener(event, expireTimelineReads);
+  }
+  document.addEventListener('visibilitychange', expireTimelineReads);
+  document.addEventListener('resume', expireTimelineReads);
   window.addEventListener('pageshow', (event) => {
     // A normal load also fires pageshow. Resume only for bfcache, or when
     // pagehide suspended this same document and the browser brought it back
@@ -1728,6 +1771,7 @@
     if (lastTimelinePollAt === null && !timelineSawHidden && !timelinePollSuspended) return;
     const elapsed = lastTimelinePollAt === null ? Infinity : (Date.now() - lastTimelinePollAt);
     if (timelinePollCompleted && elapsed < POLL_MS && !timelineSawHidden) return;
+    if (elapsed >= POLL_MS) ensureTimelinePollTimer(true);
     scheduleTimelineCatchUp(elapsed >= BACKGROUND_POLL_MS || timelineSawHidden);
   });
   window.addEventListener('online', () => {
@@ -1736,12 +1780,14 @@
     if (timelinePollCompleted && elapsed < POLL_MS) return;
     scheduleTimelineCatchUp(true);
   });
-  window.addEventListener('resume', () => {
+  function resumeTimeline() {
     timelinePollSuspended = false;
     if (!tabSwapBusy) window.__vaakNavigationPending = false;
     ensureTimelinePollTimer(true);
     scheduleTimelineCatchUp(true);
-  });
+  }
+  document.addEventListener('resume', resumeTimeline);
+  window.addEventListener('resume', resumeTimeline);
   if (['home', 'local', 'feed'].includes(viewName)) {
     // Keep a bounded timestamp poll even when SSE is enabled. Bluesky
     // ingestion may not emit the same PostgreSQL wake-up notification as an
@@ -1952,7 +1998,7 @@
     try {
       const url = '?view=' + encodeURIComponent(nextView)
         + '&partial=1&offset=0&limit=' + encodeURIComponent(String(limit || 15));
-      const res = await fetch(url, {
+      const { res, html } = await timelineRead(url, {
         credentials: 'same-origin',
         headers: { 'Accept': 'text/html' },
         cache: 'no-store'
@@ -1963,7 +2009,6 @@
         return false;
       }
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      const html = await res.text();
       if (typeof window.vaakLooksLikeLoginHtml === 'function' && window.vaakLooksLikeLoginHtml(html)) {
         if (typeof window.novaInvalidateDeferredTrends === 'function') window.novaInvalidateDeferredTrends();
         window.vaakRedirectToLogin('tabSwap-html');
@@ -2085,6 +2130,10 @@
       sidebarInstalled = true;
       return true;
     } catch (e) {
+      if (e && e.name === 'AbortError') {
+        if (status) status.textContent = 'Timeline timed out. Select the tab to retry.';
+        return false;
+      }
       window.location.href = '?view=' + encodeURIComponent(nextView);
       return false;
     } finally {

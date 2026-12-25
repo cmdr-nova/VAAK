@@ -84,6 +84,8 @@ function ap_fetch_as2_object(string $url): array { throw new RuntimeException('r
 function ap_bsky_resolve_handle_did(string $handle, int $owner = 0): ?string { throw new RuntimeException('bsky fetch ' . $handle); }
 function ap_remote_actor_warm_async(string $id): void { throw new RuntimeException('warm ' . $id); }
 
+require_once __DIR__ . '/migration-reference-functions.php';
+reference_load(dirname(__DIR__) . '/ap-bsky.php', ['ap_bsky_at_uri_from_any_url', 'ap_bsky_at_uri_from_https']);
 require dirname(__DIR__) . '/ap-reply-preview.php';
 
 $db->exec(<<<'SQL'
@@ -154,6 +156,8 @@ $quote = 'https://remote.example/users/ada/statuses/quote';
 $boost = 'https://remote.example/users/ada/statuses/boosted';
 $xss = 'https://remote.example/users/ada/statuses/xss';
 $mutedWord = 'https://remote.example/users/ada/statuses/word';
+require_once __DIR__ . '/bsky-handle-fixture.php';
+fixture_bsky_handle('ada.bsky.social', 'did:plc:ada');
 $bsky = 'at://did:plc:ada/app.bsky.feed.post/backfill1';
 $bskyHttps = 'https://bsky.app/profile/ada.bsky.social/post/backfill1';
 

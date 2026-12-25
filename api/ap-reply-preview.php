@@ -626,42 +626,8 @@ function admin_reply_preview_from_event(string $objectId): ?array
 /** Local at:// only. Handle permalinks resolve through bsky_posts, never the network. */
 function admin_reply_preview_bsky_at(string $uri): ?string
 {
-    $uri = trim($uri);
-    if (preg_match('~^(at://[^/\s]+/app\.bsky\.feed\.post/[A-Za-z0-9]+)~', $uri, $m)) {
-        return $m[1];
-    }
-    if (preg_match('~^https://bsky\.app/profile/(did:[^/]+)/post/([A-Za-z0-9]+)~i', $uri, $m)) {
-        return 'at://' . $m[1] . '/app.bsky.feed.post/' . $m[2];
-    }
-    if (preg_match('~(?:^|/)at://(did:[^/\s]+)/app\.bsky\.feed\.post/([A-Za-z0-9]+)~i', $uri, $m)) {
-        return 'at://' . $m[1] . '/app.bsky.feed.post/' . $m[2];
-    }
-    if (!preg_match('~^https://bsky\.app/profile/([^/]+)/post/([A-Za-z0-9]+)~i', $uri, $m) || !function_exists('ap_db')) {
-        return null;
-    }
-    $handle = rawurldecode((string) $m[1]);
-    $rkey = rawurldecode((string) $m[2]);
-    if ($handle === '' || $rkey === '' || str_contains($rkey, '%')) {
-        return null;
-    }
-    try {
-        // Equality on the handle index, then an exact at:// primary-key read.
-        // A leading-wildcard match on bsky_uri would scan the post table.
-        $st = ap_db()->prepare(
-            'SELECT author_did FROM bsky_posts
-             WHERE lower(author_handle) = lower(?)
-               AND author_did LIKE \'did:%\'
-             LIMIT 1'
-        );
-        $st->execute([$handle]);
-        $did = $st->fetchColumn();
-        if (is_string($did) && str_starts_with($did, 'did:')) {
-            return 'at://' . $did . '/app.bsky.feed.post/' . $rkey;
-        }
-    } catch (Throwable $e) {
-        return null;
-    }
-    return null;
+    // Use the same repository-aware, cache-only lookup as timeline cards.
+    return ap_bsky_at_uri_from_any_url($uri, false);
 }
 
 function admin_reply_preview_crosspost_note(string $atUri): ?string

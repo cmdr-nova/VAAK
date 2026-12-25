@@ -215,14 +215,14 @@ async fn collect(cfg: &crate::config::Config, req: &Request) -> Result<Data> {
     let tz = req.tz_offset_min;
     let in_year = |iso: &str| local_time(iso, tz).filter(|t| t.year() == req.year);
     let (lo, hi) = year_bounds(req.year)?;
-    let prefix_notes = format!("{actor}/notes/%");
-    let prefix_statuses = format!("{actor}/statuses/%");
+    let prefix_notes = format!("{actor}/notes/");
+    let prefix_statuses = format!("{actor}/statuses/");
 
     // Own posts.
     let rows = db
         .query(
             "SELECT id, published, content, COALESCE(in_reply_to,'') FROM outbox_notes
-              WHERE (id LIKE $1 OR id LIKE $2) AND published >= $3 AND published < $4
+              WHERE (id ^@ $1 OR id ^@ $2) AND published >= $3 AND published < $4
                 AND COALESCE(kind,'compose') <> 'blog'",
             &[&prefix_notes, &prefix_statuses, &lo, &hi],
         )
@@ -380,7 +380,7 @@ async fn collect(cfg: &crate::config::Config, req: &Request) -> Result<Data> {
 
     let mut years: Vec<i32> = db
         .query(
-            "SELECT DISTINCT substr(published,1,4) FROM outbox_notes WHERE (id LIKE $1 OR id LIKE $2) AND published ~ '^[0-9]{4}-'",
+            "SELECT DISTINCT substr(published,1,4) FROM outbox_notes WHERE (id ^@ $1 OR id ^@ $2) AND published ~ '^[0-9]{4}-'",
             &[&prefix_notes, &prefix_statuses],
         )
         .await

@@ -24,6 +24,8 @@ if (!str_starts_with($url, 'http://127.0.0.1:')) {
 $pdo = new PDO($dsn, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 $key = 'profile_parity';
 $actor = 'https://mkultra.monster/users/' . $key;
+// Treat the fixture key literally, especially during cleanup.
+$actorPattern = strtr($actor, ['!' => '!!', '_' => '!_', '%' => '!%']) . '/%';
 $ownerId = 7494;
 $fanId = 7495;
 $fanActor = 'https://mkultra.monster/users/parity_fan';
@@ -157,19 +159,19 @@ try {
     ]);
 
     $phpPosts = $pdo->prepare(
-        "SELECT id FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility,'public') = 'public' AND (TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%')) ORDER BY published DESC"
+        "SELECT id FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility,'public') = 'public' AND (TRIM(COALESCE(in_reply_to, '')) = '' OR TRIM(in_reply_to) LIKE (rtrim(?, '%') || 'notes/%') ESCAPE '!') ORDER BY published DESC"
     );
-    $phpPosts->execute([$actor . '/%', $actor . '/%']);
+    $phpPosts->execute([$actorPattern, $actorPattern]);
     $postIds = $phpPosts->fetchAll(PDO::FETCH_COLUMN);
     $phpReplies = $pdo->prepare(
-        "SELECT id FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility,'public') = 'public' AND TRIM(COALESCE(in_reply_to, '')) <> '' ORDER BY published DESC"
+        "SELECT id FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility,'public') = 'public' AND TRIM(COALESCE(in_reply_to, '')) <> '' ORDER BY published DESC"
     );
-    $phpReplies->execute([$actor . '/%']);
+    $phpReplies->execute([$actorPattern]);
     $replyIds = $phpReplies->fetchAll(PDO::FETCH_COLUMN);
     $phpMedia = $pdo->prepare(
-        "SELECT id FROM outbox_notes WHERE id LIKE ? AND COALESCE(visibility,'public') = 'public' AND raw_create_json LIKE '%\"attachment\"%' ORDER BY published DESC"
+        "SELECT id FROM outbox_notes WHERE id LIKE ? ESCAPE '!' AND COALESCE(visibility,'public') = 'public' AND raw_create_json LIKE '%\"attachment\"%' ORDER BY published DESC"
     );
-    $phpMedia->execute([$actor . '/%']);
+    $phpMedia->execute([$actorPattern]);
     $mediaIds = $phpMedia->fetchAll(PDO::FETCH_COLUMN);
     $phpBoosts = $pdo->prepare(
         "SELECT COUNT(*) FROM (SELECT DISTINCT ON (object_id) id FROM events WHERE type = 'Announce' AND actor_id IN (?, ?) ORDER BY object_id, CASE WHEN action_taken = 'boost_ok' THEN 0 ELSE 1 END, created_at DESC, id DESC) boosts"
@@ -177,9 +179,9 @@ try {
     $phpBoosts->execute([$actor, $actor . '/']);
     $boostCount = (int) $phpBoosts->fetchColumn();
     $phpPins = $pdo->prepare(
-        'SELECT s.content_text, s.visibility FROM masto_pins p INNER JOIN masto_statuses s ON s.local_id = p.status_local_id WHERE p.owner_user_id = ? AND s.note_id LIKE ? ORDER BY p.pinned_at DESC LIMIT 5'
+        'SELECT s.content_text, s.visibility FROM masto_pins p INNER JOIN masto_statuses s ON s.local_id = p.status_local_id WHERE p.owner_user_id = ? AND s.note_id ^@ ? ORDER BY p.pinned_at DESC LIMIT 5'
     );
-    $phpPins->execute([$ownerId, $prefix . '%']);
+    $phpPins->execute([$ownerId, $prefix]);
     $pinRows = $phpPins->fetchAll();
     $boostTotal = (int) $pdo->query('SELECT COUNT(*) FROM masto_reblogs WHERE owner_user_id = ' . (int) $ownerId)->fetchColumn();
 
@@ -316,18 +318,18 @@ try {
     parity_check(!str_contains($fanPins, 'PIN-DIRECT') && !str_contains($fanPins, '>Direct<'), 'follower does not see the direct pin');
     parity_check(!str_contains($guestPins . $ownerPins . $fanPins . $strangerPins, 'HIDDEN-PRIVATE'), 'a private timeline note is not pinned into view');
 
-    $queued = $pdo->prepare('SELECT COUNT(*) FROM ap_publish_delivery_queue WHERE note_id LIKE ?');
-    $queued->execute([$actor . '/%']);
+    $queued = $pdo->prepare('SELECT COUNT(*) FROM ap_publish_delivery_queue WHERE note_id LIKE ? ESCAPE \'!\'');
+    $queued->execute([$actorPattern]);
     parity_check((int) $queued->fetchColumn() === 0, 'Bluesky-origin and local fixture notes are not in the publish queue');
-    $fanout = $pdo->prepare('SELECT COUNT(*) FROM ap_fanout_delivery_queue WHERE activity_json LIKE ? OR activity_key LIKE ?');
-    $fanout->execute(['%' . $key . '%', '%' . $key . '%']);
+    $fanout = $pdo->prepare('SELECT COUNT(*) FROM ap_fanout_delivery_queue WHERE strpos(activity_json, ?) > 0 OR strpos(activity_key, ?) > 0');
+    $fanout->execute([$key, $key]);
     parity_check((int) $fanout->fetchColumn() === 0, 'fixture notes are not in the fan-out queue');
 } finally {
     $pdo->prepare('DELETE FROM masto_pins WHERE owner_user_id = ?')->execute([$ownerId]);
     $pdo->prepare('DELETE FROM ap_listenbrainz_links WHERE owner_user_id = ?')->execute([$ownerId]);
     $pdo->prepare('DELETE FROM masto_reblogs WHERE owner_user_id = ?')->execute([$ownerId]);
-    $pdo->prepare('DELETE FROM masto_statuses WHERE note_id LIKE ?')->execute([$actor . '/%']);
-    $pdo->prepare('DELETE FROM outbox_notes WHERE id LIKE ?')->execute([$actor . '/%']);
+    $pdo->prepare('DELETE FROM masto_statuses WHERE note_id LIKE ? ESCAPE \'!\'')->execute([$actorPattern]);
+    $pdo->prepare('DELETE FROM outbox_notes WHERE id LIKE ? ESCAPE \'!\'')->execute([$actorPattern]);
     $pdo->prepare('DELETE FROM events WHERE actor_id IN (?, ?)')->execute([$actor, $actor . '/']);
     $pdo->prepare('DELETE FROM followers WHERE actor_id = ?')->execute([$fanActor]);
     $pdo->prepare('DELETE FROM actor_profile WHERE actor_key IN (?, ?)')->execute([$key, 'parity_fan']);

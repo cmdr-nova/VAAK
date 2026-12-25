@@ -44,12 +44,6 @@ function ap_translate_user_endpoint(int $ownerId): ?array
     ];
 }
 
-/** True when this account can translate (feature on and AI settings saved). */
-function ap_translate_available(int $ownerId): bool
-{
-    return ap_translate_enabled() && ap_translate_user_endpoint($ownerId) !== null;
-}
-
 /**
  * @return array{ok:bool,text?:string,target?:string,reason?:string}
  */

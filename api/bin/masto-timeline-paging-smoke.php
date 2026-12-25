@@ -10,6 +10,7 @@ declare(strict_types=1);
  */
 require __DIR__ . '/migration-reference-functions.php';
 $api = dirname(__DIR__);
+reference_load(dirname(__DIR__) . '/ap-db.php', ['ap_outbox_prefix_pattern']);
 reference_load($api . '/ap-masto-entities.php', [
     'ap_masto_timeline_events',
     'ap_timeline_author_diversity',

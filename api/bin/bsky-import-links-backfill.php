@@ -77,10 +77,10 @@ if ($actorId === '' || !str_starts_with($actorId, 'https://')) {
 
 $st = ap_db()->prepare(
     "SELECT id, raw_create_json FROM outbox_notes
-     WHERE id LIKE ? AND raw_create_json LIKE '%\"vaakOrigin\":\"bluesky\"%'
+     WHERE id LIKE ? ESCAPE '!' AND raw_create_json LIKE '%\"vaakOrigin\":\"bluesky\"%'
      ORDER BY published DESC LIMIT " . $limit
 );
-$st->execute([rtrim($actorId, '/') . '/notes/%']);
+$st->execute([ap_outbox_prefix_pattern(rtrim($actorId, '/') . '/notes/')]);
 $byUri = [];
 $rows = 0;
 foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
