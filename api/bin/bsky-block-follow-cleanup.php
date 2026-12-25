@@ -13,7 +13,8 @@ declare(strict_types=1);
  * A block here is: a direct Bluesky block, membership of a block list you own
  * on Bluesky, a VAAK personal block of a Bluesky account, or membership of a
  * VAAK moderation list set to block. Subscribed block lists made by other
- * accounts are left alone unless --include-subscribed-lists is passed.
+ * accounts are left alone unless --include-subscribed-lists is passed. Lists in
+ * the keep-follow file (ap_bsky_block_keeps_follow_list) never count.
  *
  * Dry run by default (reads your repo, deletes nothing). --apply deletes the
  * follow records on Bluesky and VAAK's cached follow edge.
@@ -77,7 +78,10 @@ function cleanup_blocked_dids(PDO $db, int $owner, bool $subscribed): array
         if ($row['reason'] === 'block') {
             $out[$did] = 'Bluesky block';
         } elseif (ap_bsky_list_is_own($owner, (string) $row['list_uri'])) {
-            $out[$did] ??= 'your block list';
+            // A temporary block list keeps the follow (ap_bsky_block_keeps_follow_list).
+            if (!ap_bsky_block_keeps_follow_list((string) $row['list_uri'])) {
+                $out[$did] ??= 'your block list';
+            }
         } elseif ($subscribed) {
             $out[$did] ??= 'subscribed block list';
         }
@@ -95,11 +99,14 @@ function cleanup_blocked_dids(PDO $db, int $owner, bool $subscribed): array
         }
     }
     try {
-        $st = $db->prepare("SELECT a.bsky_did FROM masto_lists l JOIN masto_list_accounts a ON a.list_id = l.id
+        $st = $db->prepare("SELECT a.bsky_did, l.bsky_list_uri, l.title FROM masto_lists l JOIN masto_list_accounts a ON a.list_id = l.id
             WHERE l.owner_user_id = ? AND l.list_kind = 'moderation' AND l.bsky_moderation_action = 'block' AND a.bsky_did LIKE 'did:%'");
         $st->execute([$owner]);
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $did) {
-            $out[(string) $did] ??= 'VAAK block list';
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            if (ap_bsky_block_keeps_follow_list((string) ($row['bsky_list_uri'] ?? ''), (string) ($row['title'] ?? ''))) {
+                continue;
+            }
+            $out[(string) $row['bsky_did']] ??= 'VAAK block list';
         }
     } catch (Throwable $e) {
         // older schema without cross-network list columns

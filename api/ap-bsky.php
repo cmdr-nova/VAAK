@@ -13133,6 +13133,41 @@ function ap_bsky_list_is_own(int $ownerUserId, string $listUri): bool
 }
 
 /**
+ * Own block lists whose blocks do NOT end the follow: lists meant as temporary
+ * blocks (for example lists a sync adds people to and later removes them from).
+ * One entry per line in VAAK_BSKY_BLOCK_KEEP_FOLLOW_FILE (default
+ * /etc/vaak/bsky-block-keep-follow-lists.txt): an at:// list URI, or a list
+ * name (case-insensitive). Lines starting with # are comments. A missing file
+ * means every own block list ends the follow, as before. Someone who is also
+ * blocked directly or through another own block list is still unfollowed.
+ */
+function ap_bsky_block_keeps_follow_list(string $listUri, string $listName = ''): bool
+{
+    static $cache = null;
+    if ($cache === null) {
+        $cache = ['uris' => [], 'names' => []];
+        $path = getenv('VAAK_BSKY_BLOCK_KEEP_FOLLOW_FILE') ?: '/etc/vaak/bsky-block-keep-follow-lists.txt';
+        $lines = is_readable($path) ? (file($path, FILE_IGNORE_NEW_LINES) ?: []) : [];
+        foreach ($lines as $line) {
+            $line = trim((string) $line);
+            if ($line === '' || str_starts_with($line, '#')) {
+                continue;
+            }
+            if (str_starts_with($line, 'at://')) {
+                $cache['uris'][$line] = true;
+            } else {
+                $cache['names'][mb_strtolower($line)] = true;
+            }
+        }
+    }
+    if ($listUri !== '' && isset($cache['uris'][$listUri])) {
+        return true;
+    }
+    $listName = mb_strtolower(trim($listName));
+    return $listName !== '' && isset($cache['names'][$listName]);
+}
+
+/**
  * A block ends the follow. Bluesky keeps the follow record of an account you
  * block (the AppView only hides it), and the follow sync reads the repo, so
  * VAAK kept showing "Following". Delete the owner's follow record(s) for the
@@ -13649,6 +13684,7 @@ function ap_bsky_refresh_hide_set(int $ownerUserId, bool $force = false): array
         &$newBlocks
     ): void {
         $listUris = [];
+        $listNames = [];
         $cursor = null;
         for ($page = 0; $page < 10; $page++) {
             $q = ['limit' => 50];
@@ -13664,6 +13700,7 @@ function ap_bsky_refresh_hide_set(int $ownerUserId, bool $force = false): array
                 $uri = (string) ($list['uri'] ?? '');
                 if ($uri !== '') {
                     $listUris[] = $uri;
+                    $listNames[$uri] = (string) ($list['name'] ?? '');
                 }
             }
             $cursor = isset($j['cursor']) && is_string($j['cursor']) ? $j['cursor'] : null;
@@ -13672,6 +13709,8 @@ function ap_bsky_refresh_hide_set(int $ownerUserId, bool $force = false): array
             }
         }
         foreach (array_slice(array_unique($listUris), 0, 30) as $listUri) {
+            // A temporary block list keeps the follow (see ap_bsky_block_keeps_follow_list).
+            $keepsFollow = $reason === 'listblock' && ap_bsky_block_keeps_follow_list($listUri, $listNames[$listUri] ?? '');
             $lCursor = null;
             for ($page = 0; $page < 30; $page++) {
                 $q = ['list' => $listUri, 'limit' => 100];
@@ -13691,7 +13730,7 @@ function ap_bsky_refresh_hide_set(int $ownerUserId, bool $force = false): array
                     }
                     ap_bsky_hide_did_add($ownerUserId, $did, $reason, $listUri);
                     // Your own block list is your block; a subscribed list is not.
-                    if ($reason === 'listblock' && is_array($prevBlocked) && !isset($prevBlocked['listblock|' . $did])
+                    if ($reason === 'listblock' && !$keepsFollow && is_array($prevBlocked) && !isset($prevBlocked['listblock|' . $did])
                         && ap_bsky_list_is_own($ownerUserId, $listUri)) {
                         $newBlocks[$did] = true;
                     }

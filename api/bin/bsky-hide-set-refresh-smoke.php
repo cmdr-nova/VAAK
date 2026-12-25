@@ -46,7 +46,13 @@ function ap_bsky_drop_follow_for_block(int $o, string $did, ?array $repo = null)
 
 reference_load($api . '/ap-bsky.php', [
     'ap_bsky_hide_did_add', 'ap_bsky_hide_did_set_clear_cache', 'ap_bsky_refresh_hide_set', 'ap_bsky_list_is_own',
+    'ap_bsky_block_keeps_follow_list',
 ]);
+
+// Temporary block lists whose blocks keep the follow: one by URI, one by name.
+$keepFile = tempnam(sys_get_temp_dir(), 'vaak-keep-follow');
+file_put_contents($keepFile, "# temporary block lists\nat://did:plc:valerie/app.bsky.graph.list/temp\nTidal Fern\n");
+putenv('VAAK_BSKY_BLOCK_KEEP_FOLLOW_FILE=' . $keepFile);
 
 $checks = 0;
 function hs_check(bool $condition, string $message): void
@@ -125,6 +131,32 @@ $res = ap_bsky_refresh_hide_set(1, true);
 hs_check(!empty($res['ok']), 'list pull ok');
 hs_check($GLOBALS['dropped'] === ['did:plc:ownlisted'], 'own block list ends the follow, subscribed list does not');
 hs_check(isset($GLOBALS['follow_edges']['did:plc:sublisted']), 'subscribed list member still followed');
+
+// Own lists in the keep-follow file block without unfollowing, matched by URI or by name;
+// someone also on another own block list is still unfollowed.
+$GLOBALS['dropped'] = [];
+$GLOBALS['follow_edges'] += ['did:plc:templisted' => true, 'did:plc:namelisted' => true, 'did:plc:bothlisted' => true];
+$GLOBALS['xrpc'] = [
+    'app.bsky.graph.getBlocks' => ['blocks' => [['did' => 'did:plc:newblock']]],
+    'app.bsky.graph.getMutes' => ['mutes' => []],
+    'app.bsky.graph.getListBlocks' => ['lists' => [
+        ['uri' => 'at://did:plc:valerie/app.bsky.graph.list/temp', 'name' => 'Copper Lantern'],
+        ['uri' => 'at://did:plc:valerie/app.bsky.graph.list/fern', 'name' => 'tidal fern'],
+        ['uri' => 'at://did:plc:valerie/app.bsky.graph.list/own', 'name' => 'Hollow Comet'],
+    ]],
+    'app.bsky.graph.getList at://did:plc:valerie/app.bsky.graph.list/temp' => ['items' => [
+        ['subject' => ['did' => 'did:plc:templisted']], ['subject' => ['did' => 'did:plc:bothlisted']]]],
+    'app.bsky.graph.getList at://did:plc:valerie/app.bsky.graph.list/fern' => ['items' => [['subject' => ['did' => 'did:plc:namelisted']]]],
+    'app.bsky.graph.getList at://did:plc:valerie/app.bsky.graph.list/own' => ['items' => [
+        ['subject' => ['did' => 'did:plc:ownlisted']], ['subject' => ['did' => 'did:plc:bothlisted']]]],
+];
+$res = ap_bsky_refresh_hide_set(1, true);
+hs_check(!empty($res['ok']), 'keep-follow pull ok');
+hs_check($GLOBALS['dropped'] === ['did:plc:bothlisted'], 'keep-follow lists keep the follow; another own list still ends it');
+hs_check(isset($GLOBALS['follow_edges']['did:plc:templisted']), 'keep-follow list (URI) member still followed');
+hs_check(isset($GLOBALS['follow_edges']['did:plc:namelisted']), 'keep-follow list (name) member still followed');
+hs_check(in_array('did:plc:templisted', hs_dids('listblock'), true), 'keep-follow list members are still hidden');
+@unlink($keepFile);
 
 @unlink(sys_get_temp_dir() . '/vaak-bsky-hide-1.json');
 echo "bsky-hide-set-refresh-smoke: ok ({$checks} checks)\n";
