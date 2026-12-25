@@ -29,7 +29,7 @@ try {
     $result=agent_reg_apply(ap_db(),$envelope,time());
     agent_reg_response(200,$result);
 } catch (DomainException | JsonException $e) {
-    agent_reg_response(400,['error'=>'Request not accepted.']);
+    agent_reg_response(400,agent_reg_error_response($e));
 } catch (Throwable $e) {
     // Do not log request contents, signatures, credentials, or exception messages.
     error_log('[agent-registration] request failed');
