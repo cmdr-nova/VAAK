@@ -292,7 +292,7 @@ $routes = (string) file_get_contents($api . '/ap-mastodon.php');
 $entities = (string) file_get_contents($api . '/ap-masto-entities.php');
 $admin = vaak_admin_shell_source($api . '/ap-admin.php');
 $check(!str_contains($routes, 'DM media attachments are not supported yet'), 'Mastodon clients can attach media to a direct status');
-$check(str_contains($routes, 'ap_dm_send($status, $dmPeer, $inReplyTo, $mediaIds, $dmSpoiler, $dmSensitive)'), 'direct statuses pass media ids through');
+$check(str_contains($routes, 'ap_dm_send($status, $dmPeer, $inReplyTo, $mediaIds, $dmSpoiler, $dmSensitive, $beforeStore)'), 'direct statuses pass media ids and reservation through');
 $check(str_contains($routes, 'Polls are not supported in DMs'), 'DM polls stay unsupported');
 $check(str_contains($entities, 'ap_dm_masto_media_list'), 'DM statuses expose rich media_attachments');
 $check(str_contains($entities, "'visibility' => 'direct'"), 'DM statuses stay direct');

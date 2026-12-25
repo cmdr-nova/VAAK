@@ -1,6 +1,16 @@
 <?php
 declare(strict_types=1);
 
+/** Ranked Home only. Five minutes per doubling of (1 + score), up to
+ * thirty minutes. Keep in sync with vaak-types and the shared bonus fixture.
+ */
+function ap_home_recommendation_bonus(float $score): int
+{
+    if (!is_finite($score) || $score <= 0.0) return 0;
+    if ($score >= 63.0) return 1800;
+    return (int) round(300.0 * log(1.0 + $score, 2));
+}
+
 /** Signal types that consume a recommendation. Passive views are not in this list. */
 function ap_home_recommendation_signal_types_sql(): string
 {

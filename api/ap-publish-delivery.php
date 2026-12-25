@@ -81,7 +81,7 @@ function ap_publish_delivery_execute(array $row, array $payload): array
         $isBskyQuote = str_starts_with($quoteId, 'https://bsky.app/')
             || str_starts_with($quoteId, 'at://')
             || str_contains($quoteId, 'bsky.brid.gy');
-        if (!$sameActorQuote && !$isBskyQuote) {
+        if (!$sameActorQuote && !$isBskyQuote && empty($note['quoteAuthorization'])) {
             $pendingQuote = true;
             $qDoc = ap_fetch_as2_object($quoteId);
             if (is_array($qDoc)) {
@@ -108,12 +108,17 @@ function ap_publish_delivery_execute(array $row, array $payload): array
     $create['object'] = $note;
     $create['to'] = $note['to'] ?? ($create['to'] ?? []);
     $create['cc'] = $note['cc'] ?? ($create['cc'] ?? []);
-    $db->prepare('UPDATE outbox_notes SET raw_create_json = ?, to_json = ?, cc_json = ? WHERE id = ? OR id = ?')->execute([
+    // Remote lookups above can race edits or quote acceptance. Reload on
+    // the next worker attempt instead of replacing a newer Note.
+    $save = $db->prepare('UPDATE outbox_notes SET raw_create_json = ?, to_json = ?, cc_json = ?
+        WHERE id IN (?, ?) AND raw_create_json = ?');
+    $save->execute([
         json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
         json_encode($create['to'] ?? [], JSON_UNESCAPED_SLASHES),
         json_encode($create['cc'] ?? [], JSON_UNESCAPED_SLASHES),
-        (string) $row['note_id'], rtrim((string) $row['note_id'], '/') . '/',
+        (string) $row['note_id'], rtrim((string) $row['note_id'], '/') . '/', $raw,
     ]);
+    if ($save->rowCount() !== 1) return ['ok'=>false, 'error'=>'Outbox changed during delivery'];
     foreach (($skipFedi ? [] : array_slice(array_unique($priorityActors), 0, 8)) as $targetActor) {
         if ($targetActor === $actor || ap_is_blocked_actor($targetActor)) continue;
         $doc = ap_fetch_actor_doc($targetActor);
@@ -148,51 +153,14 @@ function ap_publish_delivery_execute(array $row, array $payload): array
     }
 
     if (empty($payload['bsky_done'])) {
-        require_once __DIR__ . '/ap-bsky.php';
+        if (!function_exists('ap_bsky_crosspost_status')) require_once __DIR__ . '/ap-bsky.php';
         $bsky = null;
-        $askContext = null;
-        // Bluesky has no native polls — Fediverse Question posts stay off ATProto.
-        if (!empty($payload['skip_bsky'])) {
-            $bsky = ['ok' => true, 'skipped' => true, 'error' => 'Polls are Fediverse-only'];
-            ap_log('publish_delivery skip_bsky note=' . $row['note_id']);
-        } elseif ($visibility !== 'local' && !$pendingQuote && ap_bsky_session_row($owner) !== null) {
-            $bskyContent = (string) ($payload['content'] ?? '');
-            if (function_exists('ap_ask_answer_for_note')) {
-                $askContext = ap_ask_answer_for_note((string) $row['note_id']);
-                // The delivery worker can race the answer transaction's
-                // answer_note_id update; resolve the Ask by inReplyTo too.
-                if (!is_array($askContext) && function_exists('ap_ask_by_id')) {
-                    $askContext = ap_ask_by_id((string) ($payload['in_reply_to'] ?? ''));
-                }
-                if (is_array($askContext) && function_exists('ap_ask_bluesky_mirror_text')) {
-                    $bskyContent = ap_ask_bluesky_mirror_text($bskyContent, $askContext);
-                }
-            }
-            // The Ask itself is Fediverse-only, so it cannot be a resolvable
-            // Bluesky reply parent. Mirror the paired question/answer as a
-            // standalone Bluesky post instead.
-            $bskyReplyTo = is_array($askContext) ? null : ($replyTo !== '' ? $replyTo : null);
-            $bsky = ap_bsky_crosspost_status(
-                $owner,
-                $bskyContent,
-                $visibility,
-                array_values(array_map('intval', $payload['media_local_ids'] ?? [])),
-                (string) ($payload['spoiler_text'] ?? ''),
-                $bskyReplyTo,
-                $quoteId !== '' ? $quoteId : null,
-                (string) $row['note_id'],
-                // Answer to a Bluesky Ask: point Wafrn at the ask record.
-                is_array($askContext) && str_starts_with((string) ($askContext['bsky_uri'] ?? ''), 'at://')
-                    ? ['askUri' => (string) $askContext['bsky_uri']] : []
-            );
+        // Never rebuild the mirror from payload_json. It can predate an edit.
+        if (empty($payload['skip_bsky']) && $visibility === 'public' && !$pendingQuote) {
+            $bsky = ap_bsky_crosspost_status($owner, (string)$row['note_id']);
         }
         if (is_array($bsky) && !empty($bsky['ok']) && empty($bsky['skipped']) && !empty($bsky['uri'])) {
-            $note = ap_note_attach_bsky_proxy($note, (string) $bsky['uri'], isset($bsky['cid']) ? (string) $bsky['cid'] : null);
-            $create['object'] = $note;
-            $db->prepare('UPDATE outbox_notes SET raw_create_json = ? WHERE id = ? OR id = ?')->execute([
-                json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                (string) $row['note_id'], rtrim((string) $row['note_id'], '/') . '/',
-            ]);
+            $note = ap_note_attach_bsky_proxy($note, $bsky['uri'], $bsky['cid'] ?? null);
             if (!$skipFedi && in_array($visibility, ['public', 'unlisted'], true)) {
                 $update = ['@context' => 'https://www.w3.org/ns/activitystreams', 'id' => $actor . '/updates/' . bin2hex(random_bytes(8)),
                     'type' => 'Update', 'actor' => $actor, 'published' => gmdate('c'), 'to' => $create['to'] ?? [],
@@ -200,11 +168,11 @@ function ap_publish_delivery_execute(array $row, array $payload): array
                 if ($visibility === 'public') ap_deliver_public_activity($update, []);
                 else ap_deliver_followers_activity($update, []);
             }
-            if (function_exists('ap_bsky_crosspost_retry_mark_done')) ap_bsky_crosspost_retry_mark_done((string) $row['note_id']);
         } elseif (is_array($bsky) && $owner > 0 && function_exists('ap_bsky_crosspost_retry_enqueue')) {
             $reason = (string) ($bsky['error'] ?? 'Background publication retry');
             if (function_exists('ap_bsky_crosspost_should_retry') && ap_bsky_crosspost_should_retry($bsky)) {
-                ap_bsky_crosspost_retry_enqueue((string) $row['note_id'], $owner, (int) ($payload['local_id'] ?? 0), $reason, 60);
+                $retry = ap_bsky_crosspost_retry_enqueue((string)$row['note_id'], $owner, (int)($payload['local_id'] ?? 0), $reason, 60);
+                if (empty($retry['ok'])) return ['ok' => false, 'error' => 'Bluesky retry could not be saved'];
             }
         }
         $payload['bsky_done'] = true;

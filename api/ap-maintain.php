@@ -300,6 +300,16 @@ try {
     }
 
     if (!$vacuumOnly) {
+        // Key expiry is enforced on writes even when maintenance is delayed.
+        try {
+            $sql = $dryRun ? 'SELECT COUNT(*) FROM masto_status_keys' : 'DELETE FROM masto_status_keys';
+            $st = $db->prepare($sql . ' WHERE expires_at <= ?');
+            $st->execute([time()]);
+            $stats['masto_status_keys_expired'] = $dryRun ? (int)$st->fetchColumn() : $st->rowCount();
+        } catch (Throwable $e) {
+            $log('Status key cleanup skipped: ' . $e->getMessage());
+        }
+
         // Unanswered Asks are intentionally temporary. They are private inbox
         // requests, not permanent posts, and expire 48 hours after receipt.
         try {

@@ -402,20 +402,22 @@ function ap_masto_timeline_body_drop_deleted_bsky(string $body): string
  */
 function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?string $sinceId, array $extraQuery = [], int $ttlSec = 45, int $staleSec = 0, ?callable $onStale = null): bool
 {
-    // Home settings must be checked even when the Rust path misses.
-    if ($path === '/api/v1/timelines/home' && $extraQuery !== []) {
-        $owner = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
-        $extraQuery['algorithm_enabled'] = ap_masto_home_algorithm_enabled($owner);
-    }
     // Only cache "head" polls (no max_id scroll pages) — those are Ice Cubes' frequent refresh.
     if ($maxId !== null && $maxId !== '') {
         return false;
     }
+    $owner = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
+    $algorithm = null;
+    if ($path === '/api/v1/timelines/home') {
+        // The dispatcher's options are server-built. Legacy callers may omit
+        // them, including Rust-compatible hydrate keys with an empty x.
+        $algorithm = $extraQuery['algorithm_enabled'] ?? ap_masto_home_algorithm_enabled($owner);
+        if ($extraQuery !== []) $extraQuery['algorithm_enabled'] = $algorithm;
+    }
     $redisKey = ap_masto_timeline_cache_key($path, $limit, $sinceId, $extraQuery);
     $redisCached = function_exists('ap_redis_json_get') ? ap_redis_json_get($redisKey) : null;
     if ($path === '/api/v1/timelines/home' && is_array($redisCached)) {
-        $owner = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
-        if (($redisCached['algorithm_enabled'] ?? null) !== ap_masto_home_algorithm_enabled($owner)) $redisCached = null;
+        if (($redisCached['algorithm_enabled'] ?? null) !== $algorithm) $redisCached = null;
     }
     if (is_array($redisCached) && isset($redisCached['created_at'], $redisCached['body'])) {
         $age = time() - (int) $redisCached['created_at'];
@@ -440,7 +442,6 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
             exit;
         }
     }
-    $owner = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
     $key = hash('sha256', json_encode([
         'u' => $owner,
         'p' => $path,
@@ -452,7 +453,7 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
     if (!is_file($file)) {
         return false;
     }
-    if ($path === '/api/v1/timelines/home' && trim((string) @file_get_contents($file . '.algorithm')) !== (ap_masto_home_algorithm_enabled($owner) ? 'on' : 'off')) return false;
+    if ($path === '/api/v1/timelines/home' && trim((string) @file_get_contents($file . '.algorithm')) !== ($algorithm ? 'on' : 'off')) return false;
     $age = time() - (int) @filemtime($file);
     if ($age < 0 || $age >= $ttlSec) {
         return false;
@@ -478,125 +479,8 @@ function ap_masto_timeline_cache_try(string $path, int $limit, ?string $maxId, ?
     exit;
 }
 
-/**
- * Home Axum-primary (Mentions M5 twin): try localhost shadow `/api/v1/timelines/home`
- * before PHP Redis/file hydrate. Head polls only (no max_id). On 200, echo body +
- * Link and exit. Miss/error → false so caller falls through.
- *
- * Flag: VAAK_HOME_AXUM_PRIMARY (default on). Rollback: set 0.
- * Base: VAAK_SHADOW_HTTP (loopback only; default http://127.0.0.1:8787).
- */
-function ap_masto_timeline_home_axum_try(int $limit, ?string $maxId, ?string $sinceId, int $ownerUserId = 0): bool
-{
-    $enabled = getenv('VAAK_HOME_AXUM_PRIMARY');
-    $enabled = ($enabled === false || $enabled === '')
-        ? true
-        : !in_array(strtolower(trim((string) $enabled)), ['0', 'false', 'off', 'no'], true);
-    if (!$enabled) {
-        return false;
-    }
-    // Head-only — scroll pages are not in hydrate Redis (same as cache_try / Axum).
-    if ($maxId !== null && $maxId !== '') {
-        return false;
-    }
-    if ($ownerUserId < 1) {
-        $ownerUserId = function_exists('ap_db_masto_owner_user_id')
-            ? (int) ap_db_masto_owner_user_id()
-            : (int) (function_exists('ap_db_default_owner_user_id') ? ap_db_default_owner_user_id() : 0);
-    }
-    if ($ownerUserId < 1) {
-        return false;
-    }
-    $limit = max(1, min(80, $limit));
-    $base = getenv('VAAK_SHADOW_HTTP');
-    $base = is_string($base) && trim($base) !== ''
-        ? rtrim(trim($base), '/')
-        : 'http://127.0.0.1:8787';
-    $host = parse_url($base, PHP_URL_HOST);
-    if (!is_string($host) || !in_array(strtolower($host), ['127.0.0.1', 'localhost', '::1'], true)) {
-        return false;
-    }
-    $query = [
-        'owner_id' => $ownerUserId,
-        'limit' => $limit,
-    ];
-    if ($sinceId !== null && $sinceId !== '') {
-        $query['since_id'] = $sinceId;
-    }
-    $url = $base . '/api/v1/timelines/home?' . http_build_query($query);
-    $body = null;
-    $code = 0;
-    $link = '';
-    $started = microtime(true);
-    if (function_exists('curl_init')) {
-        $ch = curl_init($url);
-        if ($ch === false) {
-            return false;
-        }
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT_MS => 120,
-            CURLOPT_TIMEOUT_MS => 350,
-            CURLOPT_HTTPHEADER => array_merge(['Accept: application/json', 'Connection: close'], ap_shadow_http_auth_headers()),
-            CURLOPT_HEADERFUNCTION => static function ($ch, string $headerLine) use (&$link): int {
-                if (stripos($headerLine, 'Link:') === 0) {
-                    $link = trim(substr($headerLine, 5));
-                }
-                return strlen($headerLine);
-            },
-        ]);
-        $raw = curl_exec($ch);
-        $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
-        if (is_string($raw)) {
-            $body = $raw;
-        }
-    } else {
-        $ctx = stream_context_create([
-            'http' => [
-                'method' => 'GET',
-                'timeout' => 0.35,
-                'header' => "Accept: application/json\r\nConnection: close\r\n" . ap_shadow_http_auth_header_text(),
-                'ignore_errors' => true,
-            ],
-        ]);
-        $raw = @file_get_contents($url, false, $ctx);
-        if (is_string($raw)) {
-            $body = $raw;
-        }
-        if (isset($http_response_header) && is_array($http_response_header)) {
-            foreach ($http_response_header as $hline) {
-                $hline = (string) $hline;
-                if (preg_match('#^HTTP/\S+\s+(\d+)#', $hline, $m)) {
-                    $code = (int) $m[1];
-                } elseif (stripos($hline, 'Link:') === 0) {
-                    $link = trim(substr($hline, 5));
-                }
-            }
-        }
-    }
-    $ms = (int) round((microtime(true) - $started) * 1000);
-    if (function_exists('ap_timing_record')) {
-        ap_timing_record('timelines.home.axum_fetch', (float) $ms);
-    }
-    if ($code !== 200 || !is_string($body) || $body === '') {
-        return false;
-    }
-    // Must be a JSON array (Mastodon timeline shape); refuse error objects.
-    $decoded = json_decode($body, true);
-    if (!is_array($decoded) || !array_is_list($decoded)) {
-        return false;
-    }
-    http_response_code(200);
-    header('Content-Type: application/json; charset=utf-8');
-    header('X-VAAK-TL-Cache: axum-shadow');
-    if ($link !== '') {
-        header('Link: ' . $link);
-    }
-    echo $body;
-    exit;
-}
-
+// Claude: mobile Home keeps its chronological path. The unused ranked
+// HTTP proxy was retired on 2026-12-25. See docs/12.25-discovery-refill.md.
 // HTML Home Axum assist helpers live in ap-masto-entities.php
 // (ap_masto_timeline_home_axum_fetch / ap_masto_timeline_home_hydrate_warm_async)
 // so ap-admin soft-nav can call them without AP_MASTO_LIB_ONLY.
@@ -611,7 +495,11 @@ function ap_masto_timeline_cache_store(array $statuses, string $path, int $limit
         return;
     }
     $owner = function_exists('ap_db_masto_owner_user_id') ? ap_db_masto_owner_user_id() : 0;
-    if ($path === '/api/v1/timelines/home' && $extraQuery !== []) { $extraQuery['algorithm_enabled'] = ap_masto_home_algorithm_enabled($owner); }
+    $algorithm = null;
+    if ($path === '/api/v1/timelines/home') {
+        $algorithm = $extraQuery['algorithm_enabled'] ?? ap_masto_home_algorithm_enabled($owner);
+        if ($extraQuery !== []) $extraQuery['algorithm_enabled'] = $algorithm;
+    }
     $key = hash('sha256', json_encode([
         'u' => $owner,
         'p' => $path,
@@ -650,12 +538,12 @@ function ap_masto_timeline_cache_store(array $statuses, string $path, int $limit
         $redisTtl = ($path === '/api/v1/timelines/home') ? max(300, ap_masto_home_stale_secs()) : 45;
         ap_redis_json_set(ap_masto_timeline_cache_key($path, $limit, $sinceId, $extraQuery), [
             'created_at' => time(), 'body' => $json, 'link' => $link,
-            'algorithm_enabled' => $path === '/api/v1/timelines/home' ? ap_masto_home_algorithm_enabled($owner) : null,
+            'algorithm_enabled' => $algorithm,
         ], max(5, min(3600, $redisTtl)));
     }
     @file_put_contents($file, $json, LOCK_EX);
     @file_put_contents($file . '.link', $link, LOCK_EX);
-    if ($path === '/api/v1/timelines/home') @file_put_contents($file . '.algorithm', ap_masto_home_algorithm_enabled($owner) ? 'on' : 'off', LOCK_EX);
+    if ($path === '/api/v1/timelines/home') @file_put_contents($file . '.algorithm', $algorithm ? 'on' : 'off', LOCK_EX);
 }
 
 /**
@@ -715,12 +603,12 @@ function ap_masto_home_head_lock_key(int $limit): string
  */
 function ap_masto_home_head_cached_since(int $limit, array $chronoExtra, int $since): ?array
 {
-    $owner = (int) ap_db_masto_owner_user_id();
-    $chronoExtra['algorithm_enabled'] = ap_masto_home_algorithm_enabled($owner);
+    $chronoExtra['algorithm_enabled'] ??= ap_masto_home_algorithm_enabled((int) ap_db_masto_owner_user_id());
     $env = function_exists('ap_redis_json_get')
         ? ap_redis_json_get(ap_masto_timeline_cache_key('/api/v1/timelines/home', $limit, null, $chronoExtra))
         : null;
-    if (!is_array($env) || (int) ($env['created_at'] ?? 0) < $since || !is_string($env['body'] ?? null)) {
+    if (!is_array($env) || ($env['algorithm_enabled'] ?? null) !== $chronoExtra['algorithm_enabled']
+        || (int) ($env['created_at'] ?? 0) < $since || !is_string($env['body'] ?? null)) {
         return null;
     }
     $statuses = json_decode($env['body'], true);
@@ -2580,7 +2468,7 @@ function ap_masto_api(string $method, string $path): void
         // stale pre-fix pages cannot mask restored follow/tag/Bluesky rows.
         // Bump after mobile-feed composition changes so cached RSS wrappers
         // from the previous compatibility page cannot be served again.
-        $chronoExtra = ['mode' => 'chrono-v3'];
+        $chronoExtra = ap_masto_home_cache_options($maxId);
         // A plain head page (app launch: no max_id, no since_id) may be
         // answered from the last head page for VAAK_MASTO_HOME_STALE_SECS and
         // rebuilt after the response. Pull-to-refresh sends since_id and is
@@ -2992,6 +2880,9 @@ function ap_masto_api(string $method, string $path): void
     if ($path === '/api/v1/statuses' && $method === 'POST') {
         ap_masto_require_token('write', 'write:statuses');
         $in = ap_masto_input();
+        require_once __DIR__ . '/ap-masto-idempotency.php';
+        $statusKey = ApMastoStatusKey::start($in);
+        $beforeStore = $statusKey === null ? null : [$statusKey, 'claim'];
         $status = trim((string) ($in['status'] ?? ''));
         $visibility = strtolower(trim((string) ($in['visibility'] ?? 'public')));
         $replyId = isset($in['in_reply_to_id']) && $in['in_reply_to_id'] !== '' && $in['in_reply_to_id'] !== null
@@ -3080,11 +2971,12 @@ function ap_masto_api(string $method, string $path): void
                 $rawDmSens = $in['sensitive'];
                 $dmSensitive = $rawDmSens === true || $rawDmSens === 1 || $rawDmSens === '1' || $rawDmSens === 'true';
             }
-            $res = ap_dm_send($status, $dmPeer, $inReplyTo, $mediaIds, $dmSpoiler, $dmSensitive);
+            $res = ap_dm_send($status, $dmPeer, $inReplyTo, $mediaIds, $dmSpoiler, $dmSensitive, $beforeStore);
             if (empty($res['ok'])) {
                 ap_masto_json(['error' => $res['error'] ?? 'Could not send DM'], 422);
             }
-            $dm = ap_dm_by_id((int) $res['id']);
+            $statusKey?->complete();
+            $dm = ap_dm_by_id((int) $res['id'], (int)$GLOBALS['vaak_owner_id']);
             if (!$dm) {
                 ap_masto_json(['error' => 'Sent but DM missing'], 500);
             }
@@ -3134,7 +3026,8 @@ function ap_masto_api(string $method, string $path): void
                 $sensitive,
                 $quoteObjectId,
                 $poll,
-                $visibility
+                $visibility,
+                $beforeStore
             );
         } finally {
             ap_post_policy_pending_set(null);
@@ -3142,6 +3035,7 @@ function ap_masto_api(string $method, string $path): void
         if (empty($res['ok'])) {
             ap_masto_json(['error' => $res['error'] ?? 'Could not post'], 422);
         }
+        $statusKey?->complete();
         $row = ap_masto_status_by_local_id((int) $res['local_id']);
         if (!$row) {
             ap_masto_json(['error' => 'Posted but status missing'], 500);
@@ -3773,7 +3667,7 @@ function ap_masto_api(string $method, string $path): void
     }
 
     // Catch-all empty arrays for many read endpoints Ice Cubes probes.
-    // Counted per route (api/bin/masto-route-report.php) so missing
+    // Counted per route (vaak-worker masto-route-report) so missing
     // features show up instead of looking like empty lists.
     if ($method === 'GET' && preg_match('#^/api/v1/#', $path)) {
         ap_masto_require_token('read', 'read:statuses', 'read:accounts', 'read:notifications');
@@ -3784,6 +3678,22 @@ function ap_masto_api(string $method, string $path): void
 
     ap_masto_note_unknown_route();
     ap_masto_json(['error' => 'Not found', 'path' => $path], 404);
+}
+
+/**
+ * Capture once after token binding. Never take this flag from query parameters
+ * or retain it across requests. Scroll pages use a separate cache. Keep the
+ * CLI/Rust empty-options key intact (docs/12.25-ice-cubes-preferences.md).
+ *
+ * @return array{mode:string,algorithm_enabled?:bool}
+ */
+function ap_masto_home_cache_options(?string $maxId): array
+{
+    $options = ['mode' => 'chrono-v3'];
+    if ($maxId === null || $maxId === '') {
+        $options['algorithm_enabled'] = ap_masto_home_algorithm_enabled((int) ap_db_masto_owner_user_id());
+    }
+    return $options;
 }
 
 function ap_masto_home_algorithm_enabled(int $owner): bool

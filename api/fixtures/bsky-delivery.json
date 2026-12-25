@@ -1,0 +1,12 @@
+[
+  {"step":0,"count":3,"confirmed":0,"action":"create"},
+  {"step":1,"count":3,"confirmed":0,"action":"reconcile"},
+  {"step":2,"count":3,"confirmed":1,"action":"create"},
+  {"step":3,"count":3,"confirmed":1,"action":"reconcile"},
+  {"step":5,"count":3,"confirmed":2,"action":"reconcile"},
+  {"step":6,"count":3,"confirmed":3,"action":"finish"},
+  {"step":2,"count":1,"confirmed":1,"action":"finish"},
+  {"step":2,"count":3,"confirmed":0,"action":"invalid"},
+  {"step":3,"count":1,"confirmed":1,"action":"invalid"},
+  {"step":0,"count":0,"confirmed":0,"action":"invalid"}
+]

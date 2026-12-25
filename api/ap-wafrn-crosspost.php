@@ -196,6 +196,10 @@ function ap_wafrn_plan(array $posts, array $didToActors): array
     $drop = [];
     $learn = [];
     $learnSeen = [];
+    // Require a unique match in both directions, regardless of page order.
+    $claimed = [];
+    $contenders = [];
+    $fallback = [];
     foreach ($posts as $post) {
         if (!is_array($post) || (string) ($post['network'] ?? '') !== 'bsky') {
             continue;
@@ -210,6 +214,7 @@ function ap_wafrn_plan(array $posts, array $didToActors): array
                 continue;
             }
             $drop[$id] = true;
+            $claimed[$fedi] = true;
             $did = trim((string) ($post['author_did'] ?? ''));
             if (!str_starts_with($did, 'did:')) {
                 continue;
@@ -252,16 +257,30 @@ function ap_wafrn_plan(array $posts, array $didToActors): array
                 continue;
             }
             $matches++;
-            if ($matches > 1) {
-                break;
+            $object = $row['object'];
+            $contenders[$object] ??= $id;
+            if ($contenders[$object] !== $id) {
+                $claimed[$object] = true;
             }
         }
         if ($matches === 1) {
+            $fallback[$id] = $object;
+        }
+    }
+    foreach ($fallback as $id => $object) {
+        if (!isset($claimed[$object])) {
             $drop[$id] = true;
         }
     }
-
-    return ['drop' => array_keys($drop), 'learn' => $learn];
+    $ordered = [];
+    foreach ($posts as $post) {
+        $id = (string) ($post['id'] ?? '');
+        if (($post['network'] ?? '') === 'bsky' && isset($drop[$id])) {
+            $ordered[] = $id;
+            unset($drop[$id]);
+        }
+    }
+    return ['drop' => $ordered, 'learn' => $learn];
 }
 
 /**
@@ -384,9 +403,8 @@ function ap_wafrn_filter_timeline_items(array $items): array
         $extra = ap_wafrn_lookup_fallback_events($undecided, $posts, $didToActors);
         if ($extra !== []) {
             $again = ap_wafrn_plan(array_merge($posts, $extra), $didToActors);
-            foreach ($again['drop'] as $id) {
-                $drop[$id] = true;
-            }
+            // Extra events can invalidate a previously unique match.
+            $drop = array_fill_keys($again['drop'], true);
         }
     }
     ap_wafrn_remember_pairs($plan['learn']);

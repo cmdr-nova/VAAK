@@ -2,6 +2,111 @@
 /** Low-cost interaction signals used by background recommendation jobs. */
 declare(strict_types=1);
 
+/** Shared with ranked Home and vaak-types. See docs/12.25-passive-scoring.md. */
+function ap_signal_multiplier(string $kind): float
+{
+    static $kindWeight = [
+        'like' => 1.4,
+        'boost' => 1.2,
+        'reply' => 1.0,
+        'bookmark' => 1.1,
+        'follow' => 0.6,
+        // Passive behavior stays intentionally weaker than an explicit
+        // action. Impressions add tiny fatigue; clicks and sustained dwell
+        // can recover and modestly strengthen an author/feed preference.
+        'impression' => -0.03,
+        'click' => 0.30,
+        'dwell' => 0.12,
+    ];
+    return $kindWeight[$kind] ?? 0.5;
+}
+
+/** Historical actor affinity. Keep in sync with ranked_warm.rs and the
+ * shared decay fixtures. Existing Home signal and ML curves are separate.
+ */
+const AP_INTEREST_HALF_LIFE_SECONDS = 14 * 86400;
+
+function ap_interest_retention(int $ageSeconds): float
+{
+    return 0.5 ** (max(0, $ageSeconds) / AP_INTEREST_HALF_LIFE_SECONDS);
+}
+
+/** Aggregate in the database before the top-actor cutoff. The owner/time
+ * range and input cap bound the scoring work on cold suggestion rebuilds.
+ * No interaction history is rewritten. See docs/12.25-interest-decay.md.
+ */
+function ap_interest_actor_weights(PDO $db, int $owner, string $source, int $now, int $limit = 80): array
+{
+    if ($owner < 1) return [];
+    [$table, $actor, $live] = match ($source) {
+        'favourite' => ['masto_favourites', 'target_actor', ''],
+        'boost' => ['masto_reblogs', 'target_actor', ''],
+        'mention' => ['mentions', 'actor_id', 'AND deleted_at IS NULL'],
+    };
+    $limit = max(1, min(80, $limit));
+    $halfLife = AP_INTEREST_HALF_LIFE_SECONDS;
+    $pgsql = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+    $valid = $pgsql
+        ? "pg_input_is_valid(created_at::text, 'timestamptz')"
+        : "strftime('%s', created_at) IS NOT NULL";
+    $age = $pgsql
+        ? 'GREATEST(0.0, CAST(? AS double precision) - EXTRACT(EPOCH FROM created_at::timestamptz)::double precision)'
+        : "MAX(0.0, CAST(? AS REAL) - CAST(strftime('%s', created_at) AS REAL))";
+    $stmt = $db->prepare(
+        "SELECT actor, SUM(POWER(0.5, $age / $halfLife.0)) AS score
+         FROM (
+             SELECT rtrim(trim($actor), '/') AS actor, created_at FROM $table
+             WHERE owner_user_id = ? AND created_at >= ? AND $actor IS NOT NULL AND $actor <> '' $live
+             ORDER BY created_at DESC, id DESC LIMIT 2000
+         ) recent
+         WHERE $valid
+         GROUP BY actor ORDER BY score DESC, actor LIMIT $limit"
+    );
+    $stmt->execute([$now, $owner, gmdate('c', $now - 10 * $halfLife)]);
+    $weights = [];
+    foreach ($stmt as $row) {
+        if ($row['actor'] !== '' && $row['score'] > 0) $weights[$row['actor']] = (float) $row['score'];
+    }
+    return $weights;
+}
+
+/** Only called on an account suggestion rebuild. Keep the 2,000-row ceiling
+ * and one database round trip. Separate windows protect explicit actions
+ * from a burst of passive events. Both use the owner/time index.
+ */
+function ap_signal_suggestion_scores(PDO $db, int $owner, int $now): array
+{
+    if ($owner < 1) return [];
+    $stmt = $db->prepare(
+        "SELECT * FROM (
+            SELECT signal_type, weight, metadata_json, created_at FROM ap_user_signals
+            WHERE owner_user_id = ? AND created_at >= ?
+              AND signal_type NOT IN ('impression','click','dwell')
+            ORDER BY created_at DESC, id DESC LIMIT 1800
+        ) explicit_rows
+        UNION ALL SELECT * FROM (
+            SELECT signal_type, weight, metadata_json, created_at FROM ap_user_signals
+            WHERE owner_user_id = ? AND created_at >= ?
+              AND signal_type IN ('impression','click','dwell')
+            ORDER BY created_at DESC, id DESC LIMIT 200
+        ) passive_rows"
+    );
+    $stmt->execute([$owner, gmdate('c', $now - 90 * 86400), $owner, gmdate('c', $now - 14 * 86400)]);
+    $scores = [];
+    foreach ($stmt as $row) {
+        $base = (float) $row['weight'];
+        if ($base <= 0) continue;
+        $meta = json_decode((string) $row['metadata_json'], true);
+        $actor = is_array($meta) ? ap_signal_meta_actor($meta) : '';
+        if ($actor === '') continue;
+        $delta = $base * ap_signal_multiplier(strtolower((string) $row['signal_type']));
+        $created = strtotime((string) $row['created_at']);
+        if ($created === false) continue;
+        $scores[$actor] = ($scores[$actor] ?? 0.0) + min(8.0, $delta) * ap_interest_retention($now - $created);
+    }
+    return $scores;
+}
+
 /** Author DID of an at://did:.../collection/rkey URI, or '' for anything else. */
 function ap_signal_did_from_at_uri(string $uri): string
 {

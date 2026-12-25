@@ -47,6 +47,14 @@ pub async fn interacted_objects(db: &Client, owner: i64, objects: &[String]) -> 
     Ok(db.query(INTERACTED_SQL, &[&owner, &objects]).await.context("select consumed recommendations")?.into_iter().map(|r| r.get(0)).collect())
 }
 
+/// Keep the provider in source. The independent Home marker survives
+/// Redis serialization so a later interaction can retire just the suggestion.
+pub(crate) fn stamp_source(status: &mut Value, source: &str) {
+    if source == "recommendation" {
+        status["vaak_home_source"] = Value::from(source);
+    }
+}
+
 pub async fn filter_statuses(db: &Client, owner: i64, statuses: &mut Vec<Value>) -> Result<()> {
     let candidates: Vec<String> = statuses.iter().filter(|s| recommended(s)).filter_map(|s| s.get("uri").and_then(Value::as_str).map(str::to_string)).collect();
     let consumed = interacted_objects(db, owner, &candidates).await?;
@@ -61,6 +69,34 @@ fn retain_unconsumed(statuses: &mut Vec<Value>, consumed: &HashSet<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn cached_bluesky_interaction_only_removes_the_recommendation() {
+        use crate::home_hydrate_ranked::{materialize_bsky, BskyRow};
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../api/fixtures/recommendations/bluesky.json"
+        )).unwrap();
+        let mut statuses = Vec::new();
+        for row in &rows {
+            let uri = row["id"].as_str().unwrap();
+            let mut status = materialize_bsky(&BskyRow {
+                uri: uri.into(),
+                author_did: "did:plc:test".into(),
+                text: "example".into(),
+                ..Default::default()
+            });
+            stamp_source(&mut status, row["s"].as_str().unwrap());
+            assert_eq!(status["source"], "bluesky");
+            assert_eq!(status["uri"], uri);
+            statuses.push(status);
+        }
+        let mut cached: Vec<Value> = serde_json::from_slice(&serde_json::to_vec(&statuses).unwrap()).unwrap();
+        retain_unconsumed(&mut cached, &HashSet::new());
+        assert_eq!(cached, statuses);
+        let consumed = HashSet::from([rows[0]["id"].as_str().unwrap().to_owned()]);
+        retain_unconsumed(&mut cached, &consumed);
+        assert_eq!(cached, statuses[1..]);
+    }
+
     #[test]
     fn interacted_sql_probes_each_source_without_materializing_notes() {
         let sql = INTERACTED_SQL;

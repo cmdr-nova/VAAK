@@ -10180,7 +10180,8 @@ function admin_tl_rank_entry(array $item): ?array
     }
     if ($kind === 'bsky') {
         $id = (string) ($row['bsky_uri'] ?? ($row['post']['uri'] ?? ''));
-        return $id !== '' ? $stamp(['k' => 'bsky', 'id' => $id, 's' => 'bluesky']) : null;
+        $source = ($item['home_source'] ?? '') === 'recommendation' ? 'recommendation' : 'bluesky';
+        return $id !== '' ? $stamp(['k' => 'bsky', 'id' => $id, 's' => $source]) : null;
     }
     if ($kind === 'rss') {
         $id = (string) (int) ($row['id'] ?? 0);
@@ -10207,10 +10208,18 @@ function admin_tl_rank_from_timeline(array $timeline): array
             // example a followed event plus a local/outbox fallback). Keep
             // one ranked key so an offset page cannot repeat a boundary card.
             $dedupeKey = (string) ($entry['k'] ?? '') . ':' . rtrim((string) ($entry['id'] ?? ''), '/');
-            if ($dedupeKey === ':' || isset($seen[$dedupeKey])) {
+            if ($dedupeKey === ':') continue;
+            if (isset($seen[$dedupeKey])) {
+                // A later follow must survive even if a suggested copy was
+                // first. Keep the slot, but use the ordinary post's metadata.
+                $slot = $seen[$dedupeKey];
+                if ($entry['k'] === 'bsky' && $entry['s'] === 'bluesky'
+                    && $out[$slot]['s'] === 'recommendation') {
+                    $out[$slot] = $entry;
+                }
                 continue;
             }
-            $seen[$dedupeKey] = true;
+            $seen[$dedupeKey] = count($out);
             $out[] = $entry;
         }
     }
@@ -10228,24 +10237,10 @@ function admin_home_favourite_actor_weights(int $ownerUserId): array
         if (is_array($cached)) return $cached;
     }
     try {
-        $st = ap_db()->prepare(
-            "SELECT target_actor AS actor_id, COUNT(*) AS favourite_count
-             FROM masto_favourites
-             WHERE owner_user_id = ?
-               AND target_actor IS NOT NULL
-               AND target_actor != ''
-             GROUP BY target_actor
-             ORDER BY favourite_count DESC
-             LIMIT 64"
-        );
-        $st->execute([$ownerUserId]);
-        $weights = [];
-        foreach ($st->fetchAll() ?: [] as $row) {
-            $actor = rtrim(trim((string) ($row['actor_id'] ?? '')), '/');
-            $count = (int) ($row['favourite_count'] ?? 0);
-            if ($actor !== '' && $count > 0) {
-                $weights[$actor] = min(64, $count);
-            }
+        require_once __DIR__ . '/ap-signals.php';
+        $weights = ap_interest_actor_weights(ap_db(), $ownerUserId, 'favourite', time(), 64);
+        foreach ($weights as $actor => $score) {
+            $weights[$actor] = min(64.0, $score);
         }
         if (function_exists('ap_redis_json_set')) {
             ap_redis_json_set($redisKey, $weights, 60);
@@ -10488,33 +10483,21 @@ function admin_home_signal_actor_weights(int $ownerUserId): array
         $passive->execute([$ownerUserId, gmdate('c', time() - 14 * 86400)]);
         $signalRows = array_merge($explicit->fetchAll() ?: [], $passive->fetchAll() ?: []);
         $weights = [];
-        $kindWeight = [
-            'like' => 1.4,
-            'boost' => 1.2,
-            'reply' => 1.0,
-            'bookmark' => 1.1,
-            'follow' => 0.6,
-            // Passive behavior stays intentionally weaker than an explicit
-            // action. Impressions add tiny fatigue; clicks and sustained dwell
-            // can recover and modestly strengthen an author/feed preference.
-            'impression' => -0.03,
-            'click' => 0.30,
-            'dwell' => 0.12,
-        ];
+        require_once __DIR__ . '/ap-signals.php';
         $now = time();
         foreach ($signalRows as $row) {
             $base = (float) ($row['weight'] ?? 0);
             if ($base <= 0) continue;
             $meta = json_decode((string) ($row['metadata_json'] ?? '{}'), true);
             if (!is_array($meta)) $meta = [];
-            require_once __DIR__ . '/ap-signals.php';
             $actor = ap_signal_meta_actor($meta);
             if ($actor === '') continue;
             $kind = strtolower((string) ($row['signal_type'] ?? ''));
-            $multiplier = (float) ($kindWeight[$kind] ?? 0.5);
+            $multiplier = ap_signal_multiplier($kind);
             $age = max(0, $now - (strtotime((string) ($row['created_at'] ?? '')) ?: $now));
-            // Half-life of two weeks keeps recent intent useful without
-            // making a single old interaction permanently dominate Home.
+            // Existing Home signals use a 14-day exponential time constant.
+            // Keep this aligned with the Rust live signal model, separate
+            // from the historical favourite half-life.
             $decay = exp(-$age / (14 * 86400));
             $weights[$actor] = max(-3.0, min(24.0, (float) ($weights[$actor] ?? 0) + ($base * $multiplier * $decay)));
         }
@@ -10618,6 +10601,9 @@ function admin_home_apply_favourite_rank(array $timeline, int $ownerUserId): arr
             : max(-300, (int) round(60 * $count));
         $tagBonus = $tagCount > 0 ? (int) round(300 * log(1 + $tagCount, 2)) : 0;
         $bonus = max(-300, min(1800, $authorBonus + $tagBonus));
+        // The recommendation score already includes author and tag affinity.
+        // Preserve negative adjustments without applying a second lift.
+        if ($bonus > 0 && ($item['home_source'] ?? '') === 'recommendation') continue;
         if ($bonus !== 0) {
             $item['sort'] = $created + $bonus;
             $item['pref_nudge'] = true; // UI hint only; not persisted
@@ -10843,7 +10829,7 @@ function admin_home_cached_recommendation_items(
             if (!$coldStart && $score < 1.5) {
                 return false;
             }
-            $item['sort'] += min(12 * 3600, (int) round(1800 * log(1 + max(0.0, $score), 2)));
+            $item['sort'] += ap_home_recommendation_bonus($score);
             $item['recommendation_score'] = round($score, 3);
             $timeline[] = $item;
             $seen[$object] = true;
@@ -11509,6 +11495,76 @@ function admin_home_apply_temporary_toxicity_downrank(array $timeline, int $owne
     }
     unset($item);
     return $timeline;
+}
+
+/**
+ * Ranked Home builds only. Match rust/vaak-worker/src/home_diversity.rs.
+ * Filter in place order so cursor timestamps and followed posts stay intact.
+ * Keep the PHP first paint consistent with the index without storing metadata.
+ */
+function admin_home_diverse_ranked(array $ranked, array &$timeline, int $run = 0): array
+{
+    $keys = [];
+    foreach ($timeline as $item) {
+        if (($item['home_source'] ?? '') !== 'recommendation') continue;
+        $entry = admin_tl_rank_entry($item);
+        if ($entry === null) continue;
+        $actor = rtrim(trim(admin_home_item_preference_actor($item)), '/');
+        $host = $entry['k'] === 'event' ? strtolower((string) parse_url($actor, PHP_URL_HOST)) : '';
+        $row = $item['row'] ?? [];
+        $text = $entry['k'] === 'bsky'
+            ? ($row['post']['record']['text'] ?? $row['post']['text'] ?? '')
+            : ($row['summary'] ?? '');
+        $tag = (string) (admin_home_extract_hashtags((string) $text)[0] ?? '');
+        $keys[$entry['id']] = [$actor, $host, $tag];
+    }
+    if (!$keys) return $ranked;
+
+    $mixed = false;
+    foreach ($ranked as $entry) {
+        if (($entry['s'] ?? '') !== 'recommendation') {
+            $mixed = true;
+            break;
+        }
+    }
+    $recent = [];
+    $removed = [];
+    foreach ($ranked as $i => $entry) {
+        if (($entry['s'] ?? '') !== 'recommendation') {
+            $run = 0;
+            continue;
+        }
+        $id = $entry['id'];
+        $candidate = $keys[$id] ?? ['', '', ''];
+        $skip = $mixed && $run >= 2;
+        foreach ([2, 4, 4] as $field => $limit) {
+            if ($candidate[$field] === '') continue;
+            foreach ($recent as $prior) {
+                if ($prior[$field] === $candidate[$field] && --$limit === 0) {
+                    $skip = true;
+                    break 2;
+                }
+            }
+        }
+        if ($skip) {
+            unset($ranked[$i]);
+            $removed[$id] = true;
+            continue;
+        }
+        $run++;
+        $recent[] = $candidate;
+        if (count($recent) === 20) array_shift($recent);
+    }
+    if ($removed) {
+        foreach ($timeline as $i => $item) {
+            if (($item['home_source'] ?? '') !== 'recommendation') continue;
+            $entry = admin_tl_rank_entry($item);
+            if ($entry && isset($removed[$entry['id']])) unset($timeline[$i]);
+        }
+        $timeline = array_values($timeline);
+        $ranked = array_values($ranked);
+    }
+    return $ranked;
 }
 
 /**
@@ -12319,6 +12375,9 @@ function admin_tl_lean_ranked_warm(string $view, array $following, string $cache
                 $ranked = admin_home_queue_rss_after_first_page($ranked, $homeOwnerUserId, 5);
             }
         }
+        if ($homeAlgorithmEnabled) {
+            $ranked = admin_home_diverse_ranked($ranked, $timeline);
+        }
         if (count($ranked) > 16000) {
             $ranked = array_slice($ranked, 0, 16000);
         }
@@ -12457,33 +12516,6 @@ function admin_is_bridgy_convert_object_id(string $objectId): bool
     $objectId = strtolower(rtrim(trim($objectId), '/'));
     return str_contains($objectId, 'bsky.brid.gy/convert/')
         || str_contains($objectId, 'fed.brid.gy/convert/');
-}
-
-/**
- * Look up a stored Create/Quote event for an AP object id (dual-publish twin).
- *
- * @return array<string,mixed>|null
- */
-function admin_event_by_object_id(string $objectId): ?array
-{
-    $objectId = rtrim(trim($objectId), '/');
-    if ($objectId === '' || !str_starts_with($objectId, 'https://')) {
-        return null;
-    }
-    try {
-        $st = ap_db()->prepare(
-            "SELECT * FROM events
-             WHERE (object_id = ? OR object_id = ?)
-               AND type IN ('Create', 'Quote', 'QuotePost', 'Announce')
-             ORDER BY id DESC
-             LIMIT 1"
-        );
-        $st->execute([$objectId, $objectId . '/']);
-        $row = $st->fetch();
-        return is_array($row) ? $row : null;
-    } catch (Throwable $e) {
-        return null;
-    }
 }
 
 /**
@@ -12729,7 +12761,7 @@ function admin_tl_hydrate(array $slice, string $view = ''): array
     $outboxIds = [];
     $boostIds = [];
     $bskyUris = [];
-    foreach ($slice as $entry) {
+    foreach ($slice as $index => $entry) {
         $k = (string) ($entry['k'] ?? '');
         $id = (string) ($entry['id'] ?? '');
         if ($k === 'event' && $id !== '') {
@@ -12739,7 +12771,7 @@ function admin_tl_hydrate(array $slice, string $view = ''): array
         } elseif ($k === 'boost' && $id !== '') {
             $boostIds[] = $id;
         } elseif ($k === 'bsky' && $id !== '') {
-            $bskyUris[] = $id;
+            $bskyUris[$index] = $id;
         }
     }
     $eventsById = [];
@@ -12757,6 +12789,27 @@ function admin_tl_hydrate(array $slice, string $view = ''): array
             }
         } catch (Throwable $e) {
             // leave empty
+        }
+    }
+    // One owner-scoped batch for both networks before building any cards.
+    // k=bsky keeps the origin. Only s=recommendation consumes the AT URI.
+    // Never drop a follow just because the same object was suggested.
+    $ownerUserId = function_exists('admin_owner_user_id') ? admin_owner_user_id() : 0;
+    $recommended = [];
+    foreach ($slice as $index => $entry) {
+        if (($entry['s'] ?? '') !== 'recommendation') continue;
+        $id = (string) ($entry['id'] ?? '');
+        $object = match ($entry['k'] ?? '') {
+            'bsky' => $id,
+            'event' => (string) ($eventsById[(int) $id]['object_id'] ?? ''),
+            default => '',
+        };
+        if ($object !== '') $recommended[$index] = rtrim($object, '/');
+    }
+    if ($recommended) {
+        $consumed = ap_home_recommendation_interacted_objects($ownerUserId, $recommended);
+        foreach ($recommended as $index => $object) {
+            if (isset($consumed[$object])) unset($slice[$index], $bskyUris[$index]);
         }
     }
     $outboxById = [];
@@ -12957,6 +13010,7 @@ function admin_tl_hydrate(array $slice, string $view = ''): array
             $items[] = [
                 'kind' => 'bsky',
                 'sort' => strtotime($indexed) ?: 0,
+                'home_source' => (string) ($entry['s'] ?? 'bluesky'),
                 'row' => $bItem,
             ];
         } elseif ($k === 'rss') {
@@ -12977,21 +13031,12 @@ function admin_tl_hydrate(array $slice, string $view = ''): array
             ];
         }
     }
-    $ownerUserId = function_exists('admin_owner_user_id') ? admin_owner_user_id() : 0;
     if ($ownerUserId > 0 && function_exists('admin_timeline_item_hidden_by_moderation')) {
         $items = array_values(array_filter(
             $items,
             static fn(array $item): bool => !admin_timeline_item_hidden_by_moderation($item, $ownerUserId)
         ));
     }
-    $objects = [];
-    foreach ($items as $item) {
-        if (($item['home_source'] ?? '') === 'recommendation') $objects[] = (string) ($item['row']['object_id'] ?? '');
-    }
-    $consumed = ap_home_recommendation_interacted_objects($ownerUserId, $objects);
-    $items = array_values(array_filter($items, static fn(array $item): bool =>
-        ($item['home_source'] ?? '') !== 'recommendation' || !isset($consumed[rtrim((string) ($item['row']['object_id'] ?? ''), '/')])
-    ));
     if (function_exists('ap_wafrn_filter_timeline_items')) {
         $items = ap_wafrn_filter_timeline_items($items);
     }
@@ -13313,10 +13358,18 @@ function admin_tl_extend_ranked(string $view, array $following, array $ranked, i
         // The scorer can be a no-op when an account has no learned signals;
         // keep that case deterministic and chronological within this window.
         usort($homeCand, static fn($a, $b) => ((int) ($b['sort'] ?? 0)) <=> ((int) ($a['sort'] ?? 0)));
-        $homeCand = admin_tl_rank_from_timeline($homeCand);
+        $window = admin_tl_rank_from_timeline($homeCand);
+        if ($homeAlgorithmEnabled) {
+            // Do not rewrite a previously served prefix. Carry its trailing run.
+            $run = 0;
+            foreach (array_slice($ranked, -2) as $prior) {
+                $run = ($prior['s'] ?? '') === 'recommendation' ? $run + 1 : 0;
+            }
+            $window = admin_home_diverse_ranked($window, $homeCand, $run);
+        }
         // Rank order already mixes both networks. A share cap used to drop
         // followed Bluesky posts once they passed ~60% of this window.
-        foreach ($homeCand as $cand) {
+        foreach ($window as $cand) {
             $added[] = $cand;
             if (count($added) >= $want) {
                 break;
@@ -13923,10 +13976,14 @@ if (!$wantNewerPoll && !$adminTlFromCache && ($view === 'home' || ($isPartial &&
             // Surface first RSS after ~8 posts so feeds are visible without a long scroll.
             $ranked = admin_home_queue_rss_after_first_page($ranked, $homeOwnerId, 5);
         }
+        $queuedBsky = count($ranked) > $beforeBsky;
+        if ($homeAlgorithmEnabled) {
+            $ranked = admin_home_diverse_ranked($ranked, $homeTimeline);
+        }
         if (count($ranked) > 16000) {
             $ranked = array_slice($ranked, 0, 16000);
         }
-        $GLOBALS['admin_home_queued_bsky'] = count($ranked) > $beforeBsky;
+        $GLOBALS['admin_home_queued_bsky'] = $queuedBsky;
         admin_tl_cache_put($ck, $ranked);
         if ($adminTlStampedeLock !== '' && function_exists('ap_redis_unlock')) {
             ap_redis_unlock($adminTlStampedeLock);
@@ -24197,329 +24254,6 @@ function admin_try_render_announce_shared_card(
 }
 
 /**
- * Legacy inbound Announce card ("X boosted" + original author).
- * Prefer admin_try_render_announce_shared_card / shared Mastodon reblog path.
- * Kept as last-resort HTML when normalize cannot build a status at all.
- *
- * @param array<string,mixed> $e events row (type=Announce)
- * @param array<string,bool> $followingIds
- */
-function admin_render_remote_boost_card(
-    array $e,
-    array $followingIds,
-    string $returnView,
-    bool $fromFollowedTag = false
-): void {
-    // Shared card first (same ids as Ice Cubes). Skip sync-fetch here — callers
-    // that need hydrate set admin_boost_fetch_budget and leave skip unset upstream.
-    $skip = !empty($e['_skip_announce_hydrate'])
-        || (int) ($GLOBALS['admin_boost_fetch_budget'] ?? 0) < 1;
-    if (admin_try_render_announce_shared_card($e, $followingIds, $returnView, $skip)) {
-        return;
-    }
-
-    $boosterId = rtrim((string) ($e['actor_id'] ?? ''), '/');
-    $objectId = rtrim((string) ($e['object_id'] ?? ''), '/');
-    $created = (string) ($e['created_at'] ?? '');
-    $origActor = null;
-    if (function_exists('ap_masto_announce_original_actor')) {
-        $origActor = ap_masto_announce_original_actor($e);
-    }
-    if ($origActor === null || $origActor === '') {
-        $origActor = (string) ($e['target_actor'] ?? '');
-    }
-    $origActor = rtrim($origActor, '/');
-    if ($origActor !== '' && function_exists('ap_row_is_hidden')
-        && ap_row_is_hidden($origActor, null, admin_owner_user_id())) {
-        return;
-    }
-    // Prefer Create/Update note row — never treat the Announce itself as the inner post
-    // (ap_event_by_object_id falls back to Announce when Create was never enriched).
-    $innerEvent = null;
-    if ($objectId !== '') {
-        try {
-            $st = ap_db()->prepare(
-                "SELECT * FROM events
-                 WHERE type IN ('Create', 'Update')
-                   AND (object_id = ? OR object_id = ?)
-                   AND COALESCE(action_taken, '') != 'deleted'
-                 ORDER BY CASE type WHEN 'Create' THEN 0 ELSE 1 END ASC, id DESC
-                 LIMIT 1"
-            );
-            $st->execute([$objectId, $objectId . '/']);
-            $cr = $st->fetch();
-            if (is_array($cr)) {
-                $innerEvent = $cr;
-            }
-        } catch (Throwable $ex) {
-        }
-        // Thin Announce (empty summary, no Create): hydrate via AJAX in the browser
-        // (sync fetches stall the timeline). Opt-in sync when admin_boost_fetch_budget > 0
-        // (used by the hydrate_boost partial endpoint).
-        $annSum = trim((string) ($e['summary'] ?? ''));
-        if (
-            $innerEvent === null
-            && $annSum === ''
-            && function_exists('ap_masto_ensure_remote_note_event')
-        ) {
-            $fetchBudget = &$GLOBALS['admin_boost_fetch_budget'];
-            if (!is_int($fetchBudget)) {
-                $fetchBudget = 0;
-            }
-            if ($fetchBudget > 0) {
-                $fetchBudget--;
-                $fetched = ap_masto_ensure_remote_note_event($objectId);
-                if (is_array($fetched) && in_array(strtolower((string) ($fetched['type'] ?? '')), ['create', 'update'], true)) {
-                    $innerEvent = $fetched;
-                    $newSum = trim((string) ($fetched['summary'] ?? ''));
-                    $annId = (int) ($e['id'] ?? 0);
-                    if ($annId > 0 && $newSum !== '') {
-                        try {
-                            $up = ap_db()->prepare(
-                                "UPDATE events SET summary = ?, media_urls = COALESCE(?, media_urls),
-                                 spoiler_text = COALESCE(?, spoiler_text),
-                                 sensitive = COALESCE(?, sensitive),
-                                 target_actor = COALESCE(NULLIF(target_actor, ''), ?)
-                                 WHERE id = ? AND type = 'Announce'"
-                            );
-                            $tgt = rtrim((string) ($fetched['actor_id'] ?? ''), '/');
-                            $up->execute([
-                                $newSum,
-                                $fetched['media_urls'] ?? null,
-                                $fetched['spoiler_text'] ?? null,
-                                isset($fetched['sensitive']) ? (int) !empty($fetched['sensitive']) : null,
-                                $tgt !== '' ? $tgt : null,
-                                $annId,
-                            ]);
-                            $e['summary'] = $newSum;
-                            if ($tgt !== '') {
-                                $e['target_actor'] = $tgt;
-                            }
-                        } catch (Throwable $ex) {
-                            // non-fatal
-                        }
-                    }
-                }
-            }
-        }
-        if (is_array($innerEvent) && !empty($innerEvent['actor_id'])) {
-            $origActor = rtrim((string) $innerEvent['actor_id'], '/');
-        }
-    }
-    if ($origActor === '' && $objectId !== '' && function_exists('ap_masto_actor_url_from_object_url')) {
-        $guess = ap_masto_actor_url_from_object_url($objectId);
-        if (is_string($guess) && $guess !== '') {
-            $origActor = rtrim($guess, '/');
-        }
-    }
-    // Never attribute the boosted post to the booster when we still lack the original
-    if ($origActor !== '' && $boosterId !== '' && $origActor === $boosterId && $innerEvent === null) {
-        $guess = function_exists('ap_masto_actor_url_from_object_url')
-            ? ap_masto_actor_url_from_object_url($objectId)
-            : null;
-        $origActor = (is_string($guess) && $guess !== '') ? rtrim($guess, '/') : '';
-    }
-
-    $boosterName = $boosterId !== '' ? actor_display_name($boosterId) : 'someone';
-    $boosterHandle = $boosterId !== '' ? actor_handle($boosterId) : '';
-    $boosterProfile = $boosterId !== ''
-        ? (function_exists('admin_profile_app_href')
-            ? admin_profile_app_href($boosterId, $returnView)
-            : ('?view=remote_profile&actor=' . rawurlencode($boosterId) . '&from=' . rawurlencode($returnView)))
-        : '';
-    $origName = $origActor !== '' ? actor_display_name($origActor) : 'unknown';
-    $origHandle = $origActor !== '' ? actor_handle($origActor) : '';
-    $origProfile = $origActor !== ''
-        ? (function_exists('admin_profile_app_href')
-            ? admin_profile_app_href($origActor, $returnView)
-            : ('?view=remote_profile&actor=' . rawurlencode($origActor) . '&from=' . rawurlencode($returnView)))
-        : '';
-    $summaryRaw = '';
-    if (is_array($innerEvent) && trim((string) ($innerEvent['summary'] ?? '')) !== '') {
-        $summaryRaw = html_entity_decode((string) $innerEvent['summary'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
-    } elseif (trim((string) ($e['summary'] ?? '')) !== '') {
-        $summaryRaw = html_entity_decode((string) $e['summary'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
-    }
-    if ($summaryRaw !== '' && function_exists('ap_masto_clean_mention_text')) {
-        $summaryRaw = ap_masto_clean_mention_text($summaryRaw);
-    }
-    $mediaRow = is_array($innerEvent) ? ($innerEvent['media_urls'] ?? null) : ($e['media_urls'] ?? null);
-    $mediaUrls = mention_media_urls($mediaRow);
-    $summaryRaw = admin_media_placeholder_summary($summaryRaw, $mediaUrls);
-    // Some Fediverse servers persist a literal “(boost)” summary for a
-    // media-only reblog. The media itself is the content; do not render that
-    // transport placeholder above it.
-    if ($mediaUrls !== [] && preg_match('/^\(boost\)$/i', trim(strip_tags($summaryRaw)))) {
-        $summaryRaw = '';
-    }
-    $eventId = (int) ($e['id'] ?? 0);
-    $statusId = $eventId > 0
-        ? ap_masto_event_status_id($eventId, $created !== '' ? $created : null)
-        : '';
-    $alreadyFollowing = $origActor !== '' && (
-        !empty($followingIds[$origActor]) || !empty($followingIds[rtrim($origActor, '/')])
-    );
-    $fav = ($statusId !== '' || $objectId !== '')
-        && ap_masto_status_is_favourited($statusId, null, $objectId !== '' ? $objectId : null);
-    $bm = ($statusId !== '' || $objectId !== '')
-        && ap_masto_status_is_bookmarked($statusId, null, $objectId !== '' ? $objectId : null);
-    $boosted = $statusId !== '' && ap_masto_status_is_reblogged($statusId);
-    $replyObjectId = $objectId;
-    $canReply = $objectId !== '' && str_starts_with($objectId, 'https://');
-    $needsHydrate = $summaryRaw === '' && $objectId !== '' && $innerEvent === null;
-    $hydrateAttrs = '';
-    if ($needsHydrate && $eventId > 0) {
-        $hydrateAttrs = ' data-boost-hydrate="1"'
-            . ' data-event-id="' . (int) $eventId . '"'
-            . ' data-object-id="' . h($objectId) . '"'
-            . ' data-return-view="' . h($returnView) . '"';
-    }
-    ?>
-          <article class="tweet tweet-boost"<?= $hydrateAttrs ?>>
-            <div class="meta meta-row" style="color:var(--primary)">
-              <i class="ph ph-repeat" aria-hidden="true"></i>
-              <?php if ($boosterProfile !== ''): ?>
-                <a href="<?= h($boosterProfile) ?>" style="color:inherit;text-decoration:none"><?= h($boosterName) ?></a>
-              <?php else: ?>
-                <?= h($boosterName) ?>
-              <?php endif; ?>
-              boosted
-              <?php if ($boosterHandle !== '' && $boosterHandle !== $boosterName): ?>
-                <span style="opacity:.75"><?= h($boosterHandle) ?></span>
-              <?php endif; ?>
-              · <?= h(relative_time($created)) ?>
-              <?php if ($fromFollowedTag): ?><span class="tag" style="margin-left:.35rem">followed tag</span><?php endif; ?>
-            </div>
-            <div class="tweet-hd">
-              <?php if ($origProfile !== ''): ?>
-                <a href="<?= h($origProfile) ?>" style="text-decoration:none"><?= admin_avatar_img($origActor !== '' ? $origActor : null) ?></a>
-              <?php else: ?>
-                <?= admin_avatar_img($origActor !== '' ? $origActor : null) ?>
-              <?php endif; ?>
-              <div class="tweet-hd-main tweet-hd-main--fedi">
-                <div>
-                  <?php if ($origProfile !== ''): ?>
-                    <a class="who" href="<?= h($origProfile) ?>" style="color:inherit;text-decoration:none"><?= actor_display_name_html($origActor !== '' ? $origActor : null) ?></a>
-                    <?php if ($origHandle !== '' && $origHandle !== $origName): ?>
-                      <a class="meta" href="<?= h($origProfile) ?>" style="color:var(--muted);text-decoration:none"> <?= h($origHandle) ?></a>
-                    <?php endif; ?>
-                  <?php else: ?>
-                    <span class="who"><?= actor_display_name_html($origActor !== '' ? $origActor : null) ?></span>
-                    <?php if ($origHandle !== '' && $origHandle !== $origName): ?>
-                      <span class="meta"> <?= h($origHandle) ?></span>
-                    <?php endif; ?>
-                  <?php endif; ?>
-                </div>
-              </div>
-              <?php if (is_array($innerEvent)): ?><?= admin_visibility_badge_html($innerEvent['visibility'] ?? 'public') ?><?php endif; ?>
-            </div>
-            <?php
-              $boostInner = '';
-              if ($summaryRaw !== '') {
-                  $boostMentions = [];
-                  if (function_exists('ap_masto_content_with_mentions')) {
-                      $boostMentions = ap_masto_content_with_mentions(
-                          $summaryRaw,
-                          $origActor !== '' ? [$origActor] : []
-                      )['mentions'] ?? [];
-                  }
-                  $boostInner .= '<div class="body feed-body">'
-                      . vaak_tag_fold(admin_linkify_body_html($summaryRaw, $returnView, $boostMentions, $origActor !== '' ? $origActor : null)) . '</div>';
-              } elseif ($mediaUrls === []) {
-                  if ($objectId !== '') {
-                      $boostInner .= '<div class="meta boost-hydrate-pending" style="margin-top:.35rem">'
-                          . '<span class="boost-hydrate-status">Loading boosted post…</span>'
-                          . ' · <a href="' . h(admin_remote_object_href($objectId)) . '" target="_blank" rel="noopener noreferrer">Open on remote</a>'
-                          . '</div>';
-                  } else {
-                      $boostInner .= '<div class="meta">(boost)</div>';
-                  }
-              }
-              $boostMedia = $mediaUrls;
-              if ($boostMedia) {
-                  $boostInner .= admin_media_row_html($boostMedia);
-              }
-              $boostSpoiler = '';
-              $boostSensitive = false;
-              if (is_array($innerEvent)) {
-                  $boostSpoiler = trim((string) ($innerEvent['spoiler_text'] ?? ''));
-                  $boostSensitive = !empty($innerEvent['sensitive']) || $boostSpoiler !== '';
-              } else {
-                  $boostSpoiler = trim((string) ($e['spoiler_text'] ?? ''));
-                  $boostSensitive = !empty($e['sensitive']) || $boostSpoiler !== '';
-              }
-              // Bluesky labels often never land on Bridgy Create.sensitive — match focus CW.
-              if (
-                  !$boostSensitive
-                  && $objectId !== ''
-                  && function_exists('ap_bsky_at_uri_from_any_url')
-                  && function_exists('ap_bsky_post_item_by_uri')
-                  && function_exists('ap_bsky_post_is_sensitive')
-              ) {
-                  $boostAt = ap_bsky_at_uri_from_any_url($objectId);
-                  if (is_string($boostAt) && $boostAt !== '') {
-                      $boostBskyItem = ap_bsky_post_item_by_uri($boostAt);
-                      $boostBskyPost = is_array($boostBskyItem['post'] ?? null) ? $boostBskyItem['post'] : null;
-                      if (is_array($boostBskyPost) && ap_bsky_post_is_sensitive($boostBskyPost)) {
-                          $boostSensitive = true;
-                          if ($boostSpoiler === '') {
-                              $boostSpoiler = 'Sensitive content';
-                          }
-                      }
-                  }
-              }
-              echo admin_cw_gate_html($boostSpoiler, $boostSensitive, $boostInner);
-            ?>
-            <div class="tweet-actions">
-              <?php if ($canReply): ?>
-                <?php
-                  $boostExtraMentions = [];
-                  if ($summaryRaw !== '' && function_exists('ap_masto_content_with_mentions')) {
-                      $boostExtraMentions = ap_masto_content_with_mentions(
-                          $summaryRaw,
-                          $origActor !== '' ? [$origActor] : []
-                      )['mentions'] ?? [];
-                  }
-                  $boostMentionSeed = admin_reply_mention_seed(
-                      $origActor,
-                      $origHandle !== '' ? ltrim($origHandle, '@') : null,
-                      is_array($boostExtraMentions) ? $boostExtraMentions : []
-                  );
-                ?>
-                <a class="icon-btn" href="?view=<?= h($returnView) ?>&amp;compose=1&amp;reply_to=<?= urlencode($replyObjectId) ?><?= $origActor !== '' ? '&amp;to=' . urlencode($origActor) : '' ?><?= admin_reply_mention_query($boostMentionSeed) ?><?= admin_reply_cw_query($boostSpoiler, $boostSensitive) ?>" title="Reply" aria-label="Reply"><i class="ph ph-arrow-bend-up-left" aria-hidden="true"></i></a>
-              <?php endif; ?>
-              <?php if ($statusId !== '' && $objectId !== ''): ?>
-                <form method="post" action="?view=<?= h($returnView) ?>" style="display:inline">
-                  <input type="hidden" name="action" value="<?= $boosted ? 'unreblog_status' : 'reblog_status' ?>">
-                  <input type="hidden" name="return_view" value="<?= h($returnView) ?>">
-                  <input type="hidden" name="status_id" value="<?= h($statusId) ?>">
-                  <input type="hidden" name="object_id" value="<?= h($objectId) ?>">
-                  <input type="hidden" name="target_actor" value="<?= h($origActor) ?>">
-                  <button class="icon-btn<?= $boosted ? ' on' : '' ?>" type="submit" title="<?= $boosted ? 'Undo boost' : 'Boost' ?>" aria-label="<?= $boosted ? 'Undo boost' : 'Boost' ?>"><i class="ph ph-repeat" aria-hidden="true"></i></button>
-                </form>
-                <form method="post" action="?view=<?= h($returnView) ?>" style="display:inline">
-                  <input type="hidden" name="action" value="<?= $fav ? 'unfavourite_status' : 'favourite_status' ?>">
-                  <input type="hidden" name="return_view" value="<?= h($returnView) ?>">
-                  <input type="hidden" name="status_id" value="<?= h($statusId) ?>">
-                  <input type="hidden" name="object_id" value="<?= h($objectId) ?>">
-                  <input type="hidden" name="target_actor" value="<?= h($origActor) ?>">
-                  <button class="icon-btn<?= $fav ? ' on' : '' ?>" type="submit" title="<?= $fav ? 'Unlike' : 'Like' ?>" aria-label="<?= $fav ? 'Unlike' : 'Like' ?>"><i class="ph<?= $fav ? '-fill' : '' ?> ph-heart" aria-hidden="true"></i></button>
-                </form>
-                <form method="post" action="?view=<?= h($returnView) ?>" style="display:inline">
-                  <input type="hidden" name="action" value="<?= $bm ? 'unbookmark_status' : 'bookmark_status' ?>">
-                  <input type="hidden" name="return_view" value="<?= h($returnView) ?>">
-                  <input type="hidden" name="status_id" value="<?= h($statusId) ?>">
-                  <input type="hidden" name="object_id" value="<?= h($objectId) ?>">
-                  <button class="icon-btn<?= $bm ? ' on' : '' ?>" type="submit" title="<?= $bm ? 'Bookmark folders' : 'Bookmark' ?>" aria-label="<?= $bm ? 'Bookmark folders' : 'Bookmark' ?>" data-bm-picker="<?= $bm ? '1' : '0' ?>"><i class="ph<?= $bm ? '-fill' : '' ?> ph-bookmark-simple" aria-hidden="true"></i></button>
-                </form>
-              <?php endif; ?>
-              <?= block_quick_actions($origActor, short_host($origActor), $returnView, admin_owner_user_id(), !empty($GLOBALS['vaak_is_admin']), $returnView, $objectId) ?>
-            </div>
-          </article>
-    <?php
-}
-
-/**
  * Best boost timestamp for Bluesky-native reposts (reason.indexedAt), else created_at.
  *
  * @param array<string,mixed> $rb masto_reblogs row
@@ -25637,65 +25371,6 @@ function admin_render_outbox_card(array $n, string $returnView): void
             </div>
           </article>
     <?php
-}
-
-/**
- * True when a Status Open URL is Bluesky / ATProto (not ActivityPub).
- */
-function admin_object_url_is_bluesky(string $url): bool
-{
-    $url = trim($url);
-    if ($url === '') {
-        return false;
-    }
-    if (str_starts_with($url, 'at://') || str_starts_with($url, 'https://bsky.app/')) {
-        return true;
-    }
-    if (str_contains($url, 'bsky.brid.gy')) {
-        return true;
-    }
-    return function_exists('ap_quote_target_is_bluesky') && ap_quote_target_is_bluesky($url);
-}
-
-/**
- * Resolve a Bluesky web/AT URL into a feed item for Status Open.
- *
- * @return array{post:array<string,mixed>,reason?:array}|null
- */
-function admin_load_bsky_status_item(string $objectUrl, int $ownerUserId = 0): ?array
-{
-    $objectUrl = trim($objectUrl);
-    if ($objectUrl === '' || !function_exists('ap_bsky_at_uri_from_any_url')) {
-        return null;
-    }
-    $at = ap_bsky_at_uri_from_any_url($objectUrl);
-    if ($at === null && str_starts_with($objectUrl, 'at://')) {
-        $at = $objectUrl;
-    }
-    if ($at === null || !str_starts_with($at, 'at://')) {
-        return null;
-    }
-    if (function_exists('ap_bsky_post_item_by_uri')) {
-        $item = ap_bsky_post_item_by_uri($at);
-        if (is_array($item) && is_array($item['post'] ?? null)) {
-            return $item;
-        }
-    }
-    // Warm cache via public AppView, then re-read.
-    if (function_exists('ap_bsky_post_preview_from_url')) {
-        try {
-            ap_bsky_post_preview_from_url($objectUrl, $ownerUserId, true);
-        } catch (Throwable $e) {
-            // ignore
-        }
-        if (function_exists('ap_bsky_post_item_by_uri')) {
-            $item = ap_bsky_post_item_by_uri($at);
-            if (is_array($item) && is_array($item['post'] ?? null)) {
-                return $item;
-            }
-        }
-    }
-    return null;
 }
 
 /**
@@ -28959,7 +28634,7 @@ if ($isPartial && $view === 'mentions') {
             $tip = preg_replace('/\D+/', '', (string) ($axumFill['tip_id'] ?? '')) ?: '';
             if ($tip !== '' && $notifMaxId === null && function_exists('ap_masto_notifications_mark_read')) {
                 try {
-                    ap_masto_notifications_mark_read($tip);
+                    header('X-VAAK-Notif-Read: ' . ap_masto_notifications_mark_read($tip));
                 } catch (Throwable $e) {
                     // non-fatal
                 }
@@ -29018,7 +28693,7 @@ if ($isPartial && $view === 'mentions') {
                 }
                 if ($markTip !== '') {
                     try {
-                        ap_masto_notifications_mark_read($markTip);
+                        header('X-VAAK-Notif-Read: ' . ap_masto_notifications_mark_read($markTip));
                     } catch (Throwable $e) {
                         // non-fatal
                     }
@@ -29680,12 +29355,6 @@ function admin_render_library_status_card(array $st, string $returnView = 'favou
     if (function_exists('admin_render_masto_status_card')) {
         admin_render_masto_status_card($st, [], $returnView, false, true);
     }
-}
-
-/** @deprecated Prefer admin_render_library_status_card — kept as a thin alias. */
-function admin_render_favourite_status_card(array $st): void
-{
-    admin_render_library_status_card($st, 'favourites');
 }
 
 /**
@@ -30753,16 +30422,6 @@ function admin_tl_html_axum_fetch(string $view, int $limit, int $ownerUserId = 0
         'ms' => $ms,
         'view' => $view,
     ];
-}
-
-/**
- * Fetch Home fill HTML from Axum `/shadow/home-html` (0.7.4).
- *
- * @return array{html:string,has_more:bool,next_offset:int,source:string,ms:int}|null
- */
-function admin_home_html_axum_fetch(int $limit, int $ownerUserId = 0, int $offset = 0): ?array
-{
-    return admin_tl_html_axum_fetch('home', $limit, $ownerUserId, $offset);
 }
 
 /**

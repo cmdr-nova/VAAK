@@ -69,6 +69,8 @@ $check(
         '20261222_favourite_reactions_postgres.sql',
         '20261222_post_interaction_policies_postgres.sql',
         '20261222_blocklist_subscriptions_postgres.sql',
+        '20261225_bsky_delivery_postgres.sql',
+        '20261225_masto_status_keys_postgres.sql',
     ],
     'deploy runner picks up the clans migration and the quote-target table'
 );

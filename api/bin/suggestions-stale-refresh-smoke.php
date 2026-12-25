@@ -23,7 +23,10 @@ $tmp = sys_get_temp_dir() . '/sugg-smoke-' . getmypid();
 function ap_masto_suggestions_cache_path(int $o, int $l): string { return $GLOBALS['tmpdir'] . "/s-$o-$l.json"; }
 $GLOBALS['tmpdir'] = $tmp;
 $GLOBALS['builds'] = 0;
-function ap_masto_suggestions_v2_uncached(int $limit): array { $GLOBALS['builds']++; return [['account' => ['id' => 'build' . $GLOBALS['builds']]]]; }
+function ap_masto_suggestions_v2_uncached(int $limit, string $gen = ''): array {
+    if (!empty($GLOBALS['failBuild'])) throw new RuntimeException('fixture failure');
+    $GLOBALS['builtGen'][] = $gen;
+    $GLOBALS['builds']++; return [['account' => ['id' => 'build' . $GLOBALS['builds']]]]; }
 putenv('VAAK_SUGGESTIONS_FRESH_SECS=600');
 putenv('VAAK_SUGGESTIONS_STALE_SECS=3600');
 $key = 'vaak:recommend:v1:suggestions:1:0:1:12';
@@ -53,7 +56,18 @@ $GLOBALS['redis']['vaak:recommend:v1:suggestions:1:0:2:12']['created_at'] = time
 @unlink(ap_masto_suggestions_cache_path(1, 12));
 if ($id(ap_masto_suggestions_v2(12)) !== 'build3' || $GLOBALS['builds'] !== 3) $fail[] = 'expired must rebuild inline';
 
+// A failed refresh must not resurrect a card from a previous generation.
+file_put_contents(ap_masto_suggestions_cache_path(1, 13), json_encode(['created_at'=>time(), 'gen'=>'0:1', 'items'=>[['account'=>['id'=>'dismissed']]]]));
+$GLOBALS['failBuild'] = true;
+try {
+    ap_masto_suggestions_v2(13);
+    $fail[] = 'old file served across generation on failure';
+} catch (RuntimeException $e) {
+    if ($e->getMessage() !== 'fixture failure') throw $e;
+}
+$GLOBALS['failBuild'] = false;
 register_shutdown_function(static function () use (&$fail, $tmp): void {
+    if ($GLOBALS['builtGen'] !== ['0:1','0:2','0:2','0:1']) $fail[] = 'generation lost on rebuild';
     // The one deferred rebuild (generation 1, step 3) runs after the response.
     if ($GLOBALS['builds'] !== 4) $fail[] = 'deferred rebuild count ' . $GLOBALS['builds'];
     if (count($GLOBALS['locks'] ?? []) !== 1) $fail[] = 'locks ' . count($GLOBALS['locks'] ?? []);

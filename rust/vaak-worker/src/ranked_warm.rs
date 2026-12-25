@@ -172,11 +172,7 @@ pub(crate) fn affinity_bonus(actor_weight: f64, tag_count: i32) -> i64 {
     (author_bonus + tag_bonus).clamp(-300, 1800)
 }
 
-/// Recommendation freshness bump. Capped at 30 minutes so a cold
-/// recommendation cannot sit above a follow from the last half hour.
-pub(crate) fn recommendation_bump(score: f64) -> i64 {
-    ((1800.0 * (1.0 + score.max(0.0)).log2()).round() as i64).min(1800)
-}
+pub(crate) use vaak_types::recommendation::bonus_seconds as recommendation_bump;
 
 /// How long the viewer's own new post stays lifted to the top of Home.
 pub(crate) const OWN_POST_FRESH_SECS: i64 = 1800;
@@ -1066,6 +1062,8 @@ async fn load_own_did(db: &Client, owner: i64) -> Result<Option<String>> {
 }
 
 struct BskyKey {
+    // Provenance comes from selection, never inferred from engagement or sort.
+    recommended: bool,
     uri: String,
     fedi: String,
     author_did: String,
@@ -1112,6 +1110,7 @@ fn bsky_key_from_row(row: &tokio_postgres::Row) -> Result<Option<BskyKey>> {
     let indexed_raw: String = row.try_get::<_, Option<String>>(5)?.unwrap_or_default();
     let external: String = row.try_get::<_, Option<String>>(6)?.unwrap_or_default();
     Ok(Some(BskyKey {
+        recommended: false,
         uri,
         fedi,
         author_did,
@@ -1620,6 +1619,7 @@ async fn fetch_bsky_recommendation_keys(
         if from_feed {
             picked_from_feeds += 1;
         }
+        key.recommended = true;
         key.sort = key.indexed_at + recommendation_bump(score);
         seen_authors.insert(key.author_did.clone());
         out.push(key);
@@ -1738,15 +1738,9 @@ fn merge_bsky_ranked(
         if bsky_author_hidden(hidden, &key.author_did, &key.author_handle) {
             continue;
         }
-        let mut entry = json!({
-            "k": "bsky",
-            "id": key.uri,
-            "s": "bluesky",
-            "sort": key.sort,
-        });
-        if !key.fedi.is_empty() {
-            entry["o"] = json!(key.fedi);
-        }
+        let entry = crate::home_discovery::ranked_bsky(
+            &key.uri, &key.fedi, key.sort, key.recommended,
+        );
         queued.push(entry);
         seen_bsky.insert(key.uri.clone());
         if !fedi.is_empty() {
@@ -2659,35 +2653,24 @@ pub(crate) async fn fanout_downrank_penalty(
 }
 
 async fn load_favourite_actor_weights(db: &Client, owner: i64) -> HashMap<String, f64> {
+    favourite_weights_at(db, owner, chrono::Utc::now().timestamp()).await
+}
+
+async fn favourite_weights_at(db: &Client, owner: i64, now: i64) -> HashMap<String, f64> {
     if owner < 1 {
         return HashMap::new();
     }
-    let rows = db
-        .query(
-            "SELECT target_actor AS actor_id, COUNT(*)::bigint AS favourite_count
-             FROM masto_favourites
-             WHERE owner_user_id = $1
-               AND target_actor IS NOT NULL
-               AND target_actor <> ''
-             GROUP BY target_actor
-             ORDER BY favourite_count DESC
-             LIMIT 64",
-            &[&owner],
-        )
+    use crate::account_suggestions::{history, History};
+    let rows = history(db, owner, now, History::Favourite, 64)
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|e| {
+            tracing::warn!(owner, error = %e, "historical favourite weights unavailable");
+            Vec::new()
+        });
     let mut weights = HashMap::new();
-    for row in rows {
-        let actor: String = row
-            .try_get::<_, Option<String>>(0)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .trim_end_matches('/')
-            .to_string();
-        let count: i64 = row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0);
-        if !actor.is_empty() && count > 0 {
-            weights.insert(actor, (count as f64).min(64.0));
+    for (actor, score) in rows {
+        if !actor.is_empty() && score > 0.0 {
+            weights.insert(actor, score.min(64.0));
         }
     }
     weights
@@ -2749,19 +2732,6 @@ async fn load_signal_actor_weights(db: &Client, owner: i64) -> HashMap<String, f
             tracing::debug!(error = %e, owner, "signal actor weights unavailable");
             Vec::new()
         });
-    let kind_weight = |kind: &str| -> f64 {
-        match kind {
-            "like" => 1.4,
-            "boost" => 1.2,
-            "reply" => 1.0,
-            "bookmark" => 1.1,
-            "follow" => 0.6,
-            "impression" => -0.03,
-            "click" => 0.30,
-            "dwell" => 0.12,
-            _ => 0.5,
-        }
-    };
     let now = chrono::Utc::now().timestamp();
     let mut weights = HashMap::new();
     for row in rows {
@@ -2832,7 +2802,7 @@ async fn load_signal_actor_weights(db: &Client, owner: i64) -> HashMap<String, f
             .unwrap_or_default();
         let age = (now - parse_ts(&created)).max(0) as f64;
         let decay = (-age / (14.0 * 86400.0)).exp();
-        let delta = base * kind_weight(&kind) * decay;
+        let delta = base * vaak_types::signal::multiplier(&kind) * decay;
         let entry = weights.entry(actor).or_insert(0.0);
         *entry = (*entry + delta).clamp(-3.0, 24.0);
     }
@@ -3393,6 +3363,11 @@ fn apply_favourite_rank(
             continue;
         }
         let bonus = affinity_bonus(count, tag_count);
+        // Recommendations already scored author/tag affinity. A second
+        // lift can exceed the 30-minute cap. Keep negative adjustments.
+        if bonus > 0 && item.source == "recommendation" {
+            continue;
+        }
         if bonus != 0 {
             item.sort = created + bonus;
         }
@@ -3639,9 +3614,14 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             .map(|item| item.id.clone())
             .collect()
     };
+    // Score only recommendation rows. No author or text goes in the ranked cache.
+    let mut diversity = crate::home_diversity::Candidates::new();
     // After every nudge above: the viewer's own fresh posts go on top.
     let now = chrono::Utc::now().timestamp();
     for item in timeline.iter_mut() {
+        if item.source == "recommendation" {
+            diversity.insert(item.id.clone(), crate::home_diversity::Keys::new(&item.actor_id, &item.summary));
+        }
         if item.kind == "outbox" && item.actor_id.trim_end_matches('/') == actor_id.trim_end_matches('/') {
             item.sort = own_post_sort(item.sort, now, algorithm_on);
         }
@@ -3751,6 +3731,9 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             ),
         }
     }
+    for key in bsky.iter().filter(|key| key.recommended) {
+        diversity.insert(key.uri.clone(), crate::home_diversity::Keys::new(&key.author_did, &key.text));
+    }
     ranked = merge_bsky_ranked(ranked, &bsky, &hidden);
     stages.mark("bsky_merge");
     // Opt-in Nostr follows (Settings > Profile npub link). Read-only notes,
@@ -3817,48 +3800,49 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
     }
     ranked = cap_deprioritized(ranked, &deprioritized_ids);
 
-    // Out-of-network discovery, about a third of the head (home_discovery.rs).
+    // Claude: shadow only compares budgets. Both modes reuse this single
+    // moderated candidate pass, network split, dedup and diversity filter.
     let mut discovery_added = 0usize;
-    let discovery_share = crate::home_discovery::share();
-    if algorithm_on && discovery_share > 0.0 {
-        let in_network = ranked.len();
-        let want = crate::home_discovery::target(in_network, discovery_share);
-        if want > 0 {
-            let now = chrono::Utc::now().timestamp();
-            let since = crate::home_discovery::window_start(horizon, now);
-            let bsky_follows = crate::timeline_older::followed_bsky_dids(&db, owner_user_id).await;
-            let viewer = crate::home_discovery::Viewer {
-                following: crate::home_discovery::following_set(&following, &bsky_follows),
-                self_actor: &actor_id,
-                own_did: own_did.as_deref(),
-                hidden: &hidden,
-                deprioritized: &deprioritized,
-                muted: &muted_phrases,
-            };
-            // Ask each side for the whole target so one can cover the other.
-            let fedi = crate::home_discovery::fediverse(&db, &viewer, since, want, parse_ts, text_matches_muted)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(owner = owner_user_id, error = %format!("{e:#}"), "native home discovery fediverse skipped");
-                    Vec::new()
-                });
-            let mut bsky_picks = crate::home_discovery::bluesky(
-                &db, &viewer, since, want, parse_ts, text_matches_muted, bsky_author_hidden,
-            )
+    let now = chrono::Utc::now().timestamp();
+    let discovery = algorithm_on.then(|| {
+        crate::home_discovery::adaptive::Plan::load(owner_user_id, &ranked, now)
+    });
+    if let Some(want) = discovery.as_ref().map(|plan| plan.want).filter(|n| *n > 0) {
+        let since = crate::home_discovery::window_start(horizon, now);
+        let bsky_follows = crate::timeline_older::followed_bsky_dids(&db, owner_user_id).await;
+        let viewer = crate::home_discovery::Viewer {
+            head: crate::home_discovery::head_keys(&ranked),
+            following: crate::home_discovery::following_set(&following, &bsky_follows),
+            self_actor: &actor_id,
+            own_did: own_did.as_deref(),
+            hidden: &hidden,
+            deprioritized: &deprioritized,
+            muted: &muted_phrases,
+        };
+        // Ask each side for the whole target so one can cover the other.
+        let fedi = crate::home_discovery::fediverse(&db, &viewer, since, want, parse_ts, text_matches_muted)
             .await
             .unwrap_or_else(|e| {
-                tracing::warn!(owner = owner_user_id, error = %format!("{e:#}"), "native home discovery bluesky skipped");
+                tracing::warn!(owner = owner_user_id, error = %format!("{e:#}"), "native home discovery fediverse skipped");
                 Vec::new()
             });
-            let mut fedi = fedi;
-            let (take_f, take_b) = crate::home_discovery::split(want, fedi.len(), bsky_picks.len());
-            fedi.truncate(take_f);
-            bsky_picks.truncate(take_b);
-            fedi.extend(bsky_picks);
-            let (merged, added) = crate::home_discovery::merge(ranked, fedi);
-            ranked = merged;
-            discovery_added = added;
+        let bsky_picks = crate::home_discovery::bluesky(
+            &db, &viewer, since, want, parse_ts, text_matches_muted, bsky_author_hidden,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(owner = owner_user_id, error = %format!("{e:#}"), "native home discovery bluesky skipped");
+            Vec::new()
+        });
+        let selected = crate::home_discovery::select(want, viewer.head, fedi, bsky_picks);
+        for pick in &selected {
+            if let Some(id) = pick.row["id"].as_str() {
+                diversity.insert(id.to_owned(), crate::home_diversity::Keys::new(&pick.author, &pick.text));
+            }
         }
+        let (merged, added) = crate::home_discovery::merge_selected(ranked, selected);
+        ranked = merged;
+        discovery_added = added;
     }
     stages.mark("discovery");
 
@@ -3872,11 +3856,13 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
             ),
         }
     }
+    stages.mark("rss");
+    let diversity_skipped = crate::home_diversity::apply(&mut ranked, &diversity);
     if ranked.len() > HOME_MAX_TIMELINE {
         ranked.truncate(HOME_MAX_TIMELINE);
     }
 
-    stages.mark("rss");
+    stages.mark("diversity");
     let mut redis = redis_util::connect(&cfg.redis_url).await?;
     if let Err(e) = write_home_rank_weights(
         &mut redis,
@@ -3920,8 +3906,9 @@ pub async fn warm_home_native(cfg: &Config, owner_user_id: i64) -> Result<String
 
     let ms = started.elapsed().as_millis();
     let counts = source_counts(&ranked);
+    let trial = discovery.map(|plan| plan.report(&ranked)).unwrap_or_default();
     Ok(format!(
-        "owner={owner_user_id} view=home key={logical} ranked={} ms={ms} source=vaak-worker-native algo={} downrank={} counts={counts} discovery={discovery_added} {hydrate} stages={}",
+        "owner={owner_user_id} view=home key={logical} ranked={} ms={ms} source=vaak-worker-native algo={} downrank={} counts={counts} discovery={discovery_added}{trial} diversity_skipped={diversity_skipped} {hydrate} stages={}",
         ranked.len(),
         if algorithm_on { "on" } else { "off" },
         if downranking_on { "on" } else { "off" },
@@ -4695,7 +4682,7 @@ fn session_dir() -> std::path::PathBuf {
 
 /// Accounts in `owners` with a recent Home/API/post/session stamp.
 /// Reads only. `window_secs == 0` returns `owners` unchanged.
-async fn filter_ranked_warm_owners(
+pub(crate) async fn filter_ranked_warm_owners(
     db: &Client,
     owners: &[i64],
     window_secs: i64,
@@ -5540,6 +5527,7 @@ mod tests {
     #[test]
     fn deprioritized_handle_url_matches_bluesky_did_forms() {
         let key = BskyKey {
+            recommended: false,
             uri: "at://did:plc:loud/app.bsky.feed.post/1".into(),
             fedi: String::new(),
             author_did: "did:plc:loud".into(),
@@ -5580,6 +5568,7 @@ mod tests {
 
     fn bsky_key(uri: &str, did: &str, indexed_at: i64, sort: i64) -> BskyKey {
         BskyKey {
+            recommended: false,
             uri: uri.into(),
             fedi: String::new(),
             author_did: did.into(),
@@ -5594,7 +5583,7 @@ mod tests {
     #[test]
     fn recommendation_bump_caps_at_thirty_minutes() {
         assert_eq!(recommendation_bump(0.0), 0);
-        assert_eq!(recommendation_bump(1.0), 1800);
+        assert_eq!(recommendation_bump(1.0), 300);
         assert_eq!(recommendation_bump(64.0), 1800);
         assert_eq!(recommendation_bump(10_000.0), 1800);
     }
@@ -5652,6 +5641,30 @@ mod tests {
         assert_eq!(keys[0].author_did, "did:low");
         assert!(keys[0].sort > keys[1].sort);
         assert!(keys[0].sort - (now - 60) <= 1800);
+    }
+
+    #[test]
+    fn scored_and_discovery_bluesky_picks_keep_their_reason() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../api/fixtures/recommendations/bluesky.json"
+        )).unwrap();
+        let uri = rows[0]["id"].as_str().unwrap();
+        let mut key = bsky_key(uri, "did:plc:test", 90, 90);
+        let hidden = hidden::HiddenSets::default();
+        assert_eq!(merge_bsky_ranked(vec![], std::slice::from_ref(&key), &hidden)[0], rows[1]);
+        key.sort = 100;
+        key.recommended = true;
+        assert_eq!(merge_bsky_ranked(vec![], &[key], &hidden)[0], rows[0]);
+        let discovery = crate::home_discovery::ranked_bsky(uri, "", 100, true);
+        assert_eq!(discovery, rows[0]);
+        let head = vec![rows[1].clone()];
+        let chosen = crate::home_discovery::select(
+            1, crate::home_discovery::head_keys(&head), vec![],
+            vec![crate::home_discovery::Pick { row: discovery, author: "did:plc:test".into(), text: String::new() }],
+        );
+        let (merged, added) = crate::home_discovery::merge_selected(head, chosen);
+        assert_eq!(added, 0);
+        assert_eq!(merged[0], rows[1]);
     }
 
     #[test]
@@ -5784,7 +5797,17 @@ mod tests {
         let mut tags = HashMap::new();
         tags.insert("art".into(), 4);
         let before = items[0].sort;
+        let mut recommended = items[0].clone();
+        recommended.source = "recommendation".into();
+        recommended.sort = chrono::Utc::now().timestamp() - 1800 + recommendation_bump(10.0);
+        let expected = recommended.sort;
+        items.push(recommended);
         apply_favourite_rank(&mut items, &actors, &tags, "https://mkultra.monster/users/me");
+        assert_eq!(items[1].sort, expected);
+        items[1].sort = before;
+        actors.insert("https://example.com/u/a".into(), -1.0);
+        apply_favourite_rank(&mut items, &actors, &HashMap::new(), "https://mkultra.monster/users/me");
+        assert_eq!(items[1].sort, before - 60);
         assert!(items[0].sort > before);
         assert!(items[0].sort - before <= 1800);
     }
@@ -5945,6 +5968,31 @@ mod followed_tag_tests {
 #[cfg(test)]
 mod signal_window_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn historical_favourites_match_php() {
+        let Ok(url) = std::env::var("LIBRARY_FIXTURE_DB") else { return };
+        let db = crate::db::connect(&url).await.unwrap();
+        db.batch_execute("CREATE TEMP TABLE masto_favourites (
+            id BIGSERIAL PRIMARY KEY, owner_user_id BIGINT, target_actor TEXT, created_at TEXT
+        )").await.unwrap();
+        let now = 1_800_000_000;
+        let cases: Vec<(i64, f64)> = serde_json::from_str(include_str!(
+            "../../../api/fixtures/recommendations/interest-decay.json"
+        )).unwrap();
+        for (days, _) in &cases {
+            let when = chrono::DateTime::from_timestamp(now - days * 86400, 0).unwrap().to_rfc3339();
+            db.execute("INSERT INTO masto_favourites(owner_user_id,target_actor,created_at)
+                VALUES (7,$1,$2), (8,$1,$2)", &[&format!("actor{days}/"), &when]).await.unwrap();
+        }
+        db.batch_execute("INSERT INTO masto_favourites(owner_user_id,target_actor,created_at)
+            VALUES (7,'old','2000-01-01T00:00:00Z'),(7,'invalid','unknown')").await.unwrap();
+        let weights = favourite_weights_at(&db, 7, now).await;
+        assert_eq!(weights.len(), cases.len());
+        for (days, expected) in cases {
+            assert!((weights[&format!("actor{days}")] - expected).abs() < 1e-9);
+        }
+    }
 
     /// Runs where a disposable fixture database is configured; skipped otherwise.
     #[tokio::test]

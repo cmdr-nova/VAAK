@@ -1,0 +1,9 @@
+[
+  {"reply":"followers","quote":"nobody","nested":false,"segments":["followers+noquote","noquote","noquote"]},
+  {"reply":"nobody","quote":"followers","nested":true,"segments":["noquote","noquote","noquote"]},
+  {"reply":"nobody","quote":"anyone","nested":false,"segments":["nobody","open","open"]},
+  {"reply":"followers","quote":"anyone","nested":true,"segments":["open","open","open"]},
+  {"reply":"anyone","quote":"anyone","nested":false,"segments":["open","open","open"]},
+  {"reply":"anyone","quote":"nobody","nested":false,"segments":["noquote"]},
+  {"reply":"nobody","quote":"nobody","nested":false,"segments":["nobody+noquote"]}
+]

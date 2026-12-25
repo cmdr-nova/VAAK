@@ -1,0 +1,13 @@
+[
+  {"parent":"","quote":"","authorized":false,"ask":false,"route":"root"},
+  {"parent":"https://elsewhere.test/posts/1","quote":"","authorized":false,"ask":false,"route":"reply"},
+  {"parent":"at://did:plc:peer/app.bsky.feed.post/1","quote":"","authorized":false,"ask":false,"route":"reply"},
+  {"parent":"https://example.org/asks/1","quote":"","authorized":false,"ask":true,"route":"ask"},
+  {"parent":"","quote":"https://example.org/users/a/notes/1","authorized":false,"ask":false,"route":"root"},
+  {"parent":"","quote":"https://example.org/users/b/notes/1","authorized":false,"ask":false,"route":"wait"},
+  {"parent":"","quote":"https://other.test/posts/1","authorized":true,"ask":false,"route":"root"},
+  {"parent":"","quote":"https://bsky.app/profile/peer/post/1","authorized":false,"ask":false,"route":"root"},
+  {"parent":"","quote":"at://did:plc:peer/app.bsky.feed.post/1","authorized":false,"ask":false,"route":"root"},
+  {"parent":"https://example.org/asks/1","quote":"https://other.test/bsky.brid.gy","authorized":false,"ask":true,"route":"wait"},
+  {"parent":"","quote":"https://peer.bsky.brid.gy/posts/1","authorized":false,"ask":false,"route":"root"}
+]

@@ -8073,32 +8073,10 @@ function ap_quote_response_handle(array $activity, string $responseType): ?strin
                 : 0;
             if ($ownerId > 0 && is_array($statusRow) && function_exists('ap_bsky_session_row')
                 && ap_bsky_session_row($ownerId) !== null) {
-                $mediaSt = ap_db()->prepare('SELECT local_id FROM masto_media WHERE status_local_id = ? ORDER BY local_id ASC');
-                $mediaSt->execute([(int) ($statusRow['local_id'] ?? 0)]);
-                $mediaIds = array_map('intval', $mediaSt->fetchAll(PDO::FETCH_COLUMN));
-                $bsky = ap_bsky_crosspost_status(
-                    $ownerId,
-                    (string) ($statusRow['content_text'] ?? ''),
-                    ap_normalize_visibility((string) ($row['visibility'] ?? 'public')),
-                    $mediaIds,
-                    (string) ($statusRow['spoiler_text'] ?? ''),
-                    !empty($row['in_reply_to']) ? (string) $row['in_reply_to'] : null,
-                    (string) $note['quote'],
-                    $instrument
-                );
-                if (!empty($bsky['ok']) && empty($bsky['skipped']) && !empty($bsky['uri'])
-                    && function_exists('ap_note_attach_bsky_proxy')) {
-                    $note = ap_note_attach_bsky_proxy(
-                        $note,
-                        (string) $bsky['uri'],
-                        isset($bsky['cid']) ? (string) $bsky['cid'] : null
-                    );
-                    $raw['object'] = $note;
-                    $raw = ap_create_finalize($raw);
-                    ap_db()->prepare('UPDATE outbox_notes SET raw_create_json = ? WHERE id = ? OR id = ?')->execute([
-                        json_encode($raw, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $instrument, rtrim($instrument, '/') . '/',
-                    ]);
-                }
+                // The authorization was committed above. Let the same worker
+                // read it, rather than doing PDS writes inside the inbox request.
+                $queued = ap_bsky_mirror_enqueue_now($ownerId, $instrument, (int)$statusRow['local_id']);
+                if (empty($queued['ok'])) ap_log('quote_accept_bsky_mirror_enqueue_failed');
             }
         } catch (Throwable $e) {
             ap_log('quote_accept_bsky_mirror_fail ' . ap_short($e->getMessage(), 160));
@@ -8385,7 +8363,8 @@ function ap_publish_status_text(
     ?bool $sensitive = null,
     ?string $quoteObjectId = null,
     ?array $poll = null,
-    string $visibility = 'public'
+    string $visibility = 'public',
+    ?callable $beforeStore = null
 ): array {
     if (!function_exists('ap_media_by_local_ids')) {
         require_once __DIR__ . '/ap-r2.php';
@@ -8520,6 +8499,8 @@ function ap_publish_status_text(
             return ['ok' => false, 'error' => 'Followers-only replies are available only on your own posts. Use a direct message for a private conversation.'];
         }
     }
+
+    if ($beforeStore !== null) $beforeStore($noteId, 'status');
 
     // Replies inside a thread that started on Bluesky stay Bluesky-side. The
     // note is still stored locally and mirrored to Bluesky, but is never sent
@@ -8897,13 +8878,14 @@ function ap_publish_status_text(
     // The canonical post and its timeline row are committed above. Persist
     // federation/mirroring work before returning so remote slowness cannot
     // hold the compose request open, and a restart cannot discard delivery.
-    // Bluesky-thread replies are not queued: both delivery queues stay empty
-    // and the synchronous path below mirrors to Bluesky without fan-out.
+    // Bluesky-only replies bypass ActivityPub. Web callers enqueue only
+    // the mirror below. CLI callers can run the same mirror worker inline.
     try {
         require_once __DIR__ . '/ap-publish-delivery.php';
         $deliveryOwnerId = function_exists('ap_db_owner_user_id_for_actor')
             ? ap_db_owner_user_id_for_actor($actor) : 0;
         // Bluesky has no native polls — never mirror Question posts there.
+        $skipMirror = $pollNorm !== null || !empty($GLOBALS['ap_publish_skip_bsky']);
         $deliveryPayload = [
             'local_id' => $localId,
             'content' => $content,
@@ -8913,7 +8895,7 @@ function ap_publish_status_text(
             'in_reply_to' => $inReplyTo,
             'quote_object_id' => $quoteObjectId,
             'quote_approval_pending' => $quoteApprovalPending,
-            'skip_bsky' => $pollNorm !== null,
+            'skip_bsky' => $skipMirror,
             'skip_fedi' => $bskySide,
         ];
         if (!$bskySide && ap_publish_delivery_enqueue($deliveryOwnerId, $noteId, $deliveryPayload)) {
@@ -8935,8 +8917,8 @@ function ap_publish_status_text(
                 'local_id' => $localId, 'published' => $published,
                 'content_html' => $contentHtml, 'visibility' => $visibility,
                 'delivered' => 0, 'queued' => 1, 'delivery_pending' => true,
-                'bsky' => $pollNorm !== null
-                    ? ['ok' => true, 'skipped' => true, 'error' => 'Polls are Fediverse-only']
+                'bsky' => $skipMirror
+                    ? ['ok' => true, 'skipped' => true, 'error' => $pollNorm !== null ? 'Polls are Fediverse-only' : 'Bluesky mirror turned off for this post']
                     : ['ok' => true, 'queued' => true],
             ];
         }
@@ -9061,22 +9043,22 @@ function ap_publish_status_text(
                 if ($pollNorm !== null) {
                     $bsky = ['ok' => true, 'skipped' => true, 'error' => 'Polls are Fediverse-only'];
                     ap_log('bsky_crosspost_skip local_id=' . $localId . ' err=poll');
-                } elseif ($quoteApprovalPending) {
+                } elseif ($quoteApprovalPending || ($quoteObjectId !== '' && empty($note['quoteAuthorization'])
+                    && !str_starts_with($quoteObjectId, $actor . '/notes/') && !$quoteIsBsky)) {
                     // Do not leak an unapproved Fediverse quote through its
                     // Bluesky mirror. The Accept handler retries this mirror.
-                    $bsky = ['ok' => true, 'skipped' => true, 'error' => 'Quote awaits Fediverse authorization'];
+                    $bsky = ['ok' => true, 'skipped' => true, 'permanent' => true, 'error' => 'Quote awaits Fediverse authorization'];
                     ap_log('bsky_crosspost_deferred_quote note=' . $localId);
                 } else {
-                    $bsky = ap_bsky_crosspost_status(
-                        $bskyOwnerId,
-                        $content,
-                        $visibility,
-                        $mediaLocalIds,
-                        $spoilerText,
-                        $inReplyTo !== '' ? $inReplyTo : null,
-                        $quoteObjectId !== '' ? $quoteObjectId : null,
-                        $noteId // fediverseId: Bluesky post is a mirror of this AP Note
-                    );
+                    // Ice Cubes must not wait for a PDS. Bluesky-only replies
+                    // use the mirror queue, never the ActivityPub fan-out queue.
+                    if ($visibility !== 'public') {
+                        $bsky = ['ok'=>true, 'skipped'=>true, 'error'=>'Visibility not cross-posted'];
+                    } elseif (PHP_SAPI !== 'cli') {
+                        $bsky = ap_bsky_mirror_enqueue_now($bskyOwnerId, $noteId, $localId);
+                    } else {
+                        $bsky = ap_bsky_crosspost_status($bskyOwnerId, $noteId);
+                    }
                 }
                 if (!empty($bsky['ok']) && empty($bsky['skipped'])
                     && !empty($bsky['uri']) && is_string($bsky['uri'])
@@ -9092,19 +9074,7 @@ function ap_publish_status_text(
                         (string) $bsky['uri'],
                         isset($bsky['cid']) ? (string) $bsky['cid'] : null
                     );
-                    // Refresh stored Create/Note so GETs include FEP-fffd + blueskyUri.
-                    $create['object'] = $note;
-                    try {
-                        ap_db()->prepare(
-                            'UPDATE outbox_notes SET raw_create_json = ? WHERE id = ? OR id = ?'
-                        )->execute([
-                            json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                            $noteId,
-                            $noteId . '/',
-                        ]);
-                    } catch (Throwable $e) {
-                        error_log('[ap-inbox] bsky stamp outbox: ' . $e->getMessage());
-                    }
+                    // The shared publisher already conditionally stamped the outbox.
                     // Best-effort Update so remotes that already stored Create learn the proxy link.
                     if (!$bskySide && in_array($visibility, ['public', 'unlisted'], true)) {
                         try {
@@ -9134,7 +9104,9 @@ function ap_publish_status_text(
         error_log('[ap-inbox] bsky_crosspost: ' . $e->getMessage());
         $bsky = ['ok' => false, 'error' => $e->getMessage()];
     }
-    if (is_array($bsky) && !empty($bsky['ok']) && empty($bsky['skipped'])) {
+    if (!empty($bsky['queued'])) {
+        ap_log('bsky_crosspost queued local_id=' . $localId);
+    } elseif (is_array($bsky) && !empty($bsky['ok']) && empty($bsky['skipped'])) {
         ap_log('bsky_crosspost local_id=' . $localId
             . ' posts=' . (int) ($bsky['posts'] ?? 0)
             . ' uris=' . implode(',', array_map('strval', $bsky['uris'] ?? []))
@@ -9143,9 +9115,6 @@ function ap_publish_status_text(
             . ' tip=' . ap_short((string) ($bsky['tip_uri'] ?? $bsky['uri'] ?? ''))
             . (!empty($bsky['reply_nested']) ? ' reply=nested' : '')
             . (!empty($bsky['reply_fallback']) ? ' reply=fallback_re_link' : ''));
-        if (function_exists('ap_bsky_crosspost_retry_mark_done')) {
-            ap_bsky_crosspost_retry_mark_done($noteId);
-        }
     } elseif (is_array($bsky) && !empty($bsky['skipped'])) {
         ap_log('bsky_crosspost_skip local_id=' . $localId
             . ' err=' . ap_short((string) ($bsky['error'] ?? 'skipped')));
@@ -10206,7 +10175,8 @@ function ap_dm_send(
     ?string $inReplyTo = null,
     array $mediaLocalIds = [],
     string $spoilerText = '',
-    ?bool $sensitive = null
+    ?bool $sensitive = null,
+    ?callable $beforeStore = null
 ): array {
     $content = trim(ap_fix_utf8($content));
     if (mb_strlen($content) > 2000) {
@@ -10338,6 +10308,7 @@ function ap_dm_send(
         $mediaUrls[] = (string) $item['url'];
     }
 
+    if ($beforeStore !== null) $beforeStore($noteId, 'dm');
     $stored = ap_dm_store([
         'activity_id' => $createId,
         'object_id' => $noteId,

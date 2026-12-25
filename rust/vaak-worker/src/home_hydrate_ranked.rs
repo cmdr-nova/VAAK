@@ -5755,7 +5755,7 @@ pub async fn warm_view(
             }) {
                 continue;
             }
-            if e.source == "recommendation" { st["vaak_home_source"] = json!("recommendation"); }
+            crate::recommendations::stamp_source(&mut st, &e.source);
             // Ranked caches can briefly contain an item from before a mute or
             // instance block changed. Filter again at hydration so stale
             // envelopes cannot leak blocked actors into the Rust timeline.

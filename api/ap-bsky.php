@@ -9,6 +9,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/ap-version.php';
+require_once __DIR__ . '/ap-bsky-delivery.php';
 
 require_once __DIR__ . '/ap-bsky-urls.php';
 require_once __DIR__ . '/ap-net-guard.php';
@@ -403,6 +404,7 @@ function ap_bsky_crosspost_should_retry(?array $result): bool
     if ($err === '') {
         return !empty($result['skipped']) ? false : true;
     }
+    if (!empty($result['permanent'])) return false;
     // Permanent / intentional skips — do not retry.
     $permanent = [
         'Visibility not cross-posted',
@@ -478,13 +480,17 @@ function ap_bsky_crosspost_retry_enqueue(
     if ($noteId === '' || !str_starts_with($noteId, 'https://') || $ownerUserId < 1) {
         return ['ok' => false, 'error' => 'Invalid retry enqueue'];
     }
-    // Already mirrored — nothing to do.
-    if (ap_bsky_crosspost_by_note_id($noteId) !== null) {
-        return ['ok' => true, 'queued' => false];
+    // A partial thread may already have a root mapping from Jetstream.
+    try {
+        if (ap_bsky_crosspost_by_note_id($noteId) !== null && ap_bsky_delivery_load($noteId) === null) {
+            return ['ok' => true, 'queued' => false];
+        }
+    } catch (Throwable $e) {
+        // Preserve the retry while the journal is unavailable.
     }
     ap_bsky_crosspost_retries_migrate();
     $now = gmdate('c');
-    $next = gmdate('c', time() + max(15, $delaySec));
+    $next = gmdate('c', time() + ($delaySec === 0 ? 0 : max(15, $delaySec)));
     $err = $lastError !== null ? mb_substr(trim($lastError), 0, 500) : null;
     try {
         $st = ap_db()->prepare(
@@ -505,7 +511,9 @@ function ap_bsky_crosspost_retry_enqueue(
                    THEN bsky_crosspost_retries.next_attempt_at
                  ELSE excluded.next_attempt_at
                END,
-               updated_at = excluded.updated_at'
+               updated_at = excluded.updated_at
+             WHERE bsky_crosspost_retries.owner_user_id = excluded.owner_user_id
+               AND bsky_crosspost_retries.status NOT IN (\'processing\', \'done\')'
         );
         $st->execute([$noteId, $ownerUserId, $localId, $next, $err, $now, $now]);
         return ['ok' => true, 'queued' => true];
@@ -513,6 +521,18 @@ function ap_bsky_crosspost_retry_enqueue(
         error_log('[ap-bsky] crosspost_retry_enqueue: ' . $e->getMessage());
         return ['ok' => false, 'error' => $e->getMessage()];
     }
+}
+
+/** The retry table is also the durable, Bluesky-only queue for web requests.
+ * Keep the Ice Cubes request free of PDS calls. The minute timer covers a missed wake.
+ */
+function ap_bsky_mirror_enqueue_now(int $owner, string $note, int $localId): array
+{
+    $result = ap_bsky_crosspost_retry_enqueue($note, $owner, $localId, null, 0);
+    if (!empty($result['queued']) && function_exists('ap_jobs_enqueue')) {
+        ap_jobs_enqueue('bsky-crosspost-retry');
+    }
+    return $result;
 }
 
 /**
@@ -538,7 +558,7 @@ function ap_bsky_crosspost_retry_mark_done(string $noteId): void
 }
 
 /**
- * Reconstruct publish inputs and attempt one Bluesky mirror.
+ * Retry through the same committed-Note publisher as initial delivery.
  *
  * @return array{ok:bool,skipped?:bool,error?:string,uri?:string,cid?:string,posts?:int}
  */
@@ -549,147 +569,18 @@ function ap_bsky_crosspost_retry_one(array $row): array
     if ($noteId === '' || $ownerUserId < 1) {
         return ['ok' => false, 'error' => 'Invalid retry row'];
     }
-    if (ap_bsky_crosspost_by_note_id($noteId) !== null) {
+    if (!function_exists('ap_action_queue_bind_owner')) require_once __DIR__ . '/ap-action-queue.php';
+    if (!ap_action_queue_bind_owner($ownerUserId)) {
+        return ['ok'=>false, 'error'=>'Publishing account unavailable'];
+    }
+    if (ap_bsky_crosspost_by_note_id($noteId) !== null && ap_bsky_delivery_load($noteId) === null) {
         ap_bsky_crosspost_retry_mark_done($noteId);
-        return ['ok' => true, 'skipped' => true, 'error' => 'Already mirrored'];
+        return ['ok' => true, 'skipped' => true, 'permanent'=>true, 'error' => 'Already mirrored'];
     }
 
-    $status = null;
-    try {
-        $st = ap_db()->prepare(
-            'SELECT local_id, note_id, visibility, spoiler_text, content_text, in_reply_to_local_id
-             FROM masto_statuses
-             WHERE note_id = ? OR note_id = ?
-             LIMIT 1'
-        );
-        $st->execute([$noteId, $noteId . '/']);
-        $status = $st->fetch();
-    } catch (Throwable $e) {
-        return ['ok' => false, 'error' => 'Status lookup failed: ' . $e->getMessage()];
-    }
-    if (!is_array($status)) {
-        return ['ok' => false, 'skipped' => true, 'error' => 'Status missing'];
-    }
-
-    $localId = (int) ($status['local_id'] ?? 0);
-    $mediaIds = [];
-    if ($localId > 0 && function_exists('ap_media_by_local_ids')) {
-        try {
-            $m = ap_db()->prepare(
-                'SELECT local_id FROM masto_media WHERE status_local_id = ? ORDER BY local_id ASC'
-            );
-            $m->execute([$localId]);
-            foreach ($m->fetchAll() as $mr) {
-                if (is_array($mr)) {
-                    $mediaIds[] = (int) ($mr['local_id'] ?? 0);
-                }
-            }
-            $mediaIds = array_values(array_filter($mediaIds, static fn($i) => $i > 0));
-        } catch (Throwable $e) {
-            $mediaIds = [];
-        }
-    }
-
-    $inReplyTo = null;
-    $replyLocal = (int) ($status['in_reply_to_local_id'] ?? 0);
-    if ($replyLocal > 0) {
-        try {
-            $p = ap_db()->prepare('SELECT note_id FROM masto_statuses WHERE local_id = ? LIMIT 1');
-            $p->execute([$replyLocal]);
-            $parentNote = $p->fetchColumn();
-            if (is_string($parentNote) && str_starts_with($parentNote, 'https://')) {
-                $inReplyTo = $parentNote;
-            }
-        } catch (Throwable $e) {
-            $inReplyTo = null;
-        }
-    }
-
-    // Quote object from stored Note when present.
-    $quoteObjectId = null;
-    try {
-        $ost = ap_db()->prepare(
-            'SELECT raw_create_json FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1'
-        );
-        $ost->execute([$noteId, $noteId . '/']);
-        $orow = $ost->fetch();
-        if (is_array($orow)) {
-            $create = json_decode((string) ($orow['raw_create_json'] ?? ''), true);
-            $obj = is_array($create['object'] ?? null) ? $create['object'] : null;
-            if (is_array($obj)) {
-                $q = $obj['quote'] ?? null;
-                if (is_string($q) && str_starts_with($q, 'https://')) {
-                    $quoteObjectId = rtrim($q, '/');
-                }
-            }
-        }
-    } catch (Throwable $e) {
-        $quoteObjectId = null;
-    }
-
-    $plain = trim((string) ($status['content_text'] ?? ''));
-    if (in_array($plain, ['(media)', '(poll)', '(quote)'], true)) {
-        $plain = '';
-    }
-    // Bluesky has no native polls — never mirror Question / masto_polls rows.
-    if ($localId > 0 || $noteId !== '') {
-        try {
-            $pst = ap_db()->prepare(
-                'SELECT 1 FROM masto_polls WHERE status_local_id = ? OR note_id = ? OR note_id = ? LIMIT 1'
-            );
-            $pst->execute([$localId, $noteId, $noteId . '/']);
-            if ($pst->fetchColumn()) {
-                return ['ok' => true, 'skipped' => true, 'error' => 'Polls are Fediverse-only'];
-            }
-        } catch (Throwable $e) {
-            // continue
-        }
-    }
-
-    $res = ap_bsky_crosspost_status(
-        $ownerUserId,
-        $plain,
-        (string) ($status['visibility'] ?? 'public'),
-        $mediaIds,
-        (string) ($status['spoiler_text'] ?? ''),
-        $inReplyTo,
-        $quoteObjectId,
-        $noteId
-    );
-
-    if (!empty($res['ok']) && empty($res['skipped']) && !empty($res['uri']) && is_string($res['uri'])) {
-        if (function_exists('ap_note_attach_bsky_proxy')) {
-            try {
-                $ost = ap_db()->prepare(
-                    'SELECT raw_create_json FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1'
-                );
-                $ost->execute([$noteId, $noteId . '/']);
-                $orow = $ost->fetch();
-                if (is_array($orow)) {
-                    $create = json_decode((string) ($orow['raw_create_json'] ?? ''), true);
-                    if (is_array($create) && is_array($create['object'] ?? null)) {
-                        $create['object'] = ap_note_attach_bsky_proxy(
-                            $create['object'],
-                            (string) $res['uri'],
-                            isset($res['cid']) ? (string) $res['cid'] : null
-                        );
-                        ap_db()->prepare(
-                            'UPDATE outbox_notes SET raw_create_json = ? WHERE id = ? OR id = ?'
-                        )->execute([
-                            json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                            $noteId,
-                            $noteId . '/',
-                        ]);
-                    }
-                }
-            } catch (Throwable $e) {
-                error_log('[ap-bsky] retry stamp FEP: ' . $e->getMessage());
-            }
-        }
-        ap_bsky_crosspost_retry_mark_done($noteId);
-    }
-
-    return $res;
+    // The outbox is authoritative even before a delivery plan exists. In
+    // particular a remote reply need not have an in_reply_to_local_id.
+    return ap_bsky_crosspost_status($ownerUserId, $noteId);
 }
 
 /**
@@ -762,7 +653,11 @@ function ap_bsky_crosspost_retry_worker_run(int $limit = 5): array
         $stats['claimed']++;
         $attempts = (int) ($row['attempts'] ?? 0) + 1;
         $maxAttempts = max(1, (int) ($row['max_attempts'] ?? 8));
-        $res = ap_bsky_crosspost_retry_one($row);
+        try {
+            $res = ap_bsky_crosspost_retry_one($row);
+        } catch (Throwable $e) {
+            $res = ['ok'=>false, 'error'=>'Bluesky retry storage unavailable'];
+        }
 
         if (!empty($res['ok']) && empty($res['skipped'])) {
             $stats['ok']++;
@@ -890,9 +785,6 @@ function ap_bsky_crosspost_save(string $noteId, string $bskyUri, ?string $bskyCi
                owner_user_id = COALESCE(excluded.owner_user_id, bsky_crossposts.owner_user_id)'
         );
         $st->execute([$noteId, $bskyUri, $cid, $ownerUserId, $now]);
-        if ($existing === null) {
-            ap_bsky_apply_post_policy($noteId, $bskyUri, $ownerUserId);
-        }
         return [
             'note_id' => $noteId,
             'bsky_uri' => $bskyUri,
@@ -902,50 +794,6 @@ function ap_bsky_crosspost_save(string $noteId, string $bskyUri, ?string $bskyCi
     } catch (Throwable $e) {
         error_log('[ap-bsky] crosspost_save: ' . $e->getMessage());
         return null;
-    }
-}
-
-/**
- * A crossposted note with its own "who can reply / quote" choice
- * (api/ap-post-policy.php) gets the matching Bluesky threadgate and postgate,
- * written under the post's own record key as Bluesky requires. Best effort:
- * a failure leaves the Bluesky copy open and is logged.
- */
-function ap_bsky_apply_post_policy(string $noteId, string $bskyUri, ?int $ownerUserId): void
-{
-    try {
-        require_once __DIR__ . '/ap-post-policy.php';
-        $policy = ap_post_policy_for_note($noteId);
-        if ($policy === null || ($policy['reply'] === 'anyone' && $policy['quote'] === 'anyone')) {
-            return;
-        }
-        if (!preg_match('#^at://(did:[^/]+)/app\.bsky\.feed\.post/([A-Za-z0-9._:~-]+)$#', $bskyUri, $m)) {
-            return;
-        }
-        $owner = (int) ($ownerUserId ?? 0);
-        if ($owner < 1 && function_exists('ap_db_owner_user_id_for_actor')) {
-            $owner = ap_db_owner_user_id_for_actor((string) preg_replace('#/notes/.*$#', '', $noteId));
-        }
-        $session = $owner > 0 ? ap_bsky_session_row($owner) : null;
-        if ($session === null || (string) ($session['did'] ?? '') !== $m[1]) {
-            return;
-        }
-        $st = ap_db()->prepare('SELECT in_reply_to FROM outbox_notes WHERE id = ? LIMIT 1');
-        $st->execute([$noteId]);
-        $isReply = trim((string) ($st->fetchColumn() ?: '')) !== '';
-        foreach (ap_post_policy_bsky_records($bskyUri, $policy, $isReply) as $rec) {
-            $res = ap_bsky_account_xrpc($owner, 'com.atproto.repo.putRecord', 'POST', null, [
-                'repo' => $m[1],
-                'collection' => $rec['collection'],
-                'rkey' => $m[2],
-                'record' => $rec['record'],
-            ]);
-            if (empty($res['ok'])) {
-                error_log('[ap-bsky] ' . $rec['collection'] . ' failed: ' . (string) ($res['error'] ?? ''));
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post policy gates: ' . $e->getMessage());
     }
 }
 
@@ -15866,12 +15714,9 @@ function ap_bsky_build_facets(string $text): array
  * @param list<array{alt?:string,blob:array}> $images
  * @param array{blob:array,alt?:string,aspectRatio?:array{width:int,height:int}}|null $video
  * @param array{uri:string,cid:string}|null $quoteRef  Quote target strongRef
- * @return array{ok:bool,error?:string,uri?:string,cid?:string}
+ * @return array<string,mixed> Frozen public post record, without credentials.
  */
-function ap_bsky_create_post(
-    string $pdsHost,
-    string $accessJwt,
-    string $did,
+function ap_bsky_build_segment(
     string $text,
     ?array $reply = null,
     array $images = [],
@@ -15898,7 +15743,7 @@ function ap_bsky_create_post(
     // Wafrn's Bluesky Ask answer marker: askUri names the
     // net.wafrn.feed.ask record this post answers.
     $askUri = $extraRecord['askUri'] ?? null;
-    if (is_string($askUri) && preg_match('~^at://did:[a-z]+:[a-zA-Z0-9._:%-]+/net\.wafrn\.feed\.ask/[A-Za-z0-9._~:-]+$~', $askUri)) {
+    if (is_string($askUri) && preg_match('#^at://did:[a-z]+:[a-zA-Z0-9._:%-]+/net\.wafrn\.feed\.ask/[A-Za-z0-9._~:-]+$#', $askUri)) {
         $record['askUri'] = $askUri;
     }
     $facets = ap_bsky_build_facets($text);
@@ -15967,11 +15812,42 @@ function ap_bsky_create_post(
     } elseif ($quoteEmbed !== null) {
         $record['embed'] = $quoteEmbed;
     }
-    $put = ap_bsky_xrpc($pdsHost, 'com.atproto.repo.createRecord', 'POST', null, [
-        'repo' => $did,
-        'collection' => 'app.bsky.feed.post',
-        'record' => $record,
-    ], $accessJwt, 8);
+    return $record;
+}
+
+/** Write only the reserved key, including unrestricted posts. */
+function ap_bsky_write_segment(string $pdsHost, string $accessJwt, string $did, array $part): array
+{
+    $collection = 'app.bsky.feed.post';
+    $postKey = $part['rkey'];
+    $record = $part['record'];
+    $gates = $part['gates'];
+    $target = ['repo' => $did, 'collection' => $collection, 'rkey' => $postKey];
+    $uri = "at://$did/$collection/$postKey";
+    if ($gates !== []) {
+        $create = ['$type' => 'com.atproto.repo.applyWrites#create', 'rkey' => $postKey];
+        $writes = [$create + ['collection' => $collection, 'value' => $record]];
+        foreach ($gates as $gate) {
+            if ($gate['record']['post'] !== $uri) {
+                return ['ok' => false, 'error' => 'Mismatched interaction control target'];
+            }
+            $writes[] = $create + ['collection' => $gate['collection'], 'value' => $gate['record']];
+        }
+        $put = ap_bsky_xrpc($pdsHost, 'com.atproto.repo.applyWrites', 'POST', null,
+            ['repo' => $did, 'writes' => $writes], $accessJwt, 8);
+        if (!empty($put['ok'])) {
+            // Older PDS implementations can omit the optional results array.
+            $result = $put['json']['results'][0] ?? null;
+            if (!is_array($result) || empty($result['cid'])) {
+                return ap_bsky_delivery_probe($pdsHost, $accessJwt, $did, $part)
+                    ?? ['ok'=>false, 'error'=>'Missing record after applyWrites'];
+            }
+            $put['json'] = $result;
+        }
+    } else {
+        $put = ap_bsky_xrpc($pdsHost, 'com.atproto.repo.createRecord', 'POST', null,
+            $target + ['record' => $record], $accessJwt, 8);
+    }
     if (empty($put['ok'])) {
         $out = ['ok' => false, 'error' => (string) ($put['error'] ?? 'createRecord failed')];
         if (ap_bsky_result_is_rate_limited($put)) {
@@ -15981,10 +15857,9 @@ function ap_bsky_create_post(
         }
         return $out;
     }
-    $uri = (string) ($put['json']['uri'] ?? '');
     $cid = (string) ($put['json']['cid'] ?? '');
-    if ($uri === '' || $cid === '') {
-        return ['ok' => false, 'error' => 'createRecord missing uri/cid'];
+    if (($put['json']['uri'] ?? '') !== $uri || $cid === '') {
+        return ['ok' => false, 'error' => 'Unexpected Bluesky record receipt'];
     }
     return ['ok' => true, 'uri' => $uri, 'cid' => $cid];
 }
@@ -16037,33 +15912,14 @@ function ap_note_attach_bsky_proxy(array $note, string $bskyUri, ?string $bskyCi
 }
 
 /**
- * Best-effort cross-post of a VAAK status to the user's connected Bluesky account.
- * Public only. Silent-public/unlisted and followers-only posts stay on the
- * Fediverse and are never mirrored to Bluesky.
- *
- * Prefer calling this *before* ActivityPub fan-out so the Create can include FEP-fffd
- * proxy links (Wafrn / multi-protocol clients merge AP+Bluesky copies).
- *
- * @param list<int> $mediaLocalIds
- * @return array{ok:bool,skipped?:bool,error?:string,uri?:string,cid?:string,uris?:list<string>,cids?:list<string>,posts?:int}
+ * The only Bluesky mirror entry point. Callers pass identity, not a second
+ * copy of the composer state. See docs/12.25-bluesky-mirror-handoff.md.
  */
-function ap_bsky_crosspost_status(
-    int $ownerUserId,
-    string $plainText,
-    string $visibility = 'public',
-    array $mediaLocalIds = [],
-    string $spoilerText = '',
-    ?string $inReplyTo = null,
-    ?string $quoteObjectId = null,
-    ?string $fediverseId = null,
-    array $extraRootRecord = []
-): array {
+function ap_bsky_crosspost_status(int $ownerUserId, string $noteId): array
+{
+    require_once __DIR__ . '/ap-bsky-mirror.php';
     if ($ownerUserId < 1) {
         return ['ok' => false, 'skipped' => true, 'error' => 'No owner'];
-    }
-    $visibility = strtolower(trim($visibility));
-    if ($visibility !== 'public') {
-        return ['ok' => true, 'skipped' => true, 'error' => 'Visibility not cross-posted'];
     }
     $row = ap_bsky_session_row($ownerUserId);
     if ($row === null) {
@@ -16076,19 +15932,32 @@ function ap_bsky_crosspost_status(
     $budgetSec = $isCli ? AP_BSKY_CROSSPOST_BUDGET_CLI : AP_BSKY_CROSSPOST_BUDGET_WEB;
     ap_bsky_budget_begin($budgetSec);
     try {
-        return ap_bsky_crosspost_status_inner(
-            $ownerUserId,
-            $plainText,
-            $visibility,
-            $mediaLocalIds,
-            $spoilerText,
-            $inReplyTo,
-            $quoteObjectId,
-            $fediverseId,
-            $row,
-            $isCli,
-            $extraRootRecord
-        );
+        $note = rtrim($noteId, '/');
+        $did = ap_bsky_session_did($row);
+        $stored = ap_bsky_delivery_read($note, $ownerUserId, $did);
+        $source = $stored['source_hash'];
+        $job = ap_bsky_delivery_load($note);
+        if ($job !== null) {
+            // Replay only the reserved records. Never reconstruct facets,
+            // media, Ask context or a parent after a possible remote write.
+            $tok = ap_bsky_access_token($ownerUserId, false, 4);
+            if (empty($tok['ok'])) $tok = ap_bsky_access_token($ownerUserId, true, 4);
+            if (empty($tok['ok'])) return $tok;
+            $result = ap_bsky_delivery_run($job, $ownerUserId, $did, $source,
+                rtrim($row['pds_host'] ?? AP_BSKY_DEFAULT_PDS, '/'), $tok['access']);
+        } else {
+            $inputs = ap_bsky_mirror_inputs($ownerUserId, $note, $stored);
+            $result = ap_bsky_crosspost_status_inner(
+                $ownerUserId, $inputs['text'], 'public', $inputs['media'], $inputs['spoiler'],
+                $inputs['parent'], $inputs['quote'], $note, $row, $isCli, $inputs['extra'], $source
+            );
+        }
+        return ap_bsky_mirror_finish($note, $stored, $result);
+    } catch (DomainException $e) {
+        return ['ok'=>true,'skipped'=>true,'permanent'=>true,'error'=>$e->getMessage()];
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] delivery failed: ' . get_class($e) . ' at ' . basename($e->getFile()) . ':' . $e->getLine());
+        return ['ok'=>false,'deferred'=>true,'error'=>'Bluesky delivery checkpoint unavailable'];
     } finally {
         ap_bsky_budget_clear();
     }
@@ -16272,7 +16141,8 @@ function ap_bsky_crosspost_status_inner(
     ?string $fediverseId,
     array $row,
     bool $isCli,
-    array $extraRootRecord = []
+    array $extraRootRecord = [],
+    string $source = ''
 ): array {
     // Resolve reply parent / quote target to Bluesky strongRefs when possible.
     $replyRef = null;
@@ -16535,119 +16405,30 @@ function ap_bsky_crosspost_status_inner(
         $segments = [''];
     }
 
-    $uris = [];
-    $cids = [];
-    $root = null;
-    $parent = null;
-    $fediverseId = is_string($fediverseId) && str_starts_with($fediverseId, 'https://')
-        ? $fediverseId
-        : null;
+    require_once __DIR__ . '/ap-post-policy.php';
+    if (!function_exists('ap_action_queue_make_tid')) require_once __DIR__ . '/ap-action-queue.php';
+    $note = rtrim((string)$fediverseId, '/');
+    $policy = ap_post_policy_for_mirror($note);
+    $plan = [];
+    $start = time();
     foreach ($segments as $i => $segment) {
-        $reply = null;
-        if ($i === 0 && is_array($replyRef)) {
-            $reply = $replyRef;
-        } elseif ($i > 0 && is_array($root) && is_array($parent)) {
-            $reply = ['root' => $root, 'parent' => $parent];
-        }
-        $imgs = ($i === 0) ? $images : [];
-        $vid = ($i === 0) ? $videoEmbed : null;
-        $qEmbed = ($i === 0) ? $quoteRef : null;
-        // Avoid empty text with no embed
-        if (trim($segment) === '' && $imgs === [] && $vid === null && $qEmbed === null) {
-            continue;
-        }
-        // 2s skew between long-post segments so AppView ordering stays stable.
-        $created = gmdate('c', time() + ($i * 2));
-        // Only stamp fediverseId on the root post (Wafrn merge key).
-        $fedi = ($i === 0) ? $fediverseId : null;
-        $rootExtra = ($i === 0) ? $extraRootRecord : [];
         if (ap_bsky_budget_exceeded()) {
-            return [
-                'ok' => false,
-                'deferred' => true,
-                'error' => 'Bluesky budget exceeded before createRecord',
-                'uris' => $uris,
-                'cids' => $cids,
-                'posts' => count($uris),
-            ];
+            return ['ok'=>false, 'deferred'=>true, 'error'=>'Bluesky budget exceeded preparing thread'];
         }
-        $res = ap_bsky_create_post($pds, $access, $did, $segment, $reply, $imgs, $created, $fedi, $qEmbed, $vid, $rootExtra);
-        if (empty($res['ok']) && str_contains((string) ($res['error'] ?? ''), 'Expired')) {
-            $tok = ap_bsky_access_token($ownerUserId, true, 4);
-            if (!empty($tok['ok'])) {
-                $access = (string) $tok['access'];
-                $res = ap_bsky_create_post($pds, $access, $did, $segment, $reply, $imgs, $created, $fedi, $qEmbed, $vid, $rootExtra);
-            }
+        $first = $i === 0;
+        $record = ap_bsky_build_segment($segment, $first ? $replyRef : null, $first ? $images : [],
+            gmdate('c', $start + 2*$i), $first ? $fediverseId : null, $first ? $quoteRef : null,
+            $first ? $videoEmbed : null, $first ? $extraRootRecord : []);
+        $key = ap_action_queue_make_tid(random_int(0, 1023));
+        $nested = !$first || $replyRef !== null;
+        $gates = ap_post_policy_bsky_records("at://$did/app.bsky.feed.post/$key", $policy, $nested);
+        if (!$gates && ($policy['quote'] !== 'anyone' || (!$nested && $policy['reply'] !== 'anyone'))) {
+            return ['ok'=>false, 'error'=>'Invalid interaction control target'];
         }
-        if (empty($res['ok'])) {
-            $err = (string) ($res['error'] ?? 'Bluesky create failed');
-            $deferred = str_contains($err, 'budget exceeded') || str_contains($err, 'timed out');
-            $out = [
-                'ok' => false,
-                'deferred' => $deferred,
-                'error' => $err,
-                'uris' => $uris,
-                'cids' => $cids,
-                'posts' => count($uris),
-            ];
-            if (ap_bsky_result_is_rate_limited($res)) {
-                $out['rate_limited'] = true;
-                $out['retry_after_sec'] = ap_bsky_result_retry_after_sec($res);
-                $out['error'] = 'Rate limit exceeded';
-                $out['deferred'] = true;
-            }
-            return $out;
-        }
-        $ref = ['uri' => (string) $res['uri'], 'cid' => (string) $res['cid']];
-        $uris[] = $ref['uri'];
-        $cids[] = $ref['cid'];
-        if ($root === null) {
-            // For AP replies, Bluesky thread root stays the remote parent root.
-            // For long-post self-threads, first segment becomes the root.
-            $root = is_array($replyRef) ? ($replyRef['root'] ?? $ref) : $ref;
-        }
-        $parent = $ref;
+        $plan[] = ['rkey'=>$key, 'record'=>$record, 'gates'=>$gates];
     }
-
-    if ($uris !== [] && is_string($fediverseId) && $fediverseId !== '') {
-        // Bidirectional map:
-        // - Note.blueskyUri (caller) + record.fediverseId on segment 0 = FEP/Wafrn pair
-        // - bsky_crossposts stores the *tip* so replies attach under the last chunk
-        // - bsky_post_links indexes EVERY segment back to the AP Note so Your Posts
-        //   / HTML profiles can hide long-post split tails without XRPC.
-        $tip = count($uris) - 1;
-        ap_bsky_crosspost_save(
-            $fediverseId,
-            (string) $uris[$tip],
-            $cids[$tip] ?? null,
-            $ownerUserId
-        );
-        foreach ($uris as $segIdx => $segUri) {
-            ap_bsky_post_link_upsert(
-                (string) $segUri,
-                isset($cids[$segIdx]) ? (string) $cids[$segIdx] : null,
-                $fediverseId,
-                $fediverseId
-            );
-        }
-        // If the user pinned in VAAK before this mirror finished, attach now.
-        ap_bsky_maybe_sync_pin_after_crosspost($ownerUserId, $fediverseId);
-    }
-
-    return [
-        'ok' => true,
-        // Root AT-URI for FEP-fffd / Note.blueskyUri (first segment).
-        'uri' => $uris[0] ?? null,
-        'cid' => $cids[0] ?? null,
-        // Tip used for reply nesting (same as uri when single-segment).
-        'tip_uri' => $uris !== [] ? (string) $uris[count($uris) - 1] : null,
-        'tip_cid' => $cids !== [] ? (string) $cids[count($cids) - 1] : null,
-        'uris' => $uris,
-        'cids' => $cids,
-        'posts' => count($uris),
-        'reply_nested' => is_array($replyRef),
-        'reply_fallback' => is_string($replyFallbackLink) && $replyFallbackLink !== '',
-    ];
+    $job = ap_bsky_delivery_reserve($note, $ownerUserId, $did, $source, $plan);
+    return ap_bsky_delivery_run($job, $ownerUserId, $did, $source, $pds, $access);
 }
 
 /** Bluesky's AppView only accepts an edit this soon after posting (seconds). */
@@ -17157,6 +16938,19 @@ function ap_bsky_delete_crosspost_for_note(int $ownerUserId, string $noteId): ar
     }
     $noteId = rtrim(trim($noteId), '/');
     $uris = ap_bsky_uris_for_note($noteId);
+    // Include confirmed segments even if the normal mapping was never finalized.
+    try {
+        $job = ap_bsky_delivery_load($noteId);
+        if ($job !== null && (int)$job['owner_user_id'] === $ownerUserId) {
+            $refs = json_decode($job['receipts_json'], true, 512, JSON_THROW_ON_ERROR);
+            $uris = array_values(array_unique(array_merge($uris, array_column($refs, 'uri'))));
+            ap_db()->prepare('DELETE FROM bsky_delivery WHERE note_id = ? AND owner_user_id = ?')
+                ->execute([$noteId, $ownerUserId]);
+            ap_bsky_crosspost_retry_mark_done($noteId);
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] delivery cleanup unavailable');
+    }
     if ($uris === []) {
         return ['ok' => true, 'skipped' => true];
     }

@@ -1,0 +1,11 @@
+[
+  {"age":0,    "same":true,  "done":false, "action":"busy"},
+  {"age":59,   "same":true,  "done":false, "action":"busy"},
+  {"age":60,   "same":true,  "done":false, "action":"lookup"},
+  {"age":1,    "same":true,  "done":true,  "action":"lookup"},
+  {"age":3599, "same":true,  "done":true,  "action":"lookup"},
+  {"age":10,   "same":false, "done":false, "action":"conflict"},
+  {"age":3599, "same":false, "done":true,  "action":"conflict"},
+  {"age":3600, "same":false, "done":true,  "action":"claim"},
+  {"age":3601, "same":true,  "done":false, "action":"claim"}
+]
