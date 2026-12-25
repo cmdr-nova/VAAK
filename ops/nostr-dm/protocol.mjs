@@ -1,4 +1,4 @@
-// Claude: only the browser signer holds the account key. The server has
+// Claude: only the browser signer or grid bunker holds the account key. The server has
 // no plaintext inbox and Nostr DMs never enter the public note pipeline.
 import {verifyEvent, validateEvent, getEventHash} from 'nostr-tools/pure';
 import {createWrap} from 'nostr-tools/nip59';
@@ -38,6 +38,11 @@ export function sealJitter(random = crypto) {
 }
 
 export async function wrap(signer, owner, receiver, rumor) {
+  if (signer.sealDm) {
+    const seal=await signer.sealDm(receiver,rumor);
+    if (seal.kind!==13 || seal.pubkey!==owner || seal.tags.length || !verifyEvent(seal)) throw Error('Invalid bunker seal');
+    return createWrap(seal,receiver);
+  }
   const content = await signer.nip44.encrypt(receiver, JSON.stringify(rumor));
   const jitter = sealJitter();
   const seal = await sign(signer, owner, {kind:13, created_at:now()-jitter, tags:[], content});
@@ -50,9 +55,10 @@ export function message(owner, peer, content) {
 }
 export async function openWrap(signer, owner, hidden, outer) {
   if (outer.kind !== 1059 || !verifyEvent(outer) || oneTarget(outer) !== owner) return null;
-  const seal = JSON.parse(await signer.nip44.decrypt(outer.pubkey, outer.content));
+  const opened=signer.openDm ? await signer.openDm(outer) : null;
+  const seal = opened ? opened.seal : JSON.parse(await signer.nip44.decrypt(outer.pubkey, outer.content));
   if (seal.kind !== 13 || !verifyEvent(seal) || hidden.has(seal.pubkey)) return null;
-  const msg = JSON.parse(await signer.nip44.decrypt(seal.pubkey, seal.content));
+  const msg = opened ? opened.rumor : JSON.parse(await signer.nip44.decrypt(seal.pubkey, seal.content));
   if (msg.kind !== 14 || !validateEvent(msg) || msg.pubkey !== seal.pubkey || msg.sig != null ||
       !Number.isSafeInteger(msg.created_at) || msg.created_at < 1 || msg.created_at > now()+300 ||
       msg.id !== getEventHash(msg) || msg.tags.some(t=>t[0]==='expiration' && !(Number(t[1])>now()))) return null;
@@ -68,6 +74,7 @@ function pick({id, content, created_at, pubkey}) { return {id, content, created_
 const directory = ['wss://purplepag.es','wss://relay.damus.io','wss://nos.lol','wss://relay.primal.net'];
 const supported = new Set([...directory,'wss://relay.0xchat.com','wss://auth.nostr1.com',
   'wss://relay.nostr.band','wss://inbox.nostr.wine','wss://relay.nostr.net']);
+export const supportedRelay=url=>supported.has(url);
 export function destinations(events, who) {
   const latest = events.filter(e => e.kind===10050 && e.pubkey===who && verifyEvent(e))
     .sort((a,b)=>b.created_at-a.created_at || a.id.localeCompare(b.id))[0];

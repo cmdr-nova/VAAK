@@ -195,6 +195,7 @@ pub async fn serve(cfg: Config, bind: SocketAddr) -> Result<()> {
         // NIP-46: pair with a user's bunker, and sign through it for pages
         // with no signer extension (nostr::bunker).
         .route("/shadow/nostr-bunker-connect", post(shadow_nostr_bunker_connect))
+        .route("/shadow/nostr-bunker-dm", post(shadow_nostr_bunker_dm))
         .route("/shadow/nostr-bunker-sign", post(shadow_nostr_bunker_sign))
         // Stored notes as timeline statuses, for PHP bookmark rows (nostr:{id}).
         .route("/shadow/nostr-statuses", post(shadow_nostr_statuses))
@@ -300,6 +301,7 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
             "/shadow/nostr-zap-status (POST)",
             "/shadow/nostr-bunker-connect (POST)",
             "/shadow/nostr-bunker-sign (POST)",
+            "/shadow/nostr-bunker-dm (POST)",
             "/shadow/nostr-statuses (POST)",
             "/shadow/nostr-card (POST)",
             "/shadow/nostr-likes (POST)",
@@ -823,6 +825,18 @@ struct NostrBunkerSignBody {
     /// The user's text, for a reply or quote.
     #[serde(default)]
     content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DmSessionBody {
+    owner_id: i64,
+    user: String,
+    browser: String,
+}
+
+async fn shadow_nostr_bunker_dm(State(state): State<AppState>, Json(body): Json<DmSessionBody>) -> axum::response::Response {
+    nostr_reply(crate::nostr::bunker::dm_session(&state.cfg, body.owner_id, &body.user, &body.browser).await)
 }
 
 async fn shadow_nostr_bunker_sign(State(state): State<AppState>, Json(body): Json<NostrBunkerSignBody>) -> axum::response::Response {

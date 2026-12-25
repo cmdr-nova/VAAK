@@ -99,6 +99,9 @@ $check(ap_nostr_action('nostr_prepare', 1, false, ['purpose' => 'like', 'target'
 $check(ap_nostr_action('nostr_prepare', 0, true, ['purpose' => 'like', 'target' => $hex])['status'] === 401, 'no user, no action');
 $check(ap_nostr_action('nostr_prepare', 1, true, ['purpose' => 'boost_everything', 'target' => $hex])['status'] === 400, 'unknown purpose refused');
 $check(ap_nostr_action('nostr_prepare', 1, true, ['purpose' => 'like', 'target' => 'note1abc'])['status'] === 400, 'non-hex target refused');
+foreach (['', 'invalid', $hex] as $browser) {
+    $check(ap_nostr_action('nostr_bunker_dm', 1, true, ['user'=>$hex, 'browser'=>$browser])['status'] === 400, 'requires a separate inbox session key');
+}
 $check(ap_nostr_action('nostr_zap_status', 1, true, ['watch' => 'nope'])['status'] === 400, 'zap status needs a watch token');
 foreach (['repost', 'quote', 'delete'] as $purpose) {
     $res = ap_nostr_action('nostr_prepare', 1, true, ['purpose' => $purpose, 'target' => $hex]);

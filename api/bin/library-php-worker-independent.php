@@ -14,10 +14,12 @@ $checks=0;
 foreach([false,true] as $lazy)foreach(['favourites','bookmarks'] as $view){
  $GLOBALS['admin_bookmark_lazy_media']=$lazy;$GLOBALS['fixture_render_clock']=time();
  ob_start();foreach([$base,$media] as $st)admin_render_library_status_card($st,$view);$canonical=ob_get_clean();
- $native=ap_library_native_render_batch([$base,$media],$view);
+ $native=ap_library_native_render_cards([$base,$media],$view);
  if($native===null)throw new RuntimeException("Native fulltransport fell back lazy=".(int)$lazy." view=$view");
+ // Claude: only this fixture needs the flattened comparison. Keep source indexes in production.
+ $native=implode('', $native);
  if(full_dom_tokens($native)!==full_dom_tokens($canonical)){file_put_contents('/tmp/vaak-independent-php-canonical.html',$canonical);file_put_contents('/tmp/vaak-independent-native-accepted.html',$native);throw new RuntimeException("Actual PHP/native fullDOM mismatch lazy=".(int)$lazy." view=$view");}$checks++;
  $unsupported=['id'=>'thin','uri'=>'https://missing.test/post','content'=>'','account'=>['acct'=>'?']];
- if(ap_library_native_render_batch([$base,$unsupported],$view)!==null)throw new RuntimeException('Unsupported batch exposed partial native HTML');$checks++;
+ if(ap_library_native_render_cards([$base,$unsupported],$view)!==null)throw new RuntimeException('Unsupported batch exposed partial native HTML');$checks++;
 }
 echo "library-php-worker-independent: PASS ($checks genuine PHPcurl→Rust fullDOM/returnview/lazycontext/wholebatchfallback controls)\n";

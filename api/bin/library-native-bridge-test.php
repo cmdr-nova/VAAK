@@ -4,7 +4,7 @@ require_once __DIR__ . '/../ap-library-native.php';
 function check(bool $ok,string $message):void{if(!$ok)throw new RuntimeException($message);}
 foreach (['http://127.0.0.1:8787/internal/library/render','http://[::1]:8787/internal/library/render'] as $url) check(ap_library_native_url_allowed($url),'literal loopback accepted');
 foreach (['https://127.0.0.1/internal/library/render','http://localhost/internal/library/render','http://127.0.0.1.evil.test/internal/library/render','http://user@127.0.0.1/internal/library/render','http://127.0.0.1/internal/library/render?q=1','http://127.0.0.1/shadow/library-fragment','http://192.168.1.2/internal/library/render','http://127.0.0.1/internal/library/render#x'] as $url) check(!ap_library_native_url_allowed($url),'unsafe bridge URL rejected');
-putenv('VAAK_LIBRARY_NATIVE_RENDER');putenv('VAAK_LIBRARY_NATIVE_SECRET');check(!ap_library_native_enabled(),'default disabled');check(ap_library_native_render_batch([], 'bookmarks')===null,'default disabled no auth/transport');
+putenv('VAAK_LIBRARY_NATIVE_RENDER');putenv('VAAK_LIBRARY_NATIVE_SECRET');check(!ap_library_native_enabled(),'default disabled');check(ap_library_native_render_cards([], 'bookmarks')===null,'default disabled no auth/transport');
 putenv('VAAK_LIBRARY_NATIVE_RENDER=1');putenv('VAAK_LIBRARY_NATIVE_SECRET=short');check(!ap_library_native_enabled(),'short secret disabled');
 $GLOBALS['lookups']=0;
 function ap_masto_lookup_status_by_object_url(string $url,int $depth,bool $fetch,bool $hidden):?array{

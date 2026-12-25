@@ -1,3 +1,4 @@
+import {connectBunker,BunkerError} from './bunker.mjs';
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {npubEncode,peerKey,openWrap,inboxes,query,publish,sign,message,wrap} from './protocol.mjs';
@@ -29,8 +30,9 @@ export function showInbox(button, lifetime) {
   const owner=button.dataset.key;
   const records=new Map();
   let hidden=new Set(), selected='', ownRelays=[], busy=false;
+  let bunker=null;
   function dispose() {
-    controller.abort(); records.clear(); draft.value=''; dialog.remove();
+    controller.abort(); bunker?.close(); records.clear(); draft.value=''; dialog.remove();
     lifetime?.removeEventListener('abort',dispose);
     window.removeEventListener('pagehide',dispose);
   }
@@ -40,15 +42,15 @@ export function showInbox(button, lifetime) {
   dialog.onclose=dispose;
   dialog.showModal();
 
-  async function access() {
-    const signer=window.nostr;
-    if (!signer?.nip44?.decrypt || !signer.nip44.encrypt || !signer.signEvent || !signer.getPublicKey)
-      return status('Use a browser signer with NIP-07 and NIP-44 enabled for your linked Nostr account.');
-    if (await signer.getPublicKey()!==owner) return status('Switch your signer to your linked Nostr account.');
-    const response=await fetch('?ajax=dm_nostr',{credentials:'same-origin',cache:'no-store',signal});
-    const policy=await response.json();
-    if (!response.ok || !policy.ok || policy.key!==owner || !Array.isArray(policy.hidden)) {
-      records.clear(); history.replaceChildren(); threads.replaceChildren(); get('.nd-body').hidden=true;
+  async function access(recheck=false) {
+    let policy;
+    try {
+      const response=await fetch('?ajax=dm_nostr',{credentials:'same-origin',cache:'no-store',signal});
+      if (response.ok) policy=await response.json();
+    } catch { /* Fail closed on policy outages. */ }
+    if (signal.aborted) return;
+    if (!policy?.ok || (bunker && !policy.bunker) || policy.key!==owner || !Array.isArray(policy.hidden)) {
+      bunker?.close(); bunker=null; selected=''; draft.value=recipient.value=''; compose.hidden=true; records.clear(); history.replaceChildren(); threads.replaceChildren(); get('.nd-body').hidden=true;
       return status('The linked account or moderation settings are unavailable. Reopen Messages.');
     }
     const fingerprints=new Set(policy.hidden);
@@ -56,7 +58,18 @@ export function showInbox(button, lifetime) {
     for (const [id,m] of records) if (hidden.has(m.peer)) records.delete(id);
     if (hidden.has(selected)) { selected=''; recipient.value=''; draft.value=''; }
     paint();
-    return signer;
+    if (signal.aborted) return;
+    if (recheck) return true;
+    if (bunker?.valid()) return bunker;
+    const signer=window.nostr;
+    if (signer?.nip44?.decrypt && signer.nip44.encrypt && signer.signEvent && signer.getPublicKey) {
+      try { if (await signer.getPublicKey()===owner) return signer; } catch { /* try saved pairing */ }
+    }
+    if (!policy.bunker) return status('Use a matching NIP-07 signer with NIP-44, or connect vaak-bunker in Settings.');
+    status('Connecting to your saved bunker…');
+    bunker?.close();
+    bunker=await connectBunker(owner,signal);
+    return bunker;
   }
 
   function paint() {
@@ -89,7 +102,7 @@ export function showInbox(button, lifetime) {
     if (busy || signal.aborted) return;
     busy=true; send.disabled=load.disabled=compose.disabled=draft.disabled=recipient.disabled=true;
     try { await fn(); }
-    catch { if (!signal.aborted) status('Could not confirm the request. Check your signer and relay connection before retrying.'); }
+    catch (error) { if (!signal.aborted) status(error instanceof BunkerError ? error.message : 'Could not confirm the request. Check your signer and relay connection before retrying.'); }
     finally {
       busy=false; send.disabled=load.disabled=compose.disabled=draft.disabled=recipient.disabled=false;
     }
@@ -104,16 +117,20 @@ export function showInbox(button, lifetime) {
     const events=await query(ownRelays,{kinds:[1059],'#p':[owner],limit:40},
       template=>sign(signer,owner,template),signal);
     const unique=new Map(events.map(e=>[e.id,e]));
-    let failed=0;
-    for (const outer of [...unique.values()].sort((a,b)=>b.created_at-a.created_at).slice(0,40)) {
+    let failed=0, stopped='';
+    for (const outer of [...unique.values()].sort((a,b)=>b.created_at-a.created_at).slice(0,signer===bunker ? 12 : 40)) {
       if (signal.aborted) return;
       try {
         const m=await openWrap(signer,owner,hidden,outer);
         if (m && !signal.aborted) records.set(m.id,m);
-      } catch { failed++; }
+      } catch (error) {
+        if (error instanceof BunkerError) { stopped=error.message; break; }
+        failed++;
+      }
     }
+    if (signal.aborted || !(await access(true))) return;
     paint(); get('.nd-body').hidden=false; compose.hidden=false; load.textContent='Refresh';
-    status((records.size?'Select a conversation or start a new one.':'No recent one-to-one messages found.')+
+    status(stopped || (signer===bunker?'Saved bunker · Up to 12 recent envelopes. ':'')+(records.size?'Select a conversation or start a new one.':'No recent one-to-one messages found.')+
       (failed?' Some messages could not be decrypted.':''));
   });
   send.onclick=()=>run(async()=>{
@@ -131,7 +148,7 @@ export function showInbox(button, lifetime) {
     const theirs=await wrap(signer,owner,peer,rumor);
     if (signal.aborted) return;
     const mine=await wrap(signer,owner,owner,rumor);
-    if (signal.aborted || !(await access()) || hidden.has(peer)) return status('Recipient unavailable.');
+    if (signal.aborted || !(await access(true)) || hidden.has(peer)) return status('Recipient unavailable.');
     await publish(dest,theirs,signal);
     if (signal.aborted) return;
     draft.value=''; selected=peer; records.set(rumor.id,{...rumor,peer}); paint();

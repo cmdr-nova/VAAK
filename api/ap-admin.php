@@ -1267,7 +1267,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     // Nostr like/reply/follow from Home cards: JSON in and out, signed by the
     // browser's signer extension (ap_nostr_action, nostr/act.rs).
     $nostrModeration = in_array($action, ['nostr_hide', 'nostr_unhide', 'nostr_block', 'nostr_unblock'], true);
-    if ($action === 'nostr_prepare' || $action === 'nostr_publish' || $action === 'nostr_bunker_sign' || $action === 'nostr_zap_status' || $action === 'nostr_retry' || $nostrModeration) {
+    if ($action === 'nostr_prepare' || $action === 'nostr_publish' || $action === 'nostr_bunker_dm' || $action === 'nostr_bunker_sign' || $action === 'nostr_zap_status' || $action === 'nostr_retry' || $nostrModeration) {
         require_once __DIR__ . '/ap-nostr.php';
         // A bunker signature can take 45 s and a follow edit reads relays
         // first: don't let the default time limit cut the JSON answer off.

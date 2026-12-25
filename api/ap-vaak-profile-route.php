@@ -23,12 +23,6 @@ function ap_vaak_is_vaak_host(): bool
     return $host === 'vaak.monster' || $host === 'www.vaak.monster';
 }
 
-function ap_vaak_is_mkultra_host(): bool
-{
-    $host = ap_vaak_request_host();
-    return $host === 'mkultra.monster' || $host === 'www.mkultra.monster';
-}
-
 /** Normalize a local actor_key or empty string. */
 function ap_vaak_normalize_actor_key(string $raw): string
 {

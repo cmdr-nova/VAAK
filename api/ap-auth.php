@@ -1775,14 +1775,6 @@ function ap_auth_is_admin(?array $user = null): bool
     return is_array($user) && !empty($user['is_admin']);
 }
 
-/**
- * Base path for VAAK UI links (always /vaak after cutover).
- */
-function ap_auth_vaak_base(): string
-{
-    return '/vaak';
-}
-
 /* ----------------- Encrypted secrets (per-user xAI key, etc.) ----------------- */
 
 /**
