@@ -32,8 +32,7 @@ fn catalog()->Result<String>{
 fn host(token:&str)->Result<Option<String>>{
  let rest=token.strip_prefix("https://").unwrap_or(token);
  let host=rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
- let valid=!host.is_empty()&&host.len()<=253&&host.split('.').all(|label|!label.is_empty()&&label.len()<=63&&!label.starts_with('-')&&!label.ends_with('-')&&label.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'));
- if !valid{bail!("unproven Wafrn catalog token");}
+ if !crate::wafrn_catalog::valid_host(&host){bail!("unproven Wafrn catalog token");}
  Ok((host!="mkultra.monster").then_some(host))
 }
 fn defaults(raw:&str)->Result<Vec<String>>{

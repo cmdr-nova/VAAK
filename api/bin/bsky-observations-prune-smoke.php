@@ -6,6 +6,10 @@ declare(strict_types=1);
  * posts, and recent orphans (the post may still be on its way in), stay.
  * Temporary tables only. No Bluesky requests.
  */
+// Temporary tables are private to PDO. The separate Rust fixture uses a fresh database.
+putenv('VAAK_RUST_BSKY_CACHE_PRUNE=0');
+putenv('VAAK_BSKY_PRUNE_BATCH_SIZE');
+putenv('VAAK_BSKY_PRUNE_MAX_BATCHES');
 $api = dirname(__DIR__);
 require_once __DIR__ . '/maintenance-cache-fixture.php';
 require_once $api . '/ap-maintain-cache.php';
@@ -76,5 +80,22 @@ op_check($res['links'] === 1 && $db->query('SELECT bsky_uri FROM bsky_post_links
 op_check($res['gone'] === 1 && $db->query('SELECT bsky_uri FROM bsky_post_gone')->fetchColumn() === 'at://boundary', 'keep tombstones at cutoff');
 op_check($db->query('SELECT bsky_uri FROM bsky_post_gone_checks')->fetchAll(PDO::FETCH_COLUMN) === ['at://kept-post'], 'keep active sweep stamps');
 op_check(array_sum(ap_bsky_posts_prune($cutoff)) === 0, 'repeat prune has nothing to delete');
+
+op_check(ap_bsky_prune_budget() === [500,20], 'default apply budget');
+putenv('VAAK_BSKY_PRUNE_BATCH_SIZE=2');
+putenv('VAAK_BSKY_PRUNE_MAX_BATCHES=2');
+for ($owner=1; $owner<=5; $owner++) $obs->execute(['at://shared', $owner, $old, $old]);
+$obs->execute(['at://shared', 6, $new, $new]);
+$db->beginTransaction();
+$caller = ap_bsky_posts_prune($cutoff, false, $progress);
+op_check($caller['observations'] === 2 && $progress['rounds'] === 1 && $db->inTransaction(),
+    'caller transaction limited to one batch and left open');
+$db->rollBack();
+op_check(ap_bsky_posts_prune($cutoff,true)['observations'] === 5, 'preview counts every eligible row after rollback');
+op_check(ap_bsky_posts_prune($cutoff,false,$progress)['observations'] === 4
+    && $progress['limited'] && $progress['rounds'] === 2, 'bounded fallback work');
+op_check(ap_bsky_posts_prune($cutoff,false,$progress)['observations'] === 1
+    && !$progress['limited'] && (int)$db->query("SELECT owner_user_id FROM bsky_post_observations WHERE bsky_uri='at://shared'")->fetchColumn()===6,
+    'remainder drains without deleting the fresh observation');
 
 echo "bsky-observations-prune-smoke: PASS ({$checks} checks)\n";

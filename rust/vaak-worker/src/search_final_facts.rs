@@ -212,7 +212,10 @@ const SQL:&str=r#"WITH
  alias_counts AS (SELECT rtrim(actor_id,'/') actor,COUNT(*)::bigint count FROM events WHERE $8 AND type='Create' AND rtrim(actor_id,'/') IN(SELECT jsonb_array_elements_text(q.family) FROM jsonb_to_recordset($10::jsonb) q(host text,username text,family jsonb) UNION SELECT rtrim(actor_id,'/') FROM remote_aliases) GROUP BY rtrim(actor_id,'/')),
  profile_rows AS (SELECT p.* FROM actor_profile p WHERE actor_key=$2 OR actor_key IN(SELECT actor_key FROM local_users)),
  profile_keys AS (SELECT target_did AS did FROM graph),
- bsky_profiles AS (SELECT p.* FROM bsky_actor_profiles p WHERE did IN(SELECT did FROM profile_keys) OR actor_ref IN(SELECT actor FROM actor_keys) OR actor_ref IN(SELECT did FROM profile_keys) OR actor_ref IN(SELECT 'https://bsky.app/profile/'||did FROM profile_keys) OR actor_ref IN(SELECT 'https://bsky.app/profile/'||replace(did,':','%3A') FROM profile_keys))
+ bsky_profiles AS (SELECT p.* FROM bsky_actor_profiles p WHERE did IN(SELECT did FROM profile_keys) OR actor_ref IN(SELECT actor FROM actor_keys)
+ OR actor_ref IN(SELECT lower(rtrim(actor,'/')) FROM actor_keys WHERE actor LIKE 'https://bsky.app/profile/%')
+ OR actor_ref IN(SELECT lower(substr(rtrim(actor,'/'),length('https://bsky.app/profile/')+1)) FROM actor_keys WHERE actor LIKE 'https://bsky.app/profile/%')
+ OR actor_ref IN(SELECT did FROM profile_keys) OR actor_ref IN(SELECT 'https://bsky.app/profile/'||did FROM profile_keys) OR actor_ref IN(SELECT 'https://bsky.app/profile/'||replace(did,':','%3A') FROM profile_keys))
  SELECT jsonb_build_object(
  'viewer_profile',(SELECT to_jsonb(p) FROM actor_profile p WHERE actor_key=$2 LIMIT 1),
  'users',(SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)::text),'[]') FROM local_users r),

@@ -10,7 +10,10 @@ if (PHP_SAPI !== 'cli') exit(1);
 function ap_rust_worker_exchange(string $command, array $args, callable $apply): ?array
 {
     $flag = match ($command) {
+        'follow-fallback-plan' => 'VAAK_RUST_FOLLOW_FALLBACK',
         'listenbrainz-poll' => 'VAAK_RUST_LISTENBRAINZ',
+        'bsky-cache-prune' => 'VAAK_RUST_BSKY_CACHE_PRUNE',
+        'bsky-followed-cache' => 'VAAK_RUST_BSKY_FOLLOWED_CACHE',
         'bsky-gone-plan' => 'VAAK_RUST_BSKY_GONE_PLAN',
         'poll-tally-plan' => 'VAAK_RUST_POLL_TALLY_PLAN',
         'search-index' => 'VAAK_RUST_SEARCH_INDEX',
@@ -18,6 +21,8 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
         'search-prune' => 'VAAK_RUST_SEARCH_PRUNE',
         'action-drain' => 'VAAK_RUST_ACTION_DRAIN',
         'publish-queue' => 'VAAK_RUST_PUBLISH_QUEUE',
+        'scheduled-blog' => 'VAAK_RUST_SCHEDULED_BLOG',
+        'scheduled-posts' => 'VAAK_RUST_SCHEDULED_POSTS',
         'media-warm-queue' => 'VAAK_RUST_MEDIA_WARM',
         'actor-refresh' => 'VAAK_RUST_ACTOR_REFRESH',
         'jetstream-ingest' => 'VAAK_RUST_JETSTREAM_INGEST',

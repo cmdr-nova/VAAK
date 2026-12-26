@@ -20,8 +20,8 @@ $GLOBALS['pdo']->exec("CREATE TABLE vaak_blog_posts (
 $GLOBALS['pdo']->exec("CREATE TABLE masto_media (local_id INTEGER PRIMARY KEY AUTOINCREMENT, owner_user_id INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL, s3_key TEXT NOT NULL, public_url TEXT NOT NULL, preview_url TEXT, media_type TEXT NOT NULL, mime TEXT NOT NULL,
     file_size INTEGER NOT NULL DEFAULT 0, width INTEGER, height INTEGER, blurhash TEXT, description TEXT, status_local_id INTEGER)");
-$GLOBALS['pdo']->exec("CREATE TABLE outbox_notes (id TEXT, create_id TEXT, kind TEXT)");
-$GLOBALS['pdo']->exec("CREATE TABLE masto_statuses (local_id INTEGER PRIMARY KEY, note_id TEXT)");
+$GLOBALS['pdo']->exec("CREATE TABLE outbox_notes (id TEXT, create_id TEXT, kind TEXT, visibility TEXT)");
+$GLOBALS['pdo']->exec("CREATE TABLE masto_statuses (local_id INTEGER PRIMARY KEY, note_id TEXT, create_id TEXT, visibility TEXT)");
 
 function ap_db(): PDO { return $GLOBALS['pdo']; }
 function ap_db_now(): string { return gmdate('c', $GLOBALS['clock'] ?? time()); }
@@ -29,7 +29,7 @@ function ap_db_last_insert_id(string $t, string $c): int { return (int) ap_db()-
 reference_load($api . '/ap-db.php', [
     'ap_blog_v2_columns', 'ap_blog_slug', 'ap_blog_tags_decode', 'ap_blog_post_get', 'ap_blog_create', 'ap_blog_set_note',
     'ap_blog_draft_badge_count',
-    'ap_blog_update_fields', 'ap_blog_claim_status', 'ap_blog_slug_taken', 'ap_blog_delete_row', 'ap_blog_scheduled_rows', 'ap_blog_posts_list',
+    'ap_blog_update_fields', 'ap_blog_claim_status', 'ap_blog_slug_taken', 'ap_blog_delete_row', 'ap_blog_posts_list',
 ]);
 foreach (ap_blog_v2_columns() as $col => [$ddl]) {
     ap_db()->exec('ALTER TABLE vaak_blog_posts ADD COLUMN ' . $col . ' ' . str_replace('BIGINT', 'INTEGER', $ddl));
@@ -38,14 +38,20 @@ foreach (ap_blog_v2_columns() as $col => [$ddl]) {
 // Recorded outbox.
 $GLOBALS['calls'] = [];
 $GLOBALS['next_local'] = 100;
-function ap_publish_status_text(string $content, ?string $inReplyTo = null, ?string $toActor = null, array $media = [], string $spoiler = '', ?bool $sensitive = null, ?string $quote = null, ?array $poll = null, string $visibility = 'public'): array
+function ap_publish_status_text(string $content, ?string $inReplyTo = null, ?string $toActor = null, array $media = [], string $spoiler = '', ?bool $sensitive = null, ?string $quote = null, ?array $poll = null, string $visibility = 'public', $before = null, $scheduledStore = null, $scheduledCover = null): array
 {
     $id = ++$GLOBALS['next_local'];
     $note = 'https://mkultra.monster/users/' . ($GLOBALS['req_actor'] ?? 'nobody') . '/notes/' . $id;
-    ap_db()->prepare('INSERT INTO masto_statuses (local_id, note_id) VALUES (?, ?)')->execute([$id, $note]);
-    ap_db()->prepare('INSERT INTO outbox_notes (id, create_id, kind) VALUES (?, ?, ?)')->execute([$note, $note, 'compose']);
-    $GLOBALS['calls'][] = ['publish', compact('content', 'media', 'spoiler', 'sensitive', 'visibility') + ['skip_bsky' => !empty($GLOBALS['ap_publish_skip_bsky']), 'actor' => $GLOBALS['req_actor'] ?? null]];
-    return $GLOBALS['fail_publish'] ?? false ? ['ok' => false, 'error' => 'boom'] : ['ok' => true, 'note_id' => $note, 'local_id' => $id];
+    $store = static function () use ($id, $note, $visibility): int {
+        ap_db()->prepare('INSERT INTO masto_statuses VALUES (?, ?, ?, ?)')->execute([$id, $note, $note, $visibility]);
+        ap_db()->prepare('INSERT INTO outbox_notes VALUES (?, ?, ?, ?)')->execute([$note, $note, 'compose', $visibility]);
+        return $id;
+    };
+    $GLOBALS['calls'][] = ['publish', compact('content', 'media', 'spoiler', 'sensitive', 'visibility', 'scheduledCover') + ['skip_bsky' => !empty($GLOBALS['ap_publish_skip_bsky']), 'actor' => $GLOBALS['req_actor'] ?? null]];
+    if (!empty($GLOBALS['fail_publish'])) return ['ok'=>false, 'error'=>'boom'];
+    if ($scheduledStore) $scheduledStore($note, ['visibility'=>$visibility, 'media_local_ids'=>$media], $store);
+    else $store();
+    return ['ok' => true, 'note_id' => $note, 'local_id' => $id];
 }
 function ap_update_local_status(int $localId, string $content, string $spoiler = '', ?bool $sensitive = null, ?array $media = null): array
 {
@@ -63,10 +69,18 @@ function ap_masto_status_by_note_id(string $noteId): ?array
     $st->execute([$noteId]);
     return $st->fetch() ?: null;
 }
-function ap_request_actor_get(): ?array { return isset($GLOBALS['req_actor']) ? ['key' => $GLOBALS['req_actor']] : null; }
+function ap_request_actor_get(): ?array { return isset($GLOBALS['req_actor']) ? ['key' => $GLOBALS['req_actor'], 'id'=>ap_local_actor_id()] : null; }
 function ap_request_actor_set(?string $key): void { $GLOBALS['req_actor'] = $key; }
 putenv('VAAK_BLOG_NATIVE');
-require $api . '/ap-blog.php';
+function ap_actor_key_paths(string $key): array { return []; }
+function ap_db_session_owner_user_id(): int { return $GLOBALS['vaak_owner_id']; }
+function ap_local_actor_id(): string { return 'https://mkultra.monster/users/'.$GLOBALS['req_actor']; }
+ap_db()->exec("CREATE TABLE ap_users(id integer, actor_key text, actor_id text, disabled_at text);
+    INSERT INTO ap_users VALUES (1,'cmdr_nova','https://mkultra.monster/users/cmdr_nova',NULL);
+    CREATE TABLE ap_publish_delivery_queue(note_id text PRIMARY KEY, owner_user_id integer, payload_json text,
+        status text, priority integer, attempts integer, next_attempt_at text, created_at text, updated_at text)");
+reference_load($api.'/ap-action-queue.php', ['ap_action_queue_bind_owner']);
+require $api . '/ap-scheduled-blog.php';
 
 $failures = [];
 $check = static function (bool $ok, string $label) use (&$failures): void {
@@ -130,6 +144,10 @@ $res = ap_blog_save(1, 'cmdr_nova', ap_blog_input(['blog_title' => 'Later', 'blo
 $row = ap_blog_post_get('cmdr_nova', 'later', false);
 $check(!empty($res['ok']) && ($row['status'] ?? '') === 'scheduled', 'schedule stores a scheduled row');
 $check(strtotime((string) $row['scheduled_at']) === strtotime($when . ':00Z') + 3600, 'browser offset converts wall time to UTC');
+ap_db()->exec("INSERT INTO masto_media(owner_user_id,created_at,s3_key,public_url,media_type,mime)
+    VALUES (1,'now','original','https://example.test/cover','image','image/png');
+    UPDATE vaak_blog_posts SET cover_media_id=1 WHERE slug='later'");
+$check(ap_scheduled_blog_cover(['cover_media_id'=>1,'owner_user_id'=>2]) === null, 'foreign cover cannot be copied');
 $GLOBALS['req_actor'] = 'someone_else';
 $n = count($GLOBALS['calls']);
 $stats = ap_blog_publish_due(5, time() + 60);
@@ -138,6 +156,7 @@ $stats = ap_blog_publish_due(5, time() + 4 * 3600);
 [$kind, $p] = $last();
 $row = ap_blog_post_get('cmdr_nova', 'later', false);
 $check($stats['published'] === 1 && $kind === 'publish' && $p['actor'] === 'cmdr_nova' && ($row['status'] ?? '') === 'published', 'due post publishes as its owner');
+$check($p['media'] === [] && $p['scheduledCover']['local_id'] === 1 && (int) $row['cover_teaser_media_id'] === 2, 'cover copy linked on scheduled success');
 $check(($GLOBALS['req_actor'] ?? null) === 'someone_else', 'request actor restored after scheduled publish');
 $GLOBALS['fail_publish'] = true;
 ap_blog_save(1, 'cmdr_nova', ap_blog_input(['blog_title' => 'Fails', 'blog_url_slug' => 'fails', 'blog_when' => 'schedule', 'blog_schedule_at' => $when, 'blog_publish' => '1'] + $v2));
@@ -198,6 +217,11 @@ $check(ap_blog_draft_badge_count(40, 'writer') === 99, 'last exact badge count')
 $add(40, 'writer', 'hundred', 'draft');
 $add(40, 'writer', 'overflow', 'draft');
 $check(ap_blog_draft_badge_count(40, 'writer') === 100, '99+ does not need a full count');
+
+ap_db()->exec("UPDATE vaak_blog_posts SET scheduled_at='2000-01-01T00:00:00Z' WHERE slug='queued'");
+$check(ap_blog_claim_status(40, 'writer', 'queued', 'scheduled', 'publishing')
+    && ap_blog_post_get('writer', 'queued', false)['scheduled_at'] === null
+    && ap_blog_publish_due(5, time()+3600)['reclaimed'] === 0, 'manual publish takes over deadline even if interrupted');
 
 if ($failures) {
     fwrite(STDERR, "blog-service-smoke: FAIL\n - " . implode("\n - ", $failures) . "\n");

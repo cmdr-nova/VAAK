@@ -42,27 +42,35 @@ try {
     require_once __DIR__ . '/ap-r2.php';
     require_once __DIR__ . '/ap-inbox.php';
     require_once __DIR__ . '/ap-queue.php';
+    require_once __DIR__ . '/ap-action-queue.php';
+    require_once __DIR__ . '/ap-scheduled-posts.php';
 
-    $stats = ap_queue_worker_run($limit);
-    fwrite(STDOUT, sprintf(
-        "[%s] queue_publish claimed=%d published=%d failed=%d reclaimed=%d pruned=%d\n",
-        gmdate('c'),
-        $stats['claimed'],
-        $stats['published'],
-        $stats['failed'],
-        $stats['reclaimed'],
-        $stats['pruned'] ?? 0
-    ));
-    // Scheduled blog posts ride the same every-minute cron.
-    require_once __DIR__ . '/ap-blog.php';
-    $blogStats = ap_blog_publish_due($limit);
-    if ($blogStats['due'] > 0) {
+    $queueExit = 0;
+    try {
+        $stats = ap_queue_worker_run($limit);
         fwrite(STDOUT, sprintf(
-            "[%s] blog_publish due=%d published=%d failed=%d\n",
+            "[%s] queue_publish claimed=%d published=%d failed=%d reclaimed=%d pruned=%d lost=%d engine=%s\n",
+            gmdate('c'),
+            $stats['claimed'],
+            $stats['published'],
+            $stats['failed'],
+            $stats['reclaimed'],
+            $stats['pruned'], $stats['lost'], $stats['rust'] ? 'rust' : 'php'
+        ));
+    } catch (Throwable $e) {
+        $queueExit = 1;
+        fwrite(STDERR, "queue_publish failed: " . get_class($e) . "\n");
+    }
+    // Scheduled blog posts ride the same every-minute cron.
+    require_once __DIR__ . '/ap-scheduled-blog.php';
+    $blogStats = ap_blog_publish_due($limit);
+    if ($blogStats['due'] || $blogStats['reclaimed']) {
+        fwrite(STDOUT, sprintf(
+            "[%s] blog_publish due=%d published=%d failed=%d reclaimed=%d lost=%d engine=%s\n",
             gmdate('c'),
             $blogStats['due'],
             $blogStats['published'],
-            $blogStats['failed']
+            $blogStats['failed'], $blogStats['reclaimed'], $blogStats['lost'], $blogStats['rust'] ? 'rust' : 'php'
         ));
     }
 } catch (Throwable $e) {
@@ -74,4 +82,4 @@ try {
 
 flock($lockFh, LOCK_UN);
 fclose($lockFh);
-exit(0);
+exit($queueExit);

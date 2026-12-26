@@ -5,6 +5,16 @@ declare(strict_types=1);
 function ap_publish_delivery_enqueue(int $owner, string $noteId, array $payload): bool
 {
     if ($owner < 1 || $noteId === '') return false;
+    ap_publish_delivery_insert($owner, $noteId, $payload);
+    if (function_exists('ap_redis_queue_push')) {
+        ap_redis_queue_push('publish-delivery', $noteId);
+    }
+    return true;
+}
+
+/** Database write only. Scheduled posts must commit before signalling Redis. */
+function ap_publish_delivery_insert(int $owner, string $noteId, array $payload): bool
+{
     $now = gmdate('c');
     // Lower values run first: replies/mentions should reach their target
     // before bulk publication and backfill work.
@@ -13,11 +23,9 @@ function ap_publish_delivery_enqueue(int $owner, string $noteId, array $payload)
     $st = $db->prepare("INSERT INTO ap_publish_delivery_queue
         (owner_user_id,note_id,payload_json,status,priority,attempts,next_attempt_at,created_at,updated_at)
         VALUES (?,?,?,'pending',?,0,?,?,?) ON CONFLICT(note_id) DO NOTHING");
-    $st->execute([$owner, $noteId, json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $priority, $now, $now, $now]);
-    if (function_exists('ap_redis_queue_push')) {
-        ap_redis_queue_push('publish-delivery', $noteId);
-    }
-    return true;
+    $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    $st->execute([$owner, $noteId, $json, $priority, $now, $now, $now]);
+    return $st->rowCount() === 1;
 }
 
 function ap_publish_delivery_wake_async(): void

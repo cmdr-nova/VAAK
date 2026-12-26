@@ -227,6 +227,15 @@ function ap_queue_recompute_schedule(): void
     }
 }
 
+/** The general normalizer maps unsupported values, including direct, to public. */
+function ap_queue_visibility(mixed $value): ?string
+{
+    if (!is_string($value)) return null;
+    $raw = strtolower(trim($value));
+    $normalized = ap_normalize_visibility($raw);
+    return $normalized === 'public' && $raw !== 'public' ? null : $normalized;
+}
+
 /**
  * @param list<int> $mediaIds
  * @return array{ok:bool,error?:string,item?:array,scheduled_at?:string}
@@ -243,9 +252,8 @@ function ap_queue_enqueue(
 ): array {
     $content = trim($content);
     $spoilerText = mb_substr(trim($spoilerText), 0, 500);
-    $visibility = function_exists('ap_normalize_visibility')
-        ? ap_normalize_visibility($visibility)
-        : 'public';
+    $visibility = ap_queue_visibility($visibility);
+    if ($visibility === null) return ['ok'=>false, 'error'=>'Unsupported scheduled post visibility'];
     $mediaIds = array_values(array_filter(array_map('intval', $mediaIds), static fn($i) => $i > 0));
     if ($content === '' && !$mediaIds && $quoteObject === '') {
         return ['ok' => false, 'error' => 'Post text or media required'];
@@ -387,22 +395,6 @@ function ap_queue_list_published(int $limit = 20, int $maxAgeHours = 72, ?int $o
     return $st->fetchAll();
 }
 
-/** Delete published/cancelled queue rows older than N hours (keeps the table small). */
-function ap_queue_prune_history(int $maxAgeHours = 72): int
-{
-    $maxAgeHours = max(1, min(720, $maxAgeHours));
-    $cutoff = (new DateTimeImmutable('now', new DateTimeZone('UTC')))
-        ->modify('-' . $maxAgeHours . ' hours')
-        ->format('c');
-    $st = ap_db()->prepare(
-        "DELETE FROM ap_post_queue
-         WHERE state IN ('published', 'cancelled')
-           AND COALESCE(published_at, updated_at, created_at) < ?"
-    );
-    $st->execute([$cutoff]);
-    return $st->rowCount();
-}
-
 /**
  * @return array{ok:bool,error?:string}
  */
@@ -419,9 +411,14 @@ function ap_queue_cancel(int $id, ?int $ownerUserId = null): array
     if (!is_array($mediaIds)) {
         $mediaIds = [];
     }
-    ap_db()->prepare(
-        "UPDATE ap_post_queue SET state = 'cancelled', updated_at = ?, scheduled_at = NULL WHERE id = ?"
-    )->execute([ap_db_now(), $id]);
+    $cancel = ap_db()->prepare(
+        "UPDATE ap_post_queue SET state = 'cancelled', updated_at = ?, scheduled_at = NULL
+         WHERE id = ? AND owner_user_id = ? AND state IN ('pending','failed')"
+    );
+    $cancel->execute([ap_db_now(), $id, $item['owner_user_id']]);
+    if ($cancel->rowCount() !== 1) {
+        return ['ok' => false, 'error' => 'Queue item changed before cancellation'];
+    }
     ap_queue_scrub_media_ids($mediaIds);
     ap_queue_recompute_schedule();
     return ['ok' => true];
@@ -542,9 +539,12 @@ function ap_queue_retry(int $id): array
     if (!$item || (string) $item['state'] !== 'failed') {
         return ['ok' => false, 'error' => 'Only failed items can be retried'];
     }
-    ap_db()->prepare(
-        "UPDATE ap_post_queue SET state = 'pending', last_error = NULL, claimed_at = NULL, updated_at = ? WHERE id = ?"
-    )->execute([ap_db_now(), $id]);
+    $retry = ap_db()->prepare(
+        "UPDATE ap_post_queue SET state = 'pending', last_error = NULL, claimed_at = NULL, updated_at = ?
+         WHERE id = ? AND owner_user_id = ? AND state = 'failed'"
+    );
+    $retry->execute([ap_db_now(), $id, $item['owner_user_id']]);
+    if ($retry->rowCount() !== 1) return ['ok' => false, 'error' => 'Queue item changed before retry'];
     ap_queue_recompute_schedule();
     return ['ok' => true];
 }
@@ -572,13 +572,15 @@ function ap_queue_update_content(int $id, string $content, string $spoilerText =
         return ['ok' => false, 'error' => 'Post text max 2000 chars'];
     }
     $sens = $sensitive !== null ? $sensitive : ($spoilerText !== '' || !empty($item['sensitive']));
-    ap_db()->prepare(
+    $edit = ap_db()->prepare(
         "UPDATE ap_post_queue
          SET content = ?, spoiler_text = ?, sensitive = ?, updated_at = ?,
              state = CASE WHEN state = 'failed' THEN 'pending' ELSE state END,
              last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END
-         WHERE id = ?"
-    )->execute([$content, $spoilerText, $sens ? 1 : 0, ap_db_now(), $id]);
+         WHERE id = ? AND owner_user_id = ? AND state IN ('pending','failed')"
+    );
+    $edit->execute([$content, $spoilerText, $sens ? 1 : 0, ap_db_now(), $id, $item['owner_user_id']]);
+    if ($edit->rowCount() !== 1) return ['ok' => false, 'error' => 'Queue item changed before edit'];
     ap_queue_recompute_schedule();
     return ['ok' => true];
 }
@@ -596,170 +598,4 @@ function ap_queue_format_local(?string $utcIso, ?array $settings = null): string
     } catch (Throwable $e) {
         return $utcIso;
     }
-}
-
-/**
- * Publish one claimed queue row. Returns publish result.
- *
- * @param array<string,mixed> $row
- * @return array{ok:bool,error?:string,note_id?:string}
- */
-function ap_queue_publish_row(array $row): array
-{
-    if (!defined('AP_INBOX_LIB_ONLY')) {
-        define('AP_INBOX_LIB_ONLY', true);
-    }
-    require_once __DIR__ . '/ap-inbox.php';
-    require_once __DIR__ . '/ap-r2.php';
-
-    $mediaIds = json_decode((string) ($row['media_ids_json'] ?? '[]'), true);
-    if (!is_array($mediaIds)) {
-        $mediaIds = [];
-    }
-    $mediaIds = array_values(array_filter(array_map('intval', $mediaIds), static fn($i) => $i > 0));
-
-    $prevActor = function_exists('ap_request_actor_get') ? ap_request_actor_get() : null;
-    $actorKey = null;
-    $ownerActor = rtrim((string) ($row['owner_actor_id'] ?? ''), '/');
-    if ($ownerActor !== '' && preg_match('#^https://mkultra\.monster/users/([A-Za-z0-9_]+)$#', $ownerActor, $om)) {
-        $actorKey = strtolower($om[1]);
-    }
-    if ($actorKey === null || $actorKey === '') {
-        // Fall back to basename of owner_actor_id / local actor
-        $fallback = $ownerActor !== '' ? $ownerActor : ap_queue_owner_actor_id();
-        if (preg_match('#/users/([A-Za-z0-9_]+)$#', $fallback, $fm)) {
-            $actorKey = strtolower($fm[1]);
-        }
-    }
-    if ($actorKey !== null && $actorKey !== '' && function_exists('ap_request_actor_set')) {
-        ap_request_actor_set($actorKey);
-    }
-
-    try {
-        $result = ap_publish_status_text(
-            (string) ($row['content'] ?? ''),
-            !empty($row['in_reply_to']) ? (string) $row['in_reply_to'] : null,
-            !empty($row['to_actor']) ? (string) $row['to_actor'] : null,
-            $mediaIds,
-            (string) ($row['spoiler_text'] ?? ''),
-            !empty($row['sensitive']),
-            !empty($row['quote_object']) ? (string) $row['quote_object'] : null,
-            null,
-            (string) ($row['visibility'] ?? 'public')
-        );
-    } finally {
-        if (function_exists('ap_request_actor_set')) {
-            if (is_array($prevActor) && !empty($prevActor['key'])) {
-                ap_request_actor_set((string) $prevActor['key']);
-            } else {
-                ap_request_actor_set(null);
-            }
-        }
-    }
-
-    $id = (int) ($row['id'] ?? 0);
-    $now = ap_db_now();
-    if (!empty($result['ok'])) {
-        ap_db()->prepare(
-            "UPDATE ap_post_queue
-             SET state = 'published', published_note_id = ?, published_at = ?, updated_at = ?,
-                 claimed_at = NULL, last_error = NULL
-             WHERE id = ?"
-        )->execute([(string) ($result['note_id'] ?? ''), $now, $now, $id]);
-        return ['ok' => true, 'note_id' => (string) ($result['note_id'] ?? '')];
-    }
-
-    $err = (string) ($result['error'] ?? 'Publish failed');
-    $attempts = (int) ($row['attempts'] ?? 0);
-    $state = $attempts >= 5 ? 'failed' : 'pending';
-    ap_db()->prepare(
-        "UPDATE ap_post_queue
-         SET state = ?, last_error = ?, claimed_at = NULL, updated_at = ?
-         WHERE id = ?"
-    )->execute([$state, mb_substr($err, 0, 500), $now, $id]);
-    if ($state === 'pending') {
-        // Push schedule slightly forward so we don't tight-loop
-        try {
-            $when = (new DateTimeImmutable('now', new DateTimeZone('UTC')))
-                ->modify('+' . min(30, 2 ** min(4, $attempts)) . ' minutes')
-                ->format('c');
-            ap_db()->prepare('UPDATE ap_post_queue SET scheduled_at = ? WHERE id = ? AND state = ?')
-                ->execute([$when, $id, 'pending']);
-        } catch (Throwable $e) {
-            // ignore
-        }
-    }
-    return ['ok' => false, 'error' => $err];
-}
-
-/**
- * Claim and publish due pending items. Returns counts.
- *
- * @return array{claimed:int,published:int,failed:int,reclaimed:int,pruned:int}
- */
-function ap_queue_worker_run(int $limit = 5): array
-{
-    $out = ['claimed' => 0, 'published' => 0, 'failed' => 0, 'reclaimed' => 0, 'pruned' => 0];
-    $settings = ap_queue_settings_get();
-
-    // Always prune old history (even if queue publishing is disabled)
-    try {
-        $out['pruned'] = ap_queue_prune_history(72);
-    } catch (Throwable $e) {
-        $out['pruned'] = 0;
-    }
-
-    if (!$settings['enabled']) {
-        return $out;
-    }
-
-    $now = ap_db_now();
-    // Reclaim stale publishing
-    $stale = ap_db()->prepare(
-        "UPDATE ap_post_queue
-         SET state = 'pending', claimed_at = NULL, updated_at = ?
-         WHERE state = 'publishing'
-           AND claimed_at IS NOT NULL
-           AND claimed_at < ?"
-    );
-    $cutoff = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->modify('-10 minutes')->format('c');
-    $stale->execute([$now, $cutoff]);
-    $out['reclaimed'] = $stale->rowCount();
-
-    $limit = max(1, min(20, $limit));
-    $due = ap_db()->prepare(
-        "SELECT * FROM ap_post_queue
-         WHERE state = 'pending'
-           AND scheduled_at IS NOT NULL
-           AND scheduled_at <= ?
-         ORDER BY scheduled_at ASC, position ASC, id ASC
-         LIMIT ?"
-    );
-    $due->execute([$now, $limit]);
-    $rows = $due->fetchAll();
-
-    foreach ($rows as $row) {
-        $id = (int) $row['id'];
-        $claim = ap_db()->prepare(
-            "UPDATE ap_post_queue
-             SET state = 'publishing', claimed_at = ?, attempts = attempts + 1, updated_at = ?
-             WHERE id = ? AND state = 'pending'"
-        );
-        $claim->execute([$now, $now, $id]);
-        if ($claim->rowCount() !== 1) {
-            continue;
-        }
-        $out['claimed']++;
-        $fresh = ap_queue_get($id);
-        if (!$fresh) {
-            continue;
-        }
-        $res = ap_queue_publish_row($fresh);
-        if (!empty($res['ok'])) {
-            $out['published']++;
-        } else {
-            $out['failed']++;
-        }
-    }
-    return $out;
 }

@@ -7,6 +7,34 @@ if (PHP_SAPI !== 'cli') {
     exit(1);
 }
 
+// Claude: cron only. No worker on web cache misses. PHP owns the single
+// Redis publish so a failed or incomplete native result cannot replace a map.
+function ap_bsky_followed_handle_map_native(PDO $db, int $owner): ?array
+{
+    if ($owner < 1 || $db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
+        || !str_starts_with((string) getenv('AP_DB_DSN'), 'pgsql:')
+        || getenv('VAAK_RUST_BSKY_FOLLOWED_CACHE') === '0') return null;
+    $identity = $db->query("SELECT pg_backend_pid(), to_regclass('bsky_graph_sync')::oid,
+        to_regclass('bsky_actor_profiles')::oid")->fetch(PDO::FETCH_NUM);
+    if (empty($identity[1]) || empty($identity[2])) return null;
+    require_once __DIR__ . '/ap-rust-worker-bridge.php';
+    $result = ap_rust_worker_exchange('bsky-followed-cache', [
+        '--backend', (string) $identity[0], '--table', (string) $identity[1],
+        '--profiles', (string) $identity[2], '--owner', (string) $owner,
+    ], static fn () => throw new RuntimeException('Unexpected follow cache operation'));
+    if ($result === null) return null;
+    $map = $result['map'] ?? null;
+    if (($result['owner'] ?? null) !== $owner || !is_array($map) || ($result['count'] ?? null) !== count($map)) {
+        throw new RuntimeException('Invalid follow cache result');
+    }
+    foreach ($map as $handle => $did) {
+        if ($handle === '' || !is_string($did) || !str_starts_with($did, 'did:')) {
+            throw new RuntimeException('Invalid follow cache entry');
+        }
+    }
+    return $map;
+}
+
 /**
  * Rebuild the cache-only handle → DID map used by relationship checks.
  * This intentionally reads only durable graph/profile caches; it never calls
@@ -14,126 +42,137 @@ if (PHP_SAPI !== 'cli') {
  */
 function ap_bsky_followed_handle_map_warm(int $ownerUserId): int
 {
-    if ($ownerUserId < 1 || !function_exists('ap_bsky_graph_sync_list')) {
-        return 0;
+    if ($ownerUserId < 1) return 0;
+    $map = ap_bsky_followed_handle_map_native(ap_db(), $ownerUserId);
+    if ($map === null) {
+        if (!function_exists('ap_bsky_followed_handle_map')) require_once __DIR__ . '/ap-bsky.php';
+        $map = ap_bsky_followed_handle_map($ownerUserId);
     }
-    $map = [];
-    foreach (ap_bsky_graph_sync_list($ownerUserId, 'follow') as $row) {
-        $did = trim((string) ($row['target_did'] ?? ''));
-        if (!str_starts_with($did, 'did:') || !function_exists('ap_bsky_actor_profile_cache_get')) {
-            continue;
-        }
-        $cached = ap_bsky_actor_profile_cache_get($did, $ownerUserId);
-        $handle = strtolower(trim((string) (($cached['profile']['handle'] ?? '') ?: '')));
-        if ($handle !== '' && !str_starts_with($handle, 'did:')) {
-            $map[$handle] = $did;
-        }
-    }
+    if ($map === null) return 0;
     if (function_exists('ap_redis_json_set')) {
         ap_redis_json_set('vaak:bsky:followed-handles:' . $ownerUserId, $map, 300);
     }
     return count($map);
 }
 
-function ap_bsky_posts_prune(string $cutoffIso, bool $dryRun = false): array
+// Apply budgets only. A dry run still gives the full pre-cleanup counts.
+function ap_bsky_prune_budget(): array
+{
+    $batch = (int) getenv('VAAK_BSKY_PRUNE_BATCH_SIZE');
+    $passes = (int) getenv('VAAK_BSKY_PRUNE_MAX_BATCHES');
+    return [$batch > 0 ? min($batch, 2000) : 500, $passes > 0 ? min($passes, 50) : 20];
+}
+
+// Claude: scheduled retention only. Validate every relation before any native
+// deletion. A failure after acknowledgement must reach the maintenance log,
+// never a PHP retry that could commit a partial pass.
+function ap_bsky_posts_prune_native(PDO $db, string $cutoffIso, bool $dryRun, ?array &$progress = null): ?array
+{
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
+        || !str_starts_with((string) getenv('AP_DB_DSN'), 'pgsql:')
+        || getenv('VAAK_RUST_BSKY_CACHE_PRUNE') === '0') return null;
+    require_once __DIR__ . '/ap-rust-worker-bridge.php';
+    $identity = $db->query("SELECT pg_backend_pid(), 'bsky_posts'::regclass::oid,
+        concat_ws(',', 'bsky_post_links'::regclass::oid, 'bsky_crossposts'::regclass::oid,
+            'bsky_post_observations'::regclass::oid, 'bsky_post_gone'::regclass::oid,
+            'bsky_post_gone_checks'::regclass::oid),
+        (SELECT relpersistence FROM pg_class WHERE oid='bsky_posts'::regclass)")->fetch(PDO::FETCH_NUM);
+    // A private posts table would fail the bridge's first identity check and
+    // fall back before acknowledgement. Never infer orphans from that table.
+    if (($identity[3] ?? 't') === 't') {
+        throw new RuntimeException('Private Bluesky post table cannot drive scheduled retention');
+    }
+    [$batch, $passes] = ap_bsky_prune_budget();
+    $args = ['--batch', (string) $batch, '--passes', (string) $passes, '--backend', (string) $identity[0], '--table', (string) $identity[1],
+        '--sources', (string) $identity[2], '--cutoff', $cutoffIso,
+        '--sweep', gmdate('c', time() - AP_BSKY_GONE_SWEEP_WINDOW - 86400)];
+    if (!$dryRun) $args[] = '--apply';
+    $result = ap_rust_worker_exchange('bsky-cache-prune', $args,
+        static fn () => throw new RuntimeException('Unexpected Bluesky cache operation'));
+    if ($result === null) return null;
+    $counts = [];
+    foreach (['posts', 'links', 'observations', 'gone'] as $field) {
+        if (!is_int($result[$field] ?? null) || $result[$field] < 0) {
+            throw new RuntimeException('Invalid Bluesky retention count');
+        }
+        $counts[$field] = $result[$field];
+    }
+    if (!is_int($result['rounds'] ?? null) || $result['rounds'] < 1 || $result['rounds'] > $passes
+        || !is_bool($result['limited'] ?? null) || !is_int($result['checks'] ?? null) || $result['checks'] < 0) {
+        throw new RuntimeException('Invalid Bluesky retention progress');
+    }
+    $progress = ['rounds'=>$result['rounds'], 'limited'=>$result['limited'], 'checks'=>$result['checks']];
+    return $counts;
+}
+
+function ap_bsky_posts_prune(string $cutoffIso, bool $dryRun = false, ?array &$progress = null): array
 {
     ap_bsky_posts_migrate();
     ap_bsky_post_links_migrate();
-    $posts = 0;
-    $links = 0;
-    try {
-        $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_posts WHERE seen_at < ?');
-        $st->execute([$cutoffIso]);
-        $posts = (int) $st->fetchColumn();
-        if ($posts > 0 && !$dryRun) {
-            $del = ap_db()->prepare('DELETE FROM bsky_posts WHERE seen_at < ?');
-            $del->execute([$cutoffIso]);
-            $posts = $del->rowCount();
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] posts_prune: ' . $e->getMessage());
-        $posts = 0;
-    }
-    // Orphan link rows: not in posts and not a local crosspost map.
-    try {
-        $sql = 'SELECT COUNT(*) FROM bsky_post_links l
-                WHERE NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = l.bsky_uri)
-                  AND NOT EXISTS (SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri = l.bsky_uri)
-                  AND l.seen_at < ?';
-        $st = ap_db()->prepare($sql);
-        $st->execute([$cutoffIso]);
-        $links = (int) $st->fetchColumn();
-        if ($links > 0 && !$dryRun) {
-            $del = ap_db()->prepare(
-                'DELETE FROM bsky_post_links
-                 WHERE bsky_uri IN (
-                   SELECT l.bsky_uri FROM bsky_post_links l
-                   WHERE NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = l.bsky_uri)
-                     AND NOT EXISTS (SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri = l.bsky_uri)
-                     AND l.seen_at < ?
-                 )'
-            );
-            // Fallback simpler delete for SQLite
-            try {
-                $del->execute([$cutoffIso]);
-                $links = $del->rowCount();
-            } catch (Throwable $e) {
-                $del2 = ap_db()->prepare(
-                    'DELETE FROM bsky_post_links WHERE seen_at < ?
-                     AND bsky_uri NOT IN (SELECT bsky_uri FROM bsky_posts)
-                     AND bsky_uri NOT IN (SELECT bsky_uri FROM bsky_crossposts WHERE bsky_uri IS NOT NULL)'
-                );
-                $del2->execute([$cutoffIso]);
-                $links = $del2->rowCount();
+    $native = ap_bsky_posts_prune_native(ap_db(), $cutoffIso, $dryRun, $progress);
+    return $native ?? ap_bsky_posts_prune_php($cutoffIso, $dryRun, $progress);
+}
+
+// Claude: keep fallback bounded even with an older binary or a disabled bridge.
+// Never commit a caller's transaction. In that case allow just one batch.
+function ap_bsky_posts_prune_php(string $cutoffIso, bool $dryRun, ?array &$progress = null): array
+{
+    ap_bsky_post_observations_migrate();
+    ap_bsky_post_gone_migrate();
+    $db = ap_db();
+    $pg = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+    $own = !$dryRun && !$db->inTransaction();
+    [$batch, $passes] = ap_bsky_prune_budget();
+    if (!$own) $passes = 1;
+    $sweep = gmdate('c', time() - AP_BSKY_GONE_SWEEP_WINDOW - 86400);
+    $orphan = 'NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri=x.bsky_uri)';
+    $targets = [
+        'posts' => ['bsky_posts', 'x.seen_at < ?'],
+        'links' => ['bsky_post_links', "x.seen_at < ? AND $orphan
+            AND NOT EXISTS (SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri=x.bsky_uri)"],
+        'observations' => ['bsky_post_observations', "x.last_seen_at < ? AND $orphan"],
+        'gone' => ['bsky_post_gone', 'x.deleted_at < ?'],
+        'checks' => ['bsky_post_gone_checks', "x.checked_at < ? OR $orphan"],
+    ];
+    $totals = array_fill_keys(array_keys($targets), 0);
+    $full = array_fill_keys(array_keys($targets), true);
+    $started = hrtime(true);
+    $rounds = 0;
+    do {
+        if ($rounds) usleep(25000);
+        if ($own) $db->beginTransaction();
+        try {
+            if ($own && $pg) $db->exec("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='10s'");
+            $counts = array_fill_keys(array_keys($targets), 0);
+            foreach ($targets as $name => [$table, $where]) {
+                if ($dryRun && $name === 'checks') continue;
+                if (!$full[$name] && !($counts['posts'] && in_array($name, ['links','observations','checks'], true))) continue;
+                $sql = "SELECT COUNT(*) FROM $table x WHERE $where";
+                if (!$dryRun) {
+                    $keys = $name === 'observations' ? 'bsky_uri,owner_user_id' : 'bsky_uri';
+                    $lock = $pg ? ' FOR UPDATE OF x SKIP LOCKED' : '';
+                    $sql = "DELETE FROM $table WHERE ($keys) IN
+                        (SELECT $keys FROM $table x WHERE $where LIMIT $batch$lock)";
+                }
+                $st = $db->prepare($sql);
+                $st->execute([$name === 'checks' ? $sweep : $cutoffIso]);
+                $counts[$name] = $dryRun ? (int) $st->fetchColumn() : $st->rowCount();
             }
+            if ($own) $db->commit();
+        } catch (Throwable $e) {
+            if ($own && $db->inTransaction()) $db->rollBack();
+            throw $e;
         }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post_links orphan prune: ' . $e->getMessage());
-        $links = 0;
-    }
-    // Orphan observation rows: every reader joins them to bsky_posts, so a row
-    // whose post is gone does nothing. Nothing else removed them, and they had
-    // grown to about 3x the post cache.
-    $observations = 0;
-    try {
-        ap_bsky_post_observations_migrate();
-        $orphanWhere = 'o.last_seen_at < ? AND NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = o.bsky_uri)';
-        if ($dryRun) {
-            $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_post_observations o WHERE ' . $orphanWhere);
-            $st->execute([$cutoffIso]);
-            $observations = (int) $st->fetchColumn();
-        } else {
-            $del = ap_db()->prepare('DELETE FROM bsky_post_observations AS o WHERE ' . $orphanWhere);
-            $del->execute([$cutoffIso]);
-            $observations = $del->rowCount();
+        $rounds++;
+        foreach ($counts as $name => $count) {
+            $totals[$name] += $count;
+            $full[$name] = !$dryRun && $count === $batch;
         }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post_observations orphan prune: ' . $e->getMessage());
-        $observations = 0;
-    }
-    // Remembered deletes and sweep stamps age out with the post cache.
-    $gone = 0;
-    try {
-        ap_bsky_post_gone_migrate();
-        if ($dryRun) {
-            $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_post_gone WHERE deleted_at < ?');
-            $st->execute([$cutoffIso]);
-            $gone = (int) $st->fetchColumn();
-        } else {
-            $del = ap_db()->prepare('DELETE FROM bsky_post_gone WHERE deleted_at < ?');
-            $del->execute([$cutoffIso]);
-            $gone = $del->rowCount();
-            ap_db()->prepare(
-                'DELETE FROM bsky_post_gone_checks AS c
-                 WHERE c.checked_at < ?
-                    OR NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = c.bsky_uri)'
-            )->execute([gmdate('c', time() - AP_BSKY_GONE_SWEEP_WINDOW - 86400)]);
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post gone prune: ' . $e->getMessage());
-        $gone = 0;
-    }
-    return ['posts' => $posts, 'links' => $links, 'observations' => $observations, 'gone' => $gone];
+        $limited = in_array(true, $full, true);
+    } while ($limited && $rounds < $passes && hrtime(true) - $started < 8000000000);
+    $progress = ['rounds'=>$rounds, 'limited'=>$limited, 'checks'=>$totals['checks']];
+    unset($totals['checks']);
+    return $totals;
 }
 
 // Claude: never rewind event_index_id for historical repair. Only Rust owns

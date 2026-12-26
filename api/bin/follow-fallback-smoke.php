@@ -2,6 +2,8 @@
 declare(strict_types=1);
 require_once dirname(__DIR__) . '/ap-follow-state.php';
 
+if (function_exists('ap_follow_fallback_execute')) throw new RuntimeException('Timer leaked into shared follow state');
+require_once dirname(__DIR__) . '/ap-follow-fallback-worker.php';
 $n = 0;
 function check(bool $ok, string $why): void
 {
@@ -70,7 +72,7 @@ check(ap_follow_fallback_due(100, 999, 900) === false && ap_follow_fallback_due(
 check(ap_follow_fallback_backoff_seconds(1, 429) === 900 && ap_follow_fallback_backoff_seconds(8, 429) === 21600 && ap_follow_fallback_backoff_seconds(1, 404) === 21600, '429 backs off and other errors wait longer');
 
 $now = 1700000000;
-$plan = ap_follow_fallback_plan($default, [
+$accounts = [
     ['actor_id' => 'https://misskey.io/users/a', 'host' => 'misskey.io', 'follow_state' => 'unknown', 'state_at' => 0, 'backoff_until' => 0],
     ['actor_id' => 'https://misskey.io/users/no', 'host' => 'misskey.io', 'follow_state' => 'rejected', 'state_at' => 0, 'backoff_until' => 0],
     ['actor_id' => 'https://pending.example/users/old', 'host' => 'pending.example', 'follow_state' => 'pending', 'state_at' => $now - 30000, 'backoff_until' => 0],
@@ -78,7 +80,24 @@ $plan = ap_follow_fallback_plan($default, [
     ['actor_id' => 'https://quiet.example/users/b', 'host' => 'quiet.example', 'follow_state' => 'accepted', 'state_at' => 0, 'backoff_until' => 0],
     ['actor_id' => 'https://fresh.example/users/c', 'host' => 'fresh.example', 'follow_state' => 'accepted', 'state_at' => 0, 'backoff_until' => 0],
     ['actor_id' => 'https://never.example/users/z', 'host' => 'never.example', 'follow_state' => 'accepted', 'state_at' => 0, 'backoff_until' => 0],
-], ['quiet.example' => $now - 90000, 'fresh.example' => $now - 60], $now);
+];
+$seenTimes = ['quiet.example' => $now - 90000, 'fresh.example' => $now - 60];
+$plan = ap_follow_fallback_plan($default, $accounts, $seenTimes, $now);
+$native = (bool) getenv('VAAK_WORKER_BIN');
+putenv('VAAK_RUST_FOLLOW_FALLBACK='.($native ? '1' : '0'));
+$selected = ap_follow_fallback_pick($default, $accounts, $seenTimes, $now);
+check($selected['engine'] === ($native ? 'rust' : 'php') && $selected['actors'] === $plan, 'planner parity');
+check(ap_follow_fallback_pick($default, [], [], $now)['engine']==='idle', 'empty pass avoids worker');
+$large = [];
+for ($i=3249; $i>=0; $i--) {
+    $large[] = ['actor_id'=>sprintf('https://misskey.io/users/%04d', $i % 3200),
+        'backoff_until'=>$i % 3200 === 0 ? $now + 1 : $now] + $accounts[0];
+}
+$max = ['max_accounts'=>20] + $default;
+$expected = ap_follow_fallback_plan($max, $large, [], $now);
+check(count($expected) === 20 && $expected[0] === 'https://misskey.io/users/0001'
+    && ap_follow_fallback_pick($max, $large, [], $now)['actors'] === $expected, 'maximum candidate window, deduplication, backoff boundary and cap');
+unset($large);
 check($plan === [
     'https://misskey.io/users/a',
     'https://pending.example/users/old',
@@ -90,24 +109,35 @@ $picked = ap_follow_fallback_select_new([
 ], ['https://misskey.io/notes/old'], 5, true);
 check($picked === ['ids' => ['https://misskey.io/notes/1', 'https://misskey.io/notes/2'], 'stopped' => true], 'outbox walk stops at an already seen id');
 
-$db = new PDO('sqlite::memory:');
+class FollowFixtureDb extends PDO {
+    public int $reads = 0;
+    public function prepare(string $query, array $options = []): PDOStatement|false {
+        if (str_starts_with($query, 'SELECT actor_id,next_attempt_at')) $this->reads++;
+        return parent::prepare($query, $options);
+    }
+}
+$dsn = getenv('FOLLOW_FALLBACK_TEST_DSN') ?: 'sqlite::memory:';
+$pg = $dsn !== 'sqlite::memory:';
+if ($pg && (!$native || !str_starts_with($dsn, 'pgsql:'))) throw new RuntimeException('Expected fixture DSN and compiled worker');
+$db = new FollowFixtureDb($dsn, getenv('PGUSER') ?: null, getenv('PGPASSWORD') ?: null);
+if ($pg) $db->exec('SET search_path TO pg_temp');
 $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-$db->exec('CREATE TABLE following (
+$db->exec('CREATE TEMP TABLE following (
     owner_actor_id TEXT NOT NULL, actor_id TEXT NOT NULL, followed_at TEXT NOT NULL, host TEXT,
     follow_state TEXT NOT NULL DEFAULT \'unknown\', follow_activity_id TEXT, state_at TEXT,
     PRIMARY KEY (owner_actor_id, actor_id))');
 $db->exec('CREATE INDEX idx_following_host_state ON following (host, follow_state)');
 $db->exec('CREATE INDEX idx_following_state_at ON following (follow_state, state_at)');
 $db->exec('CREATE INDEX idx_following_follow_activity ON following (follow_activity_id)');
-$db->exec('CREATE TABLE ap_inbox_host_seen (host TEXT PRIMARY KEY, last_seen_at TEXT NOT NULL, last_type TEXT)');
-$db->exec('CREATE TABLE ap_follow_fallback_state (
+$db->exec('CREATE TEMP TABLE ap_inbox_host_seen (host TEXT PRIMARY KEY, last_seen_at TEXT NOT NULL, last_type TEXT)');
+$db->exec('CREATE TEMP TABLE ap_follow_fallback_state (
     actor_id TEXT PRIMARY KEY, host TEXT NOT NULL, outbox_url TEXT, featured_url TEXT, etag TEXT, last_modified TEXT,
     featured_etag TEXT, featured_last_modified TEXT, next_attempt_at TEXT, fail_count INTEGER NOT NULL DEFAULT 0,
     last_status INTEGER, updated_at TEXT NOT NULL)');
-$db->exec('CREATE TABLE events (id INTEGER PRIMARY KEY, type TEXT, object_id TEXT)');
+$db->exec('CREATE TEMP TABLE events (id INTEGER PRIMARY KEY, type TEXT, object_id TEXT)');
 $db->exec('CREATE INDEX idx_events_object_id ON events(object_id)');
-$db->exec("CREATE TABLE bsky_posts (id INTEGER PRIMARY KEY, text TEXT)");
-$db->exec("INSERT INTO bsky_posts (text) VALUES ('do not scan')");
+$db->exec("CREATE TEMP TABLE bsky_posts (id INTEGER PRIMARY KEY, text TEXT)");
+$db->exec("INSERT INTO bsky_posts (id,text) VALUES (1,'do not scan')");
 
 check(ap_following_state_write($db, $local, 'https://misskey.io/users/a', 'misskey.io', gmdate('c', $now - 100), 'pending', $local . '/follows/abc'), 'pending follow is stored');
 check(ap_following_state_write($db, $local, 'https://misskey.io/users/a', 'misskey.io', gmdate('c', $now), 'accepted', null), 'accept updates the same row');
@@ -126,7 +156,7 @@ ap_inbox_host_seen_touch($db, 'quiet.example', 'Announce', $now, 300);
 $seen = $db->query("SELECT last_type FROM ap_inbox_host_seen WHERE host = 'quiet.example'")->fetch(PDO::FETCH_ASSOC);
 check($seen['last_type'] === 'Announce', 'host seen updates after the throttle window');
 
-$db->exec("INSERT INTO events (type, object_id) VALUES ('Create', 'https://misskey.io/notes/old')");
+$db->exec("INSERT INTO events (id,type, object_id) VALUES (1,'Create', 'https://misskey.io/notes/old')");
 check(ap_follow_object_known($db, 'https://misskey.io/notes/old/') === true, 'known objects use the events id index');
 check(ap_follow_object_known($db, 'https://misskey.io/notes/new') === false, 'unknown objects are not treated as seen');
 check($db->query('SELECT COUNT(*) FROM bsky_posts')->fetchColumn() === 1, 'fallback lookups do not read bsky_posts');
@@ -172,6 +202,7 @@ $result = ap_follow_fallback_execute($db, [], $now, $fetch, static function (arr
 }, static function (string $id) use ($db): bool {
     return ap_follow_object_known($db, $id);
 });
+check($result['engine'] === ($native ? 'rust' : 'php'), 'full pass used requested engine');
 check($result['accounts'] === 3 && $result['requests'] === 3 && $result['imported'] === 2 && $result['not_modified'] === 1 && $result['errors'] === 1, 'one pass fetches only the planned accounts');
 check($ingested === ['https://misskey.io/notes/1', 'https://misskey.io/notes/2'], 'new notes go through ingest and the seen id stops the page');
 check($calls[0][1] === null && $calls[1][1] === '"same"', 'repeat fetches send the stored validator');
@@ -187,6 +218,29 @@ $quietCalls = array_values(array_filter($calls, static fn(array $call): bool => 
 check($second['accounts'] === 2 && count($quietCalls) === 1, 'backoff skips the host that returned 429');
 $off = ap_follow_fallback_execute($db, ['VAAK_FOLLOW_FALLBACK' => '0'], $now, $fetch, static fn(array $activity): bool => false, static fn(string $id): bool => false);
 check($off['disabled'] === true && $off['requests'] === 0, 'kill switch performs no fetches');
+
+// A second job records backoff after planning but before the next actor.
+$raceCalls = [];
+$race = ap_follow_fallback_execute($db, [], $now + 60,
+    static function (string $url) use ($db, $now, &$raceCalls): array {
+        $raceCalls[] = $url;
+        $db->prepare("UPDATE ap_follow_fallback_state SET next_attempt_at=? WHERE actor_id=?")
+            ->execute([gmdate('c', $now + 600), 'https://pending.example/users/old']);
+        return ['status'=>304, 'requests'=>1];
+    }, static fn(array $activity): bool => false, static fn(string $id): bool => false);
+check($race['accounts'] === 1 && count($raceCalls) === 1 && str_contains($raceCalls[0], 'misskey.io'),
+    'concurrent backoff prevents the next fetch');
+$keys = array_map(static fn(int $i): string => "https://test.example/$i", range(1,3249));
+$keys[] = 'https://quiet.example/users/b';
+$db->reads = 0;
+$times = ap_follow_fallback_times($db, $keys, false);
+check($db->reads === 9 && $times === ['https://quiet.example/users/b'=>strtotime($quiet['next_attempt_at'])],
+    'nine indexed backoff batches for the maximum window');
+putenv('VAAK_RUST_FOLLOW_FALLBACK=0');
+check(ap_follow_fallback_pick($default, $accounts, $seenTimes, $now) === ['actors'=>$plan,'engine'=>'php'], 'PHP pin');
+putenv('VAAK_RUST_FOLLOW_FALLBACK=1');
+putenv('VAAK_WORKER_BIN=/missing/worker');
+check(ap_follow_fallback_pick($default, $accounts, $seenTimes, $now) === ['actors'=>$plan,'engine'=>'php'], 'absent binary fallback');
 
 $GLOBALS['upserts'] = [];
 function ap_db(): PDO

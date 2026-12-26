@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-require_once dirname(__DIR__, 2) . '/api/ap-follow-state.php';
+require_once dirname(__DIR__, 2) . '/api/ap-follow-fallback-worker.php';
 
 $local = 'https://mkultra.monster/users/cmdr_nova';
 $remote = 'https://misskey.io/users/ada';

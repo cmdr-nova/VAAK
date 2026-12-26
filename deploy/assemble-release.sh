@@ -107,7 +107,7 @@ assemble() {
   [[ ! -e "${output}/api/bin/library-client-smoke.php" ]] || { echo "release leaked replay tooling" >&2; return 1; }
   [[ -f "${output}/api/bin/home-timeline-warm.php" ]] || { echo "missing production CLI" >&2; return 1; }
   [[ -f "${output}/vaak/index.php" ]] || { echo "missing vaak front controller" >&2; return 1; }
-  for name in ap-jobs.php ap-job-runner.php bin/job-runner.php; do
+  for name in ap-jobs.php ap-job-runner.php bin/job-runner.php ap-wafrn-friend-refresh.php ap-follow-state.php ap-follow-fallback.php ap-follow-fallback-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing job runner file ${name}" >&2; return 1; }
   done
   for name in ap-maintain.php ap-maintain-cache.php ap-action-queue-worker.php ap-bsky.php ap-search-fts.php; do
@@ -116,7 +116,7 @@ assemble() {
   for name in ap-fanout-host.php ap-fanout-worker-effects.php ap-fanout-delivery-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing fanout file ${name}" >&2; return 1; }
   done
-  for name in ap-action-queue.php ap-action-queue-worker.php ap-action-queue-effects.php ap-publish-delivery.php ap-publish-delivery-worker.php ap-publish-delivery-effects.php; do
+  for name in ap-queue.php ap-queue-publish.php ap-scheduled-posts.php ap-scheduled-blog.php ap-blog.php ap-action-queue.php ap-action-queue-worker.php ap-action-queue-effects.php ap-publish-delivery.php ap-publish-delivery-worker.php ap-publish-delivery-effects.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing queue file ${name}" >&2; return 1; }
   done
   for name in ap-r2.php ap-media-warm-worker.php ap-media-warm-effects.php ap-rust-worker-bridge.php; do

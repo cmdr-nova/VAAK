@@ -2632,9 +2632,7 @@ $vaakAdminOnlyActions = [
         $toActor = trim((string) ($_POST['to_actor'] ?? ''));
         $spoiler = trim((string) ($_POST['spoiler_text'] ?? ''));
         $quoteObject = trim((string) ($_POST['quote_object'] ?? ''));
-        $visibility = function_exists('ap_normalize_visibility')
-            ? ap_normalize_visibility($_POST['visibility'] ?? 'public')
-            : 'public';
+        $visibility = ap_queue_visibility($_POST['visibility'] ?? 'public');
         $sensitive = !empty($_POST['sensitive']) || $spoiler !== '';
         $returnView = preg_replace('/[^a-z_]/', '', (string) ($_POST['return_view'] ?? 'queue')) ?: 'queue';
         $fromDraftId = (int) ($_POST['draft_id'] ?? 0);
@@ -2648,7 +2646,9 @@ $vaakAdminOnlyActions = [
                 }
             }
         }
-        $mediaPack = ap_admin_collect_media_uploads();
+        $mediaPack = $visibility === null
+            ? ['ids'=>[], 'error'=>'This audience cannot be scheduled. Use Direct Messages for private conversations.']
+            : ap_admin_collect_media_uploads();
         $mediaIds = array_values(array_unique(array_merge($draftMedia, $mediaPack['ids'])));
         $queueScheduledLocal = '';
         $queueId = 0;
@@ -14548,6 +14548,16 @@ if (empty($GLOBALS['vaak_profile_shell']) && $draftsCountNav < 100 && function_e
 $profile = ap_profile_get($vaakActorKey);
 
 /** HTML-escape anything displayable (never pass bool/null through to htmlspecialchars). */
+// Only the public avatar namespace may be warmed ahead of the viewport.
+function admin_avatar_cache_prefix(): string
+{
+    $cfg = ap_r2_config();
+    $host = $cfg['S3_ALIAS_HOST'] ?? $cfg['S3_HOSTNAME'] ?? '';
+    $prefix = ltrim((string) ($cfg['S3_KEY_PREFIX'] ?? 'mkultra/'), '/');
+    if (!preg_match('/^[a-z0-9.-]+$/iD', $host) || !preg_match('~^[a-zA-Z0-9_/-]*$~D', $prefix)) return '';
+    return 'https://' . strtolower($host) . '/' . $prefix . 'cache/avatar/';
+}
+
 /**
  * URL for a static app asset under api/assets/ with a content-hash version,
  * so browsers can cache it hard and still pick up every change. The shell's
@@ -21992,7 +22002,7 @@ function admin_profile_hover_payload(string $actorId, int $ownerUserId, string $
         $following = (is_string($vf) && $vf !== '') || $vf === true;
         if (!$following && function_exists('ap_bsky_owner_follows_ref')) {
             $following = ap_bsky_owner_follows_ref($ownerUserId, $did !== '' ? $did : $actorId)
-                || ($handle !== '' && ap_bsky_owner_follows_ref($ownerUserId, $handle));
+                || ($did === '' && $handle !== '' && ap_bsky_owner_follows_ref($ownerUserId, $handle));
         } elseif (!$following && $did !== '' && function_exists('ap_bsky_graph_sync_get')) {
             $following = is_array(ap_bsky_graph_sync_get($ownerUserId, 'follow', $did));
         }
@@ -37203,7 +37213,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                       $rpBskyFollowing = (is_string($vf) && $vf !== '') || $vf === true;
                       $rpBskyFollowsYou = !empty($viewer['followedBy']);
                       if (!$rpBskyFollowing && function_exists('ap_bsky_owner_follows_ref')) {
-                          foreach ([$rpBskyDid, $rpBskyHandle, $rpActor] as $followRef) {
+                          foreach (($rpBskyDid !== '' ? [$rpBskyDid] : [$rpBskyHandle, $rpActor]) as $followRef) {
                               if (is_string($followRef) && $followRef !== ''
                                   && ap_bsky_owner_follows_ref($vaakOwnerId, $followRef)) {
                                   $rpBskyFollowing = true;
@@ -40360,7 +40370,7 @@ if (!empty($GLOBALS['vaak_profile_shell'])) {
 <script src="<?= h(admin_static_asset_url('app/vaak-05.js')) ?>"></script>
 <script src="<?= h(admin_static_asset_url('app/vaak-06.js')) ?>"></script>
 
-<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s07=[<?= json_encode(getenv('VAAK_TIMELINE_SSE') === '1') ?>];</script>
+<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s07=[<?= json_encode(getenv('VAAK_TIMELINE_SSE') === '1') ?>,<?= json_encode(admin_avatar_cache_prefix()) ?>];</script>
 <script src="<?= h(admin_static_asset_url('app/vaak-07.js')) ?>"></script>
 
 <script src="<?= h(admin_static_asset_url('app/vaak-08.js')) ?>"></script>

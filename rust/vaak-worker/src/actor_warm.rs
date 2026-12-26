@@ -59,6 +59,26 @@ pub fn flat_redis_key(did: &str) -> String {
     format!("{FLAT_KEY_PREFIX}{}", did.trim())
 }
 
+// Shared with ap_bsky_actor_profile_cache_upsert. Only public identity goes here.
+fn handle_hint_key(handle: &str) -> Option<String> {
+    let name = handle.trim().to_ascii_lowercase();
+    (name.len() <= 253
+        && name.contains('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    .then(|| format!("vaak:bsky:handle-hint:v1:{name}"))
+}
+
+#[test]
+fn handle_hint_uses_public_normalized_name() {
+    assert_eq!(
+        handle_hint_key(" New-Name.Example ").as_deref(),
+        Some("vaak:bsky:handle-hint:v1:new-name.example")
+    );
+    for invalid in ["", "did:web:a.example", "a.example/path", "no-dot"] {
+        assert!(handle_hint_key(invalid).is_none());
+    }
+}
+
 /// Normalize job text → DID or actor identifier for AppView.
 fn normalize_actor_ref(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -498,7 +518,8 @@ async fn upsert_and_cache(cfg: &Config, owner: i64, profile: &Value) -> Result<(
         .get("handle")
         .and_then(|h| h.as_str())
         .unwrap_or("")
-        .to_string();
+        .trim()
+        .to_ascii_lowercase();
     let display = profile
         .get("displayName")
         .and_then(|h| h.as_str())
@@ -535,22 +556,20 @@ async fn upsert_and_cache(cfg: &Config, owner: i64, profile: &Value) -> Result<(
         .map(|r| r.get(0))
         .unwrap_or(false);
     if exists {
-        for actor_ref in &refs {
-            if actor_ref.is_empty() {
-                continue;
-            }
-            db.execute(
-                "INSERT INTO bsky_actor_profiles (actor_ref, did, profile_json, updated_at)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (actor_ref) DO UPDATE SET
-                   did = excluded.did,
-                   profile_json = excluded.profile_json,
-                   updated_at = excluded.updated_at",
-                &[actor_ref, &did, &profile_json, &now],
-            )
-            .await
-            .with_context(|| format!("upsert bsky_actor_profiles {actor_ref}"))?;
-        }
+        // Claude: the PHP reader uses these aliases when Redis evicts a
+        // rename hint. Publish the DID and normalized aliases atomically.
+        db.execute(
+            "INSERT INTO bsky_actor_profiles (actor_ref, did, profile_json, updated_at)
+             SELECT DISTINCT ref, $2::text, $3::text, $4::text FROM unnest($1::text[]) AS refs(ref)
+             ORDER BY ref
+             ON CONFLICT (actor_ref) DO UPDATE SET
+               did = excluded.did,
+               profile_json = excluded.profile_json,
+               updated_at = excluded.updated_at",
+            &[&refs, &did, &profile_json, &now],
+        )
+        .await
+        .context("upsert bsky_actor_profiles and aliases")?;
 
         // Mark matching PG refresh rows succeeded (best-effort). Rows queued by
         // handle URL or Bridgy URL used to stay pending forever, and the PG scan
@@ -580,6 +599,11 @@ async fn upsert_and_cache(cfg: &Config, owner: i64, profile: &Value) -> Result<(
     });
     let mut cache = redis_util::connect(&cfg.redis_url).await?;
     redis_util::json_set(&mut cache, &flat_redis_key(&did), &flat, FLAT_TTL_SECS).await?;
+    if exists && did.starts_with("did:") {
+        if let Some(key) = handle_hint_key(&handle) {
+            let _ = redis_util::json_set(&mut cache, &key, &json!({"did": did}), 600).await;
+        }
+    }
     Ok(())
 }
 

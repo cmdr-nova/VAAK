@@ -11077,6 +11077,7 @@ function ap_bsky_graph_sync_upsert(
         );
         $st->execute([$ownerUserId, $kind, $did, $bskyUri, $source, gmdate('c')]);
         if ($kind === 'follow' && $changed) {
+            unset($GLOBALS['ap_bsky_followed_maps'][$ownerUserId]);
             if (function_exists('ap_following_id_set_invalidate_owner')) {
                 ap_following_id_set_invalidate_owner($ownerUserId);
             } elseif (function_exists('ap_redis_delete')) {
@@ -11104,8 +11105,92 @@ function ap_bsky_graph_sync_get(int $ownerUserId, string $kind, string $did): ?a
 }
 
 /**
+ * Claude: match Rust Search's DID, raw URL, encoded URL, newest-by-DID
+ * precedence. Pick the row before decoding it. A broken canonical row must
+ * never fall through to a historical alias. No viewer rows or XRPC here.
+ * Null means the read failed and must not replace a good Redis entry.
+ */
+function ap_bsky_followed_handle_map(int $owner, ?string $onlyDid = null, ?string $onlyHandle = null): ?array
+{
+    if ($owner < 1) return [];
+    try {
+        $db = ap_db();
+        if ($onlyDid === null) {
+            $graph = $db->prepare("SELECT target_did FROM bsky_graph_sync WHERE owner_user_id=? AND kind='follow'");
+            $graph->execute([$owner]);
+            $dids = $graph->fetchAll(PDO::FETCH_COLUMN);
+        } else {
+            if ($onlyHandle === null) return [];
+            $dids = [$onlyDid];
+        }
+        $marks = static fn(array $values): string => implode(',', array_fill(0, count($values), '?'));
+        $base = 'https://bsky.app/profile/';
+        $map = [];
+        foreach (array_chunk($dids, 200) as $batch) {
+            $keys = $refs = [];
+            foreach ($batch as $did) {
+                if (!is_string($did) || !str_starts_with($did, 'did:')) continue;
+                $keys[$did] = [$did, $base.$did, $base.rawurlencode($did)];
+                foreach ($keys[$did] as $key) $refs[$key] = $did;
+            }
+            if (!$keys) continue;
+            $params = [...array_keys($refs), ...array_keys($keys)];
+            $where = 'actor_ref IN ('.$marks($refs).') OR did IN ('.$marks($keys).')';
+            if ($onlyDid !== null) {
+                // One indexed query for a Redis hit, including both alias forms.
+                $where = "($where OR actor_ref IN (?,?)) AND EXISTS
+                    (SELECT 1 FROM bsky_graph_sync WHERE owner_user_id=? AND kind='follow' AND target_did=?)";
+                array_push($params, $onlyHandle, $base.$onlyHandle, $owner, $onlyDid);
+            }
+            $profiles = $db->prepare("SELECT actor_ref,did,profile_json FROM bsky_actor_profiles
+                WHERE $where ORDER BY updated_at DESC, actor_ref");
+            $profiles->execute($params);
+            $best = [];
+            while ($row = $profiles->fetch(PDO::FETCH_ASSOC)) {
+                $ref = $row['actor_ref'];
+                if ($onlyDid !== null && ($ref === $onlyHandle || $ref === $base.$onlyHandle)
+                    && $row['did'] !== $onlyDid) return [];
+                $did = $refs[$ref] ?? $row['did'];
+                if (!isset($keys[$did])) continue;
+                $priority = array_search($ref, $keys[$did], true);
+                if ($priority === false) $priority = 3;
+                if (isset($best[$did]) && $priority >= $best[$did][0]) continue;
+                $best[$did] = [$priority, $row['did'] === $did ? $row['profile_json'] : null];
+            }
+            foreach ($best as $did => [, $json]) {
+                $profile = json_decode((string) $json, true);
+                if (!is_string($profile['handle'] ?? null) || (array_key_exists('did', $profile) && $profile['did'] !== $did)) continue;
+                $handle = strtolower(trim($profile['handle']));
+                if ($handle === '' || str_starts_with($handle, 'did:')) continue;
+                // Collisions across batches must never be decided by graph order.
+                $map[$handle] = isset($map[$handle]) ? false : $did;
+            }
+        }
+        $map = array_filter($map);
+        if ($onlyDid !== null) return $map;
+        // A reassigned handle can belong to an account outside this graph.
+        foreach (array_chunk(array_keys($map), 400) as $handles) {
+            $aliases = [];
+            foreach ($handles as $handle) {
+                $aliases[$handle] = $aliases[$base.$handle] = $handle;
+            }
+            $read = $db->prepare('SELECT actor_ref,did FROM bsky_actor_profiles WHERE actor_ref IN ('.$marks($aliases).')');
+            $read->execute(array_keys($aliases));
+            while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
+                $handle = $aliases[$row['actor_ref']];
+                if (($map[$handle] ?? null) !== $row['did']) unset($map[$handle]);
+            }
+        }
+        return $map;
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] followed handle batch unavailable');
+        return null;
+    }
+}
+
+/**
  * Whether this VAAK owner follows a Bluesky identity (DID, handle, or bsky.app URL).
- * Uses durable bsky_graph_sync; resolves handles via profile cache then identity API.
+ * Presentation only. Do not perform remote identity resolution while rendering.
  */
 function ap_bsky_owner_follows_ref(int $ownerUserId, string $ref): bool
 {
@@ -11139,46 +11224,60 @@ function ap_bsky_owner_follows_ref(int $ownerUserId, string $ref): bool
         return true;
     }
     if ($handle !== null && $handle !== '') {
-        // Short-TTL map of followed handles → DIDs (avoids scanning the full
-        // graph + profile cache on every search/profile Follow button).
-        $mapKey = 'vaak:bsky:followed-handles:' . $ownerUserId;
-        $handleMap = null;
-        if (function_exists('ap_redis_json_get')) {
-            $cachedMap = ap_redis_json_get($mapKey);
-            if (is_array($cachedMap)) {
-                $handleMap = $cachedMap;
-            }
-        }
-        if (!is_array($handleMap)) {
-            $handleMap = [];
-            foreach (ap_bsky_graph_sync_list($ownerUserId, 'follow') as $row) {
-                $tdid = trim((string) ($row['target_did'] ?? ''));
-                if (!str_starts_with($tdid, 'did:')) {
-                    continue;
+        $key = 'vaak:bsky:followed-handles:' . $ownerUserId;
+        if (!isset($GLOBALS['ap_bsky_followed_maps'][$ownerUserId])) {
+            $cached = function_exists('ap_redis_json_get') ? ap_redis_json_get($key) : null;
+            if (is_array($cached)) {
+                $GLOBALS['ap_bsky_followed_maps'][$ownerUserId] = ['hints'=>$cached];
+            } else {
+                $map = ap_bsky_followed_handle_map($ownerUserId);
+                if ($map === null) {
+                    // Avoid retrying a failed batch for every card on this page.
+                    $GLOBALS['ap_bsky_followed_maps'][$ownerUserId] = ['current'=>[]];
+                    return false;
                 }
-                if (function_exists('ap_bsky_actor_profile_cache_get')) {
-                    $cached = ap_bsky_actor_profile_cache_get($tdid, $ownerUserId);
-                    $h = strtolower(trim((string) (($cached['profile']['handle'] ?? '') ?: '')));
-                    if ($h !== '' && !str_starts_with($h, 'did:')) {
-                        $handleMap[$h] = $tdid;
-                    }
+                if (function_exists('ap_redis_json_set')) ap_redis_json_set($key, $map, 90);
+                $GLOBALS['ap_bsky_followed_maps'][$ownerUserId] = ['current'=>$map];
+                return isset($map[$handle]);
+            }
+        }
+        // Redis is a hint. Recheck the edge and alias after an unfollow,
+        // rename or transfer, even if invalidation was lost.
+        $memo = &$GLOBALS['ap_bsky_followed_maps'][$ownerUserId];
+        if (isset($memo['current'])) return isset($memo['current'][$handle]);
+        if (isset($memo['checked'][$handle])) return $memo['checked'][$handle];
+        $candidate = $memo['hints'][$handle] ?? null;
+        if (is_string($candidate) && str_starts_with($candidate, 'did:')) {
+            $verified = ap_bsky_followed_handle_map($ownerUserId, $candidate, $handle);
+            if (($verified[$handle] ?? null) === $candidate) return $memo['checked'][$handle] = true;
+            // A canonical rename discovered via the old name still needs alias checks.
+            if ($verified) $memo['hints'] += $verified;
+        }
+        // Claude: both profile writers publish public DID hints. A warm owner
+        // map can predate the rename. Never infer an edge from a shared key.
+        if (function_exists('ap_redis_json_get') && preg_match('/^[a-z0-9.-]{1,253}$/D', $handle) && str_contains($handle, '.')) {
+            $fresh = ap_redis_json_get('vaak:bsky:handle-hint:v1:'.$handle)['did'] ?? null;
+            if (is_string($fresh) && $fresh !== $candidate && str_starts_with($fresh, 'did:')) {
+                $verified = ap_bsky_followed_handle_map($ownerUserId, $fresh, $handle);
+                if (($verified[$handle] ?? null) === $fresh) return $memo['checked'][$handle] = true;
+            }
+            // Claude: Redis can evict the reverse key independently of the owner
+            // map. Probe only two primary keys, then verify the canonical record
+            // and both aliases again with the owner's follow in one snapshot.
+            try {
+                $lookup = ap_db()->prepare('SELECT DISTINCT did FROM bsky_actor_profiles WHERE actor_ref IN (?,?)');
+                $lookup->execute([$handle, 'https://bsky.app/profile/'.$handle]);
+                $matches = $lookup->fetchAll(PDO::FETCH_COLUMN);
+                $did = count($matches) === 1 ? $matches[0] : null;
+                if (is_string($did) && str_starts_with($did, 'did:') && $did !== $candidate && $did !== $fresh) {
+                    $verified = ap_bsky_followed_handle_map($ownerUserId, $did, $handle);
+                    return $memo['checked'][$handle] = (($verified[$handle] ?? null) === $did);
                 }
-            }
-            if (function_exists('ap_redis_json_set')) {
-                ap_redis_json_set($mapKey, $handleMap, 90);
-            }
-        }
-        if (isset($handleMap[$handle]) && is_string($handleMap[$handle])) {
-            return true;
-        }
-        // Last resort: resolve handle → DID (may hit identity.resolveHandle).
-        if (function_exists('ap_bsky_resolve_handle_did')) {
-            $resolved = ap_bsky_resolve_handle_did($handle, $ownerUserId);
-            if (is_string($resolved) && str_starts_with($resolved, 'did:')
-                && is_array(ap_bsky_graph_sync_get($ownerUserId, 'follow', $resolved))) {
-                return true;
+            } catch (Throwable $e) {
+                error_log('[ap-bsky] followed handle alias unavailable');
             }
         }
+        return $memo['checked'][$handle] = false;
     }
     return false;
 }
@@ -11190,6 +11289,7 @@ function ap_bsky_graph_sync_delete(int $ownerUserId, string $kind, string $did):
             'DELETE FROM bsky_graph_sync WHERE owner_user_id = ? AND kind = ? AND target_did = ?'
         )->execute([$ownerUserId, $kind, $did]);
         if ($kind === 'follow') {
+            unset($GLOBALS['ap_bsky_followed_maps'][$ownerUserId]);
             if (function_exists('ap_following_id_set_invalidate_owner')) {
                 ap_following_id_set_invalidate_owner($ownerUserId);
             } elseif (function_exists('ap_redis_delete')) {
@@ -11422,6 +11522,8 @@ function ap_bsky_profile_cache_invalidate(int $ownerUserId): void
     if ($ownerUserId < 1) {
         return;
     }
+    // Public handle evidence is shared even when viewer state is scoped.
+    unset($GLOBALS['ap_bsky_followed_maps']);
     $scope = ap_bsky_profile_cache_scope($ownerUserId);
     ap_bsky_profile_cache_version_memo($scope, null, true);
     if (!function_exists('ap_redis_client')) {
@@ -11561,13 +11663,28 @@ function ap_bsky_actor_profile_cache_upsert(string $actorRef, int $ownerUserId, 
     $json = json_encode($profile, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if (!is_string($json)) return;
     $now = gmdate('c');
+    $handle = is_string($profile['handle'] ?? null) ? strtolower(trim($profile['handle'])) : '';
+    $hasHandle = str_starts_with($did, 'did:') && preg_match('/^[a-z0-9.-]{1,253}$/D', $handle)
+        && str_contains($handle, '.');
     try {
-        $st = $db->prepare('INSERT INTO bsky_actor_profiles (actor_ref, did, profile_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (actor_ref) DO UPDATE SET did = excluded.did, profile_json = excluded.profile_json, updated_at = excluded.updated_at');
-        $st->execute([$actorRef, $did !== '' ? $did : null, $json, $now]);
+        // Match actor_warm.rs in one atomic public write. An inferred alias
+        // must never overwrite a conflicting DID. Keep viewer keys unchanged.
+        $refs = [$actorRef];
+        if ($did !== '') $refs[] = $did;
+        if ($hasHandle) $refs[] = $handle;
+        $refs = array_unique($refs);
+        sort($refs, SORT_STRING);
+        $params = [];
+        foreach ($refs as $ref) array_push($params, $ref, $did !== '' ? $did : null, $json, $now);
+        $values = implode(',', array_fill(0, count($refs), '(?,?,?,?)'));
+        $st = $db->prepare("INSERT INTO bsky_actor_profiles (actor_ref, did, profile_json, updated_at)
+            VALUES $values ON CONFLICT (actor_ref) DO UPDATE SET did = excluded.did,
+            profile_json = excluded.profile_json, updated_at = excluded.updated_at
+            WHERE excluded.actor_ref IN (?,?) OR bsky_actor_profiles.did = excluded.did");
+        $st->execute([...$params, $actorRef, $did]);
         $vs = $db->prepare('INSERT INTO bsky_actor_viewers (owner_user_id, actor_ref, following_uri, followed_by, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner_user_id, actor_ref) DO UPDATE SET following_uri = excluded.following_uri, followed_by = excluded.followed_by, updated_at = excluded.updated_at');
         $vs->execute([$ownerUserId, $actorRef, is_string($viewer['following'] ?? null) ? $viewer['following'] : null, !empty($viewer['followedBy']) ? 1 : 0, $now]);
         if ($did !== '' && $did !== $actorRef) {
-            $st->execute([$did, $did, $json, $now]);
             $vs->execute([$ownerUserId, $did, is_string($viewer['following'] ?? null) ? $viewer['following'] : null, !empty($viewer['followedBy']) ? 1 : 0, $now]);
         }
     } catch (Throwable $e) {
@@ -11576,6 +11693,10 @@ function ap_bsky_actor_profile_cache_upsert(string $actorRef, int $ownerUserId, 
     }
     // After the rows commit, so a reader that misses cannot refill the new generation from the old row.
     ap_bsky_profile_cache_invalidate($ownerUserId);
+    // Match actor_warm.rs. Outlive the 300s owner map without invalidating every follower.
+    if ($hasHandle && function_exists('ap_redis_json_set')) {
+        ap_redis_json_set('vaak:bsky:handle-hint:v1:'.$handle, ['did'=>$did], 600);
+    }
 }
 
 /** Keep cached viewer state aligned with queued Follow/Unfollow completions. */
