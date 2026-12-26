@@ -70,6 +70,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+VAAK_WORKER_BIN="$worker_bin" "$runner" api/bin/wafrn-catalog-smoke.php
+
 export AP_DB_DSN="pgsql:host=${PGHOST};port=${PGPORT};dbname=${db};user=${PGUSER}"
 export VAAK_REDIS_DSN="$redis_dsn"
 export LIBRARY_FIXTURE_SOCKET="$socket"
@@ -88,6 +90,18 @@ DO \$\$ BEGIN
   END IF;
 END \$\$;
 SQL
+# The scheduled follow warmer uses a separate connection and needs real
+# relations. Keep its deliberate missing-column test outside the app schema.
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_follow_cache_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  FOLLOW_CACHE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_follow_cache_fixture" \
+  "$runner" api/bin/bsky-followed-cache-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_bsky_prune_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  BSKY_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_bsky_prune_fixture" \
+  "$runner" api/bin/bsky-cache-prune-rust-smoke.php
+MAINTENANCE_TEST_PG_DSN="$AP_DB_DSN" "$runner" api/bin/maintenance-cache-smoke.php
+VAAK_WORKER_BIN="$worker_bin" FOLLOW_FALLBACK_TEST_DSN="$AP_DB_DSN" "$runner" api/bin/follow-fallback-smoke.php
 php .github/scripts/pg-ci-schema.php
 printf 'AP_DB_DSN=%s\n' "$AP_DB_DSN" > "${work}/migrate.env"
 VAAK_MIGRATE_ENV="${work}/migrate.env" php deploy/remote/migrate.php --api-root=api

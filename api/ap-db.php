@@ -8549,11 +8549,12 @@ function ap_blog_update_fields(int $ownerUserId, string $actorKey, string $slug,
     }
 }
 
-/** Atomically move one owned blog row from one status to another. */
+/** Manual publish takes over any deadline. Cron must never replay this claim. */
 function ap_blog_claim_status(int $ownerUserId, string $actorKey, string $slug, string $from, string $to): bool
 {
     try {
-        $st = ap_db()->prepare('UPDATE vaak_blog_posts SET status = ?, updated_at = ? WHERE owner_user_id = ? AND actor_key = ? AND slug = ? AND status = ?');
+        $st = ap_db()->prepare("UPDATE vaak_blog_posts SET status = ?, updated_at = ?, scheduled_at = NULL
+            WHERE owner_user_id = ? AND actor_key = ? AND slug = ? AND status = ? AND COALESCE(note_id,'')=''");
         $st->execute([$to, ap_db_now(), $ownerUserId, $actorKey, $slug, $from]);
         return $st->rowCount() === 1;
     } catch (Throwable $e) {
@@ -8581,22 +8582,6 @@ function ap_blog_delete_row(int $ownerUserId, string $actorKey, string $slug): b
     } catch (Throwable $e) {
         error_log('[ap-db] blog delete: ' . $e->getMessage());
         return false;
-    }
-}
-
-/**
- * Scheduled rows (and publishes stuck for 10+ minutes), oldest first.
- *
- * @return list<array<string, mixed>>
- */
-function ap_blog_scheduled_rows(int $limit = 50): array
-{
-    try {
-        $st = ap_db()->prepare("SELECT * FROM vaak_blog_posts WHERE status IN ('scheduled', 'publishing') ORDER BY scheduled_at ASC, id ASC LIMIT " . max(1, min(200, $limit)));
-        $st->execute();
-        return $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return [];
     }
 }
 
@@ -9451,6 +9436,7 @@ function ap_follow_lists_reset_memo(?string $ownerActorId = null): void
     if ($owner !== '' && function_exists('ap_db_owner_user_id_for_actor')) {
         $uid = (int) ap_db_owner_user_id_for_actor($owner);
     }
+    if ($uid > 0) unset($GLOBALS['ap_bsky_followed_maps'][$uid]);
     // Clear request-local compact set memos for this owner.
     if (isset($GLOBALS['ap_relset_memo']) && is_array($GLOBALS['ap_relset_memo'])) {
         foreach (array_keys($GLOBALS['ap_relset_memo']) as $memoKey) {
@@ -9823,6 +9809,7 @@ function ap_following_id_set_invalidate_owner(int $ownerUserId): void
     if ($ownerUserId < 1) {
         return;
     }
+    unset($GLOBALS['ap_bsky_followed_maps'][$ownerUserId]);
     if (isset($GLOBALS['ap_relset_memo']) && is_array($GLOBALS['ap_relset_memo'])) {
         foreach (array_keys($GLOBALS['ap_relset_memo']) as $memoKey) {
             if (str_starts_with((string) $memoKey, (string) $ownerUserId . '|')) {

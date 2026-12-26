@@ -4,6 +4,7 @@ declare(strict_types=1);
 // Exercise the CLI functions without running a production maintenance pass.
 // A second connection cannot share these temporary tables. The real worker
 // and rollback path are covered by search-prune-rust-smoke.php.
+putenv('VAAK_RUST_BSKY_FOLLOWED_CACHE=0');
 putenv('VAAK_RUST_SEARCH_PRUNE=0');
 putenv('VAAK_RUST_SEARCH_INDEX=0');
 require_once __DIR__ . '/maintenance-cache-fixture.php';
@@ -64,15 +65,26 @@ maintenance_check(ap_search_fts_forget_missing() === 5, 'remove orphan events, d
 maintenance_check((int) $db->query('SELECT COUNT(*) FROM ap_search_docs')->fetchColumn() === 103, 'retain all live documents');
 maintenance_check(ap_search_fts_forget_missing() === 0, 'repeat cleanup is idle');
 
-function ap_bsky_graph_sync_list(int $owner, string $kind): array
-{
-    maintenance_check($kind === 'follow', 'only follow edges');
-    return [['target_did' => "did:plc:$owner"], ['target_did' => 'bad']];
-}
-function ap_bsky_actor_profile_cache_get(string $did, int $owner): array
-{
-    maintenance_check($did === "did:plc:$owner", 'owner-scoped cached profile lookup');
-    return ['profile' => ['handle' => " USER$owner.test "]];
+reference_load($api.'/ap-bsky.php', ['ap_bsky_followed_handle_map', 'ap_bsky_owner_follows_ref',
+    'ap_bsky_actor_profile_cache_upsert', 'ap_bsky_profile_cache_invalidate',
+    'ap_bsky_profile_cache_scope', 'ap_bsky_profile_cache_version_memo',
+    'ap_bsky_graph_sync_get', 'ap_bsky_graph_sync_delete']);
+function ap_bsky_actor_refresh_migrate(?PDO $db = null): bool { return true; }
+function ap_bsky_graph_sync_migrate(): void {}
+function ap_bsky_resolve_handle_did(...$args): never { throw new RuntimeException('Unexpected live resolve'); }
+function ap_redis_json_get(string $key): ?array { return $GLOBALS['maps'][$key][0] ?? null; }
+$db->exec("CREATE TEMP TABLE bsky_graph_sync(owner_user_id bigint, kind text, target_did text,
+    PRIMARY KEY(owner_user_id,kind,target_did));
+    CREATE TEMP TABLE bsky_actor_profiles(actor_ref text PRIMARY KEY, did text, profile_json text, updated_at text);
+    CREATE TEMP TABLE bsky_actor_viewers(owner_user_id bigint, actor_ref text, following_uri text,
+        followed_by integer, updated_at text, PRIMARY KEY(owner_user_id,actor_ref));
+    CREATE INDEX fixture_profile_did ON bsky_actor_profiles(did)");
+$edge = $db->prepare("INSERT INTO bsky_graph_sync VALUES (?,'follow',?)");
+$put = $db->prepare("INSERT INTO bsky_actor_profiles VALUES (?,?,?,?)");
+foreach ([1,17] as $owner) {
+    $did = "did:plc:$owner";
+    $edge->execute([$owner, $did]);
+    $put->execute([$did, $did, json_encode(['handle'=>" USER$owner.test "]), '2026-12-26']);
 }
 function ap_redis_json_set(string $key, array $value, int $ttl): void
 {
@@ -87,4 +99,115 @@ maintenance_check($maps === [
     'vaak:bsky:followed-handles:1' => [['user1.test' => 'did:plc:1'], 300],
     'vaak:bsky:followed-handles:17' => [['user17.test' => 'did:plc:17'], 300],
 ], 'separate owner maps with original TTL');
+maintenance_check(ap_bsky_owner_follows_ref(1,'https://bsky.app/profile/User1.Test')
+    && !ap_bsky_owner_follows_ref(17,'user1.test'), 'warm hit scoped to owner');
+$put->execute(['user1.test','did:plc:other','{}','2026-12-27']);
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(!ap_bsky_owner_follows_ref(1,'user1.test') && ap_bsky_followed_handle_map(1) === [],
+    'reassigned handle defeats old Redis and fresh rebuild');
+maintenance_check(ap_bsky_owner_follows_ref(1,'did:plc:1'), 'durable DID remains followed');
+ap_bsky_graph_sync_delete(17,'follow','did:plc:17');
+maintenance_check(!ap_bsky_owner_follows_ref(17,'user17.test'), 'stale Redis cannot restore removed edge');
+
+$db->beginTransaction();
+for ($i=0; $i<1001; $i++) {
+    $did = "did:plc:batch$i";
+    $edge->execute([2,$did]);
+    $put->execute([$did,$did,json_encode(['did'=>$did,'handle'=>"test$i.example"]),'2026-12-26']);
+}
+$db->commit();
+$db->reads = 0;
+maintenance_check(ap_bsky_owner_follows_ref(2,'test1000.example')
+    && count($maps['vaak:bsky:followed-handles:2'][0]) === 1001 && $maps['vaak:bsky:followed-handles:2'][1] === 90,
+    'cold request builds complete owner map in bounded chunks');
+maintenance_check(ap_bsky_owner_follows_ref(2,'test200.example') && !ap_bsky_owner_follows_ref(2,'unknown.test')
+    && $db->reads === 10, '1001 follows use one graph, six profile, three alias reads and no repeated scan');
+unset($GLOBALS['ap_bsky_followed_maps']);
+$db->reads = 0;
+maintenance_check(ap_bsky_owner_follows_ref(2,'test200.example') && ap_bsky_owner_follows_ref(2,'test200.example')
+    && $db->reads === 1, 'warm verification is one query per distinct positive');
+$db->exec("INSERT INTO bsky_graph_sync VALUES (3,'follow','did:plc:priority'),(3,'block','did:plc:1')");
+$did = 'did:plc:priority';
+$put->execute(['unrelated',$did,'{"handle":"last.test"}','2026-12-27']);
+maintenance_check(ap_bsky_followed_handle_map(3) === ['last.test'=>$did], 'newest by DID fallback');
+$put->execute(['https://bsky.app/profile/'.rawurlencode($did),$did,'{"handle":"encoded.test"}','2026-12-25']);
+maintenance_check(ap_bsky_followed_handle_map(3) === ['encoded.test'=>$did], 'encoded DID URL outranks fallback');
+$put->execute(['https://bsky.app/profile/'.$did,$did,'{"handle":"raw.test"}','2026-12-24']);
+maintenance_check(ap_bsky_followed_handle_map(3) === ['raw.test'=>$did], 'plain URL outranks encoded');
+$put->execute([$did,$did,'invalid-json','2026-12-23']);
+maintenance_check(ap_bsky_followed_handle_map(3) === [], 'malformed canonical cannot fall through');
+$db->prepare("UPDATE bsky_actor_profiles SET profile_json=? WHERE actor_ref=?")
+    ->execute(['{"handle":"test0.example"}','did:plc:batch1000']);
+maintenance_check(count(ap_bsky_followed_handle_map(2)) === 999, 'duplicate handles across batches suppressed');
+$db->prepare("UPDATE bsky_actor_profiles SET profile_json=? WHERE actor_ref=?")
+    ->execute(['{"handle":"new-name.example"}','did:plc:batch200']);
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(!ap_bsky_owner_follows_ref(2,'test200.example'), 'canonical rename defeats old positive');
+maintenance_check(ap_bsky_owner_follows_ref(2,'new-name.example'), 'old name lookup discovers new canonical name');
+$warm = $maps['vaak:bsky:followed-handles:2'];
+$did = 'did:plc:batch201';
+ap_bsky_actor_profile_cache_upsert($did, 17, ['did'=>$did, 'handle'=>' Renamed.Example ',
+    'viewer'=>['following'=>'private-viewer-data']]);
+$hint = 'vaak:bsky:handle-hint:v1:renamed.example';
+maintenance_check($maps[$hint] === [['did'=>$did],600] && $maps['vaak:bsky:followed-handles:2'] === $warm,
+    'DID-only refresh shares just public identity and preserves warm owner map');
+$db->reads = 0;
+maintenance_check(ap_bsky_owner_follows_ref(2,'https://bsky.app/profile/Renamed.Example')
+    && ap_bsky_owner_follows_ref(2,'renamed.example') && $db->reads === 1, 'new name first uses one indexed verification');
+maintenance_check(!ap_bsky_owner_follows_ref(2,'test201.example') && !ap_bsky_owner_follows_ref(17,'renamed.example'),
+    'old name and unrelated viewer rejected');
+$db->reads = 0;
+maintenance_check(!ap_bsky_owner_follows_ref(2,'unknown.example') && !ap_bsky_owner_follows_ref(2,'unknown.example')
+    && $db->reads === 1, 'unknown name uses one memoized alias probe');
+$maps['vaak:bsky:followed-handles:2'][0]['renamed.example'] = 'did:plc:batch202';
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(ap_bsky_owner_follows_ref(2,'renamed.example'), 'stale owner candidate can be replaced after verification');
+unset($maps[$hint], $GLOBALS['ap_bsky_followed_maps']);
+$maps['vaak:bsky:followed-handles:2'] = $warm;
+$db->reads = 0;
+maintenance_check(ap_bsky_owner_follows_ref(2,'renamed.example')
+    && ap_bsky_owner_follows_ref(2,'https://bsky.app/profile/Renamed.Example')
+    && $db->reads === 2 && !isset($maps[$hint]) && $maps['vaak:bsky:followed-handles:2'] === $warm,
+    'evicted hint with stale owner map: new name first, two indexed reads total');
+maintenance_check(!ap_bsky_owner_follows_ref(17,'renamed.example') && !ap_bsky_owner_follows_ref(2,'test201.example'),
+    'alias recovery still rejects another owner and the old name');
+maintenance_check(!str_contains($db->query("SELECT profile_json FROM bsky_actor_profiles WHERE actor_ref='renamed.example'")->fetchColumn(), 'viewer')
+    && !$db->query("SELECT 1 FROM bsky_actor_viewers WHERE actor_ref='renamed.example'")->fetchColumn(),
+    'inferred alias has no viewer data');
+$maps[$hint] = [['did'=>'did:plc:batch202'],600];
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(ap_bsky_owner_follows_ref(2,'renamed.example'), 'stale reverse hint cannot mask a verified rename');
+unset($maps[$hint]);
+$put->execute(['https://bsky.app/profile/renamed.example','did:plc:other','{}','2026-12-27']);
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(!ap_bsky_owner_follows_ref(2,'renamed.example'), 'disagreeing alias forms fail closed after eviction');
+$db->exec("DELETE FROM bsky_actor_profiles WHERE actor_ref='https://bsky.app/profile/renamed.example'");
+$db->exec("UPDATE bsky_actor_profiles SET did='did:plc:other' WHERE actor_ref='renamed.example'");
+ap_bsky_actor_profile_cache_upsert($did, 17, ['did'=>$did, 'handle'=>'renamed.example']);
+maintenance_check($db->query("SELECT did FROM bsky_actor_profiles WHERE actor_ref='renamed.example'")->fetchColumn() === 'did:plc:other',
+    'DID refresh cannot take over a conflicting alias');
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(!ap_bsky_owner_follows_ref(2,'renamed.example'), 'alias transfer defeats public hint');
+$db->exec("UPDATE bsky_actor_profiles SET did='did:plc:batch201' WHERE actor_ref='renamed.example'");
+unset($maps[$hint]);
+ap_bsky_graph_sync_delete(2,'follow',$did);
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(!ap_bsky_owner_follows_ref(2,'renamed.example'), 'durable alias cannot restore an unfollow');
+// A further rename leaves a real historical alias behind. Only the
+// canonical name should survive, including when the second hint is lost.
+$next = 'did:plc:batch202';
+ap_bsky_actor_profile_cache_upsert($next, 17, ['did'=>$next, 'handle'=>'middle.example']);
+ap_bsky_actor_profile_cache_upsert('https://bsky.app/profile/'.$next, 17, ['did'=>$next, 'handle'=>'final.example']);
+unset($maps['vaak:bsky:handle-hint:v1:middle.example'], $maps['vaak:bsky:handle-hint:v1:final.example']);
+maintenance_check(ap_bsky_owner_follows_ref(2,'final.example') && !ap_bsky_owner_follows_ref(2,'middle.example'),
+    'two renames with evicted hints ignore historical alias even when its DID is still followed');
+$db->exec("UPDATE bsky_actor_profiles SET profile_json='invalid' WHERE actor_ref='did:plc:batch202'");
+unset($GLOBALS['ap_bsky_followed_maps']);
+maintenance_check(!ap_bsky_owner_follows_ref(2,'final.example'), 'alias cannot bypass a malformed canonical row');
+$db->exec('DROP TABLE bsky_actor_profiles');
+$before = $maps;
+maintenance_check(ap_bsky_followed_handle_map_warm(2) === 0 && $maps === $before, 'failed load never poisons Redis');
+$db->reads = 0;
+maintenance_check(!ap_bsky_owner_follows_ref(3,'failure.example') && !ap_bsky_owner_follows_ref(3,'retry.example')
+    && $db->reads === 2 && $maps === $before, 'read failure held only for this request');
 echo "maintenance-cache-smoke: PASS ($checks checks)\n";

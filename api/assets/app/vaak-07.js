@@ -922,9 +922,16 @@
   // How far below the visible bottom the next page starts loading. Mastodon
   // starts at 400 px; a couple of screens ahead means a reader scrolling at a
   // normal pace never reaches the spinner (the page lands off screen).
+  function canLookAhead() {
+    const net = window.navigator && window.navigator.connection;
+    return ['home', 'local', 'feed'].includes(viewName)
+      && !(net && (net.saveData || ['slow-2g', '2g', '3g'].includes(net.effectiveType)));
+  }
   function prefetchDistancePx() {
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-    return Math.max(1200, Math.round(vh * 2.5));
+    // Start the same single-flight page earlier. Keep cursor, limits and dedup.
+    const base = Math.max(1200, Math.round(vh * 2.5));
+    return canLookAhead() ? Math.max(base, Math.min(3600, Math.round(vh * 3.5))) : base;
   }
   // Scroll pages ask for at least 20 rows (Mastodon's default page); the
   // first paint keeps its own smaller size so it stays quick.
@@ -1166,6 +1173,49 @@
     }
   }
 
+  // Only promote local and VAAK-cached avatar elements. No speculative remote
+  // tracking requests, cloned images, hidden attachments or saved feed HTML.
+  let stopAvatarLookahead = function () {};
+  function bindAvatarLookahead() {
+    stopAvatarLookahead();
+    if (!canLookAhead() || !items || typeof MutationObserver === 'undefined') return;
+    const list = items;
+    const cachePrefix = VAAK_BOOT.s07[1];
+    const selector = 'img.tweet-av[loading="lazy"][src]';
+    const watcher = new IntersectionObserver(entries => {
+      let budget = 8;
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target;
+        watcher.unobserve(img);
+        if (document.hidden || !list.isConnected || !list.contains(img) || img.complete
+            || !canLookAhead() || !budget || img.srcset || img.closest('picture,[hidden],details:not([open])')) continue;
+        let url;
+        try { url = new URL(img.src); } catch (_) { continue; }
+        if (url.origin !== window.location.origin && !(cachePrefix && url.href.startsWith(cachePrefix))) continue;
+        img.loading = 'eager';
+        budget--;
+      }
+    }, { root: sc.ioRoot, rootMargin: '0px 0px ' + Math.min(2400, prefetchDistancePx()) + 'px 0px' });
+    function visit(node, add) {
+      if (!node || node.nodeType !== 1) return;
+      const watch = img => add ? watcher.observe(img) : watcher.unobserve(img);
+      if (node.matches(selector)) watch(node);
+      node.querySelectorAll(selector).forEach(watch);
+    }
+    const mutations = new MutationObserver(records => records.forEach(record => {
+      record.removedNodes.forEach(node => visit(node, false));
+      record.addedNodes.forEach(node => visit(node, true));
+    }));
+    mutations.observe(list, {childList:true, subtree:true});
+    visit(list, true);
+    stopAvatarLookahead = function () {
+      watcher.disconnect();
+      mutations.disconnect();
+      stopAvatarLookahead = function () {};
+    };
+  }
+
   let io = null;
   function bindInfiniteScrollObserver() {
     if (io) {
@@ -1173,6 +1223,7 @@
       io = null;
     }
     syncScrollRoot();
+    bindAvatarLookahead();
     if (!sentinel) return;
     io = new IntersectionObserver((entries) => {
       if (stickToTop) return;
@@ -2266,6 +2317,7 @@
   // Resume re-arms the same poll; it does not clear the new-posts pill or
   // refetch the cards already on screen.
   window.vaakPauseTimelineForPark = function () {
+    stopAvatarLookahead();
     try { stopTimelineStream(); } catch (e) {}
     stopTimelinePollTimer();
     if (timelineCatchUpTimer) {

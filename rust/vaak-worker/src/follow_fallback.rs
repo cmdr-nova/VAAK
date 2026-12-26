@@ -1,8 +1,8 @@
 //! Pure follow-state and quiet-host fallback decisions.
 //!
 //! This module does not deliver activities, open the database, or fetch
-//! remote outboxes. The PHP scheduler is the live path. Parity replay and
-//! unit tests call these functions directly.
+//! remote outboxes. The CLI planner shares plan() with parity replay. PHP
+//! retains the database, guarded HTTP transport and ingestion decisions.
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -379,6 +379,26 @@ fn plan(config: &Value, accounts: &[Value], host_seen: &Map<String, Value>, now:
         }
     }
     out
+}
+
+/// Claude: one read-only plan per timer pass. No owner IDs, validators,
+/// activities or outbox URLs are needed to rank candidates.
+pub fn run_plan() -> anyhow::Result<()> {
+    use crate::worker_bridge::{exchange, read, send};
+    use anyhow::{ensure, Context};
+
+    send(json!({"ready":1}))?;
+    ensure!(read()?.trim() == "ok", "adapter declined");
+    let input = exchange(json!({"op":"candidates"}))?;
+    let accounts = input["accounts"].as_array().context("missing accounts")?;
+    let host_seen = input["host_seen"].as_object().context("missing host timestamps")?;
+    let now = input["now"].as_i64().context("missing timer timestamp")?;
+    let config = &input["config"];
+    let limit = config["max_accounts"].as_i64().context("missing limit")?;
+    // 64 hosts x 50 follows, plus the separate 50-row pending window.
+    ensure!(accounts.len() <= 3250 && (1..=20).contains(&limit), "invalid follow plan bounds");
+    let actors = plan(config, accounts, host_seen, now);
+    send(json!({"done":{"actors":actors}}))
 }
 
 fn select_new(object_ids: &[Value], seen: &[Value], limit: i64, stop_at_seen: bool) -> Value {

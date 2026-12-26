@@ -89,6 +89,7 @@ php_tests=(
   api/bin/instance-peers-smoke.php
   api/bin/actor-bot-doc-smoke.php
   api/bin/queue-media-draft-ref-smoke.php
+  api/bin/scheduled-posts-smoke.php
   api/bin/local-boost-resolve-smoke.php
   api/bin/bsky-shadow-repost-smoke.php
   api/bin/bsky-hide-set-refresh-smoke.php
@@ -314,6 +315,7 @@ if ! command -v node >/dev/null 2>&1; then
   exit 127
 fi
 node_tests=(
+  api/bin/timeline-lookahead-regression.js
   api/bin/timeline-new-posts-poll-regression.js
   api/bin/notif-badge-poll-regression.js
   api/bin/notif-stream-nudge-regression.js

@@ -100,8 +100,11 @@ function ap_db_owner_user_id_for_actor(string $actor): int
     return is_array($user) ? (int) $user['id'] : 0;
 }
 function ap_user_is_blocked(?string $actor, ?string $host, int $owner): bool { return false; }
-function ap_media_by_local_ids(array $ids): array { return []; }
-function ap_media_as2_attachments(array $rows): array { return []; }
+function ap_media_by_local_ids(array $ids): array { return $ids===[7] ? [['local_id'=>7]] : []; }
+function ap_media_attach_to_status(array $ids, int $status): void {
+    notify_check($ids===[7] && $status===42 && ap_db()->inTransaction(), 'scheduled media attached within commit');
+}
+reference_load($api.'/ap-r2.php', ['ap_media_as2_attachments','ap_note_add_model_notice']);
 function ap_normalize_visibility(string $visibility): string { return $visibility !== '' ? $visibility : 'public'; }
 function ap_plain_text_to_html(string $text): string { return '<p>' . htmlspecialchars($text, ENT_QUOTES) . '</p>'; }
 function ap_note_interaction_policy_for_actor(string $key): array { return []; }
@@ -119,6 +122,10 @@ function ap_outbox_store(array $note): void
 }
 function ap_masto_status_register(string $noteId, string $createId, string $published, string $text, ?int $replyLocalId, string $spoiler, bool $sensitive, string $visibility): int
 {
+    if (ap_db()->inTransaction()) {
+        ap_db()->prepare('UPDATE outbox_notes SET create_id=? WHERE id=?')->execute([$createId,$noteId]);
+        ap_db()->prepare('INSERT INTO masto_statuses VALUES(42,?,?,?)')->execute([$noteId,$createId,$visibility]);
+    }
     return 42;
 }
 function ap_metrics_record(mixed ...$args): void {}
@@ -272,4 +279,53 @@ notify_check(array_map('intval', $repaired) === [1, 4], 'apply writes the parent
 notify_check((int) ap_db()->query('SELECT COUNT(*) FROM ap_publish_delivery_queue')->fetchColumn() === 0, 'repair does not queue delivery');
 notify_check((int) ap_db()->query('SELECT COUNT(*) FROM ap_fanout_delivery_queue')->fetchColumn() === 0, 'repair does not queue fan-out');
 
+// The scheduled path commits the mirror job with the Note. It must neither
+// mirror inline as well nor turn that job into an ActivityPub delivery.
+function ap_db_session_owner_user_id(): int { return 2; }
+function ap_jobs_enqueue(string $name): bool { return true; }
+function ap_redis_queue_push(string $queue, string $id): bool {
+    $GLOBALS['wake'][] = [$queue, $id, ap_db()->inTransaction()];
+    return true;
+}
+require_once $api.'/ap-scheduled-posts.php';
+ap_db()->exec("ALTER TABLE outbox_notes ADD COLUMN create_id TEXT;
+    CREATE TABLE masto_statuses(local_id INTEGER PRIMARY KEY,note_id TEXT,create_id TEXT,visibility TEXT);
+    CREATE TABLE ap_post_queue(id INTEGER PRIMARY KEY,state TEXT,owner_user_id INTEGER,owner_actor_id TEXT,
+        claimed_at TEXT,attempts INTEGER,published_note_id TEXT,published_at TEXT,updated_at TEXT,last_error TEXT);
+    INSERT INTO ap_post_queue VALUES (1,'publishing',2,'https://mkultra.monster/users/shana_flux','lease',1,NULL,NULL,NULL,NULL)");
+$row = ap_db()->query('SELECT * FROM ap_post_queue')->fetch();
+$mirrors = count($GLOBALS['bsky_mirrors']);
+$scheduled = ap_publish_status_text('scheduled reply', $parent, mediaLocalIds:[7], scheduledStore:
+    static fn(string $id,array $payload,callable $store): int => ap_queue_store_claim($row,$id,$payload,$store));
+$job = ap_db()->query('SELECT * FROM ap_publish_delivery_queue')->fetch();
+$payload = json_decode($job['payload_json'],true);
+notify_check($scheduled['ok'] && $job['note_id']===$scheduled['note_id'] && $job['owner_user_id']===2, 'scheduled reply queued once');
+notify_check($payload['skip_fedi'] && !$payload['skip_bsky'] && $payload['local_id']===42, 'mirror only');
+notify_check($GLOBALS['wake']===[['publish-delivery',$job['note_id'],false]], 'wake only after commit');
+notify_check(count($GLOBALS['bsky_mirrors'])===$mirrors && (int) ap_db()->query('SELECT COUNT(*) FROM ap_fanout_delivery_queue')->fetchColumn()===0,
+    'no duplicate inline delivery');
+
+// Exercise the real composer with an in-memory cover. Stop before wake-up.
+$cover = ['owner_user_id'=>2, 'local_id'=>99, 'public_url'=>'https://example.test/cover',
+    'mime'=>'image/png', 'description'=>'Cover alt', 'width'=>640, 'height'=>480];
+try {
+    ap_publish_status_text('scheduled cover', $parent, scheduledStore:
+        static function (string $id, array $payload, callable $store): int {
+            notify_check($payload['media_local_ids']===[], 'source cover ID never reaches delivery');
+            ap_db()->beginTransaction();
+            try {
+                ap_db()->exec('DELETE FROM masto_statuses');
+                $store();
+                $read = ap_db()->prepare('SELECT raw_create_json FROM outbox_notes WHERE id=?');
+                $read->execute([$id]);
+                $image = json_decode($read->fetchColumn(), true)['object']['attachment'][0];
+                notify_check($image['url']==='https://example.test/cover' && $image['name']==='Cover alt'
+                    && $image['width']===640 && $image['height']===480, 'scheduled AS2 cover and alt text');
+            } finally {
+                ap_db()->rollBack();
+            }
+            throw new ScheduledPostClaimLost();
+        }, scheduledCover:$cover);
+    throw new LogicException('Expected interrupted cover fixture');
+} catch (ScheduledPostClaimLost $e) {}
 echo "bsky-thread-local-notify-smoke: {$checks} checks passed\n";

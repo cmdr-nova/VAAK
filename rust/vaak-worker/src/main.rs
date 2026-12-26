@@ -86,10 +86,16 @@ mod recommendations;
 mod redis_util;
 mod self_thread;
 mod actor_warm;
+mod alias_backfill;
+mod followed_cache;
+mod bsky_cache_prune;
 mod bsky_workers;
+mod wafrn_catalog;
 mod worker_bridge;
 mod media_warm_queue;
 mod publish_queue;
+mod scheduled_blog;
+mod scheduled_posts;
 mod poll_tally;
 mod search_prune;
 mod search_index;
@@ -175,6 +181,44 @@ enum Command {
     },
     /// PHP CLI adapter only. The caller holds the spool lock.
     JetstreamIngest,
+    /// Rank the timer's bounded quiet-host candidates over private pipes.
+    FollowFallbackPlan,
+    /// Refresh the shared Wafrn catalog. --check-stdin validates a saved directory offline.
+    WafrnFriendRefresh {
+        #[arg(long)] check_stdin: bool,
+    },
+    /// Recover scheduled blog claims and return due deadlines to the PHP timer.
+    ScheduledBlog {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Maintain scheduled post history and return due IDs to the PHP timer.
+    ScheduledPosts {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: i64,
+        #[arg(long)] enabled: bool,
+    },
+    /// Scheduled Bluesky cache retention. Count only unless --apply.
+    BskyCachePrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] sources: String,
+        #[arg(long)] cutoff: String,
+        #[arg(long)] sweep: String,
+        #[arg(long, value_parser=clap::value_parser!(i64).range(1..=2000))] batch: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=50))] passes: u32,
+        #[arg(long)] apply: bool,
+    },
+    /// Scheduled PostgreSQL follow-map reader. PHP owns the cache publish.
+    BskyFollowedCache {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] profiles: i64,
+        #[arg(long)] owner: i64,
+    },
     /// Audit one bounded window behind the Search cursor. Read only unless --apply.
     SearchGaps {
         #[arg(long)] backend: i32,
@@ -351,6 +395,13 @@ enum Command {
         #[arg(long, default_value_t = 180)]
         scan_interval_secs: u64,
     },
+    /// Audit missing Bluesky bare-handle aliases. Only --apply inserts rows.
+    BskyAliasBackfill {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(i64).range(1..=500))]
+        batch_size: i64,
+    },
     /// Live actor warm: drain Redis queue + optional PG refresh enqueue (flat DID Redis).
     ActorWarm {
         /// Pull pending actors from bsky_actor_refresh_queue onto Redis once.
@@ -480,6 +531,22 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(bsky_workers::refresh(*limit, *backend, *table));
         }
+        Command::ScheduledBlog {backend, table, limit, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(scheduled_blog::run(*backend, *table, *limit, *now));
+        }
+        Command::ScheduledPosts {backend, table, limit, enabled} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(scheduled_posts::run(*backend, *table, *limit, *enabled));
+        }
+        Command::BskyCachePrune {backend, table, sources, cutoff, sweep, batch, passes, apply} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(bsky_cache_prune::run(*backend, *table, sources, cutoff, sweep, *apply, (*batch, *passes)));
+        }
+        Command::BskyFollowedCache {backend, table, profiles, owner} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(followed_cache::run(*backend, *table, *profiles, *owner));
+        }
         Command::SearchGaps {backend, table, sources, batch, apply} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(search_gaps::run(*backend, *table, sources, *batch, *apply));
@@ -512,6 +579,11 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(bsky_workers::gone_plan(*backend, *table, *now, *limit));
         }
+        Command::WafrnFriendRefresh { check_stdin } => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(wafrn_catalog::run(*check_stdin));
+        }
+        Command::FollowFallbackPlan => return follow_fallback::run_plan(),
         Command::ListenbrainzPoll => return listenbrainz_poll::run(),
         Command::JetstreamIngest => return bsky_workers::ingest(),
         _ => {}
@@ -564,7 +636,7 @@ async fn worker_main(cli: Cli) -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::ActorRefresh { .. } | Command::JetstreamIngest | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,
@@ -685,6 +757,9 @@ async fn worker_main(cli: Cli) -> Result<()> {
             } else {
                 anyhow::bail!("thin-media-warm requires --enqueue-once or --loop");
             }
+        }
+        Command::BskyAliasBackfill { apply, batch_size } => {
+            alias_backfill::run(&cfg, apply, batch_size).await?;
         }
         Command::ActorWarm {
             enqueue_once,

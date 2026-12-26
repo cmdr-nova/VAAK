@@ -22,6 +22,7 @@ if (!defined('AP_INBOX_LIB_ONLY')) {
 }
 require_once __DIR__ . '/ap-db.php';
 require_once __DIR__ . '/ap-inbox.php';
+require_once __DIR__ . '/ap-follow-fallback-worker.php';
 
 function ap_follow_fallback_interval_path(): string
 {
@@ -205,7 +206,8 @@ $summary = 'fallback accounts=' . (int) $result['accounts']
     . ' requests=' . (int) $result['requests']
     . ' imported=' . (int) $result['imported']
     . ' not_modified=' . (int) $result['not_modified']
-    . ' errors=' . (int) $result['errors'];
+    . ' errors=' . (int) $result['errors']
+    . ' engine=' . ($result['engine'] ?? 'idle');
 ap_delivery_log_append(ap_delivery_log_path(), $summary, 262144);
 fwrite(STDOUT, $summary . "\n");
 exit(empty($result['ok']) ? 1 : 0);

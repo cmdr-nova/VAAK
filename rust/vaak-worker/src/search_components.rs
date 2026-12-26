@@ -52,6 +52,123 @@ fn native_bsky_graph_did(raw:&str)->Result<Option<&str>> {
     Ok(Some(did))
 }
 
+fn followed_handles(
+    graph: &[String],
+    profiles: &HashMap<String, (u8, String)>,
+    owners: &HashMap<String, String>,
+) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut handles = HashSet::new();
+    for did in graph {
+        let Some((priority, raw)) = profiles.get(did) else {
+            continue;
+        };
+        let keys = crate::followed_cache::profile_keys(did);
+        if keys
+            .iter()
+            .take(*priority as usize)
+            .any(|key| owners.get(key).is_some_and(|owner| owner != did))
+        {
+            continue;
+        }
+        let Some(handle) = crate::followed_cache::profile_handle(did, raw) else {
+            continue;
+        };
+        if !seen.insert(handle.clone()) {
+            handles.remove(&handle);
+            continue;
+        }
+        let url = format!("https://bsky.app/profile/{handle}");
+        if [handle.as_str(), url.as_str()]
+            .iter()
+            .all(|key| owners.get(*key).is_none_or(|owner| owner == did))
+        {
+            handles.insert(handle);
+        }
+    }
+    handles
+}
+
+#[test]
+fn followed_handle_conflicts_do_not_change_did_edges() {
+    let graph = vec!["did:plc:a".to_string(), "did:plc:b".to_string()];
+    let mut profiles = HashMap::from([(
+        graph[0].clone(),
+        (0, r#"{"handle":"One.Test"}"#.to_string()),
+    )]);
+    let mut owners = HashMap::new();
+    assert!(followed_handles(&graph, &profiles, &owners).contains("one.test"));
+    owners.insert("one.test".to_string(), "did:plc:new".to_string());
+    assert!(followed_handles(&graph, &profiles, &owners).is_empty());
+    owners.clear();
+    profiles.insert(
+        graph[1].clone(),
+        (0, r#"{"handle":"one.test"}"#.to_string()),
+    );
+    assert!(followed_handles(&graph, &profiles, &owners).is_empty());
+    profiles.insert(
+        graph[0].clone(),
+        (
+            0,
+            r#"{"handle":"wrong.test","did":"did:plc:b"}"#.to_string(),
+        ),
+    );
+    assert!(!followed_handles(&graph, &profiles, &owners).contains("wrong.test"));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL fixture"]
+async fn followed_handles_postgres() -> Result<()> {
+    let db = crate::db::connect(&std::env::var("FOLLOWED_HANDLES_TEST_DB")?).await?;
+    db.batch_execute(r#"
+        SET search_path TO pg_temp,pg_catalog;
+        CREATE TEMP TABLE ap_users(id bigint,actor_id text,username text,actor_key text,disabled_at text);
+        CREATE TEMP TABLE following(owner_actor_id text, actor_id text,host text);
+        CREATE TEMP TABLE bsky_graph_sync(owner_user_id bigint,kind text,target_did text);
+        CREATE TEMP TABLE bsky_actor_profiles(actor_ref text PRIMARY KEY,did text,profile_json text,updated_at text);
+        CREATE TEMP TABLE masto_account_actors(account_id text,actor_id text);
+        CREATE TEMP TABLE remote_actors(actor_id text,username text,host text);
+        CREATE TEMP TABLE remote_custom_emojis(host text,shortcode text,url text);
+        INSERT INTO ap_users VALUES (1,'https://mkultra.monster/users/a','a','a',NULL),
+            (2,'https://mkultra.monster/users/b','b','b',NULL);
+        INSERT INTO bsky_graph_sync VALUES (1,'follow','did:plc:a'),(2,'block','did:plc:a');
+        INSERT INTO bsky_actor_profiles VALUES
+            ('did:plc:a','did:plc:a','{"handle":"One.Test"}','2026-12-25'),
+            ('https://bsky.app/profile/did:plc:a','did:plc:a','{"handle":"old.test"}','2026-12-26');
+    "#).await?;
+    let actor = "https://bsky.app/profile/one.test";
+    let input = [serde_json::json!({"uri":actor,"url":actor})];
+    let first = ComponentContext::load(&db, Some(1), &input).await?;
+    assert!(first.following.contains(actor));
+    assert!(!first
+        .following
+        .contains("https://bsky.app/profile/old.test"));
+    assert!(!ComponentContext::load(&db, Some(2), &input)
+        .await?
+        .following
+        .contains(actor));
+    db.batch_execute(
+        "INSERT INTO bsky_actor_profiles VALUES ('one.test','did:plc:new','{}','2026-12-27')",
+    )
+    .await?;
+    let moved = ComponentContext::load(&db, Some(1), &input).await?;
+    assert!(!moved.following.contains(actor));
+    assert!(moved
+        .relationship_actors
+        .contains("https://bsky.app/profile/did:plc:a"));
+    db.batch_execute(
+        r#"UPDATE bsky_actor_profiles SET profile_json='{"handle":"renamed.test"}' WHERE actor_ref='did:plc:a'"#,
+    )
+    .await?;
+    let renamed = "https://bsky.app/profile/renamed.test";
+    let both = [input[0].clone(), serde_json::json!({"uri":renamed,"url":renamed})];
+    let after = ComponentContext::load(&db, Some(1), &both).await?;
+    assert!(after.following.contains(renamed));
+    assert!(!after.following.contains(actor));
+    assert!(!ComponentContext::load(&db, Some(2), &both).await?.following.contains(renamed));
+    Ok(())
+}
+
 fn pattern(value: &'static str, cache: &'static std::sync::OnceLock<regex::Regex>) -> &'static regex::Regex {
     cache.get_or_init(|| regex::Regex::new(value).expect("constant Search component regex"))
 }
@@ -132,22 +249,76 @@ impl ComponentContext {
         let actors:Vec<String>=actor_keys.into_iter().collect();
         for row in db.query("SELECT actor_id,username,host FROM remote_actors WHERE actor_id=ANY($1)",&[&actors]).await? {let actor:String=row.try_get(0)?;let user:Option<String>=row.try_get(1)?;let host:Option<String>=row.try_get(2)?;context.remote.insert(root(&actor).into(),(user.unwrap_or_default(),host.unwrap_or_default()));}
         for (actor,host) in followed {context.relationship_actors.insert(root(&actor).into());context.following.extend(context.following_aliases(&actor,host.as_deref()));context.following_ids.insert(context.remote_id(&actor));}
-        let profile_keys:Vec<String>=graph.iter().flat_map(|did|[did.clone(),format!("https://bsky.app/profile/{did}"),format!("https://bsky.app/profile/{}",crate::library::actions::query(did))]).collect();
-        let mut profiles:HashMap<String,(u8,String)>=HashMap::new();
-        // The canonical component reader needs profiles only for actual followed
-        // DIDs. Empty parameter arrays still resolve tables in PostgreSQL.
-        context.bsky_profile_dependency=!(graph.is_empty()&&profile_keys.is_empty());
+        // Keep the same key order and ambiguity rules as ap_bsky_followed_handle_map.
+        // Include the requested aliases even if their new DID isn't followed.
+        let mut profile_keys: Vec<String> = graph
+            .iter()
+            .flat_map(|did| crate::followed_cache::profile_keys(did))
+            .collect();
+        context.bsky_profile_dependency = !graph.is_empty();
         if context.bsky_profile_dependency {
-        for row in db.query("SELECT actor_ref,did,profile_json FROM bsky_actor_profiles WHERE actor_ref=ANY($1) OR did=ANY($2) ORDER BY updated_at DESC",&[&profile_keys,&graph]).await? {
-            let actor:String=row.try_get(0)?;let did:String=row.try_get(1)?;let json:String=row.try_get(2)?;
-            let priority=if actor==did {0}else if actor==format!("https://bsky.app/profile/{did}"){1}else if actor==format!("https://bsky.app/profile/{}",crate::library::actions::query(&did)){2}else{3};
-            if profiles.get(&did).is_none_or(|(previous,_)|priority<*previous){profiles.insert(did,(priority,json));}
-
-        }
+            for actor in &actors {
+                if let Some(handle) = root(actor).strip_prefix("https://bsky.app/profile/") {
+                    let handle = handle.to_ascii_lowercase();
+                    if !handle.starts_with("did:") && !handle.contains('/') {
+                        profile_keys.push(format!("https://bsky.app/profile/{handle}"));
+                        profile_keys.push(handle);
+                    }
+                }
+            }
+            let rows=db.query("SELECT actor_ref,did,profile_json FROM bsky_actor_profiles WHERE actor_ref=ANY($1) OR did=ANY($2) ORDER BY updated_at DESC,actor_ref",&[&profile_keys,&graph]).await?;
+            let mut profiles = HashMap::new();
+            let mut owners = HashMap::new();
+            for row in rows {
+                let actor: String = row.try_get(0)?;
+                let did = row.try_get::<_, Option<String>>(1)?.unwrap_or_default();
+                let json: String = row.try_get(2)?;
+                let priority = if actor == did {
+                    0
+                } else if actor == format!("https://bsky.app/profile/{did}") {
+                    1
+                } else if actor
+                    == format!(
+                        "https://bsky.app/profile/{}",
+                        crate::library::actions::query(&did)
+                    )
+                {
+                    2
+                } else {
+                    3
+                };
+                owners.insert(actor, did.clone());
+                if profiles
+                    .get(&did)
+                    .is_none_or(|(previous, _)| priority < *previous)
+                {
+                    profiles.insert(did, (priority, json));
+                }
+            }
+            for handle in followed_handles(&graph, &profiles, &owners) {
+                let actor = format!("https://bsky.app/profile/{handle}");
+                context.following_ids.insert(context.remote_id(&actor));
+                context.relationship_actors.insert(actor.clone());
+                context.relationship_actors.insert(format!(
+                    "https://bsky.app/profile/{}",
+                    crate::library::actions::query(&handle)
+                ));
+                context.following.insert(actor);
+                context.following.insert(format!(
+                    "https://bsky.app/profile/{}",
+                    crate::library::actions::query(&handle)
+                ));
+            }
         }
         for did in graph {
-            context.following.extend(syntactic(&did));context.relationship_actors.insert(format!("https://bsky.app/profile/{did}"));context.relationship_actors.insert(format!("https://bsky.app/profile/{}",crate::library::actions::query(&did)));
-            if let Some((_,json))=profiles.get(&did) {let profile=serde_json::from_str::<Value>(json).ok().filter(Value::is_object);let handle=profile.as_ref().map(|p|trim(text(p,"handle")).to_ascii_lowercase()).unwrap_or_default();if !handle.is_empty()&&!handle.starts_with("did:"){let actor=format!("https://bsky.app/profile/{handle}");context.following_ids.insert(context.remote_id(&actor));context.relationship_actors.insert(actor.clone());context.relationship_actors.insert(format!("https://bsky.app/profile/{}",crate::library::actions::query(&handle)));context.following.insert(actor);context.following.insert(format!("https://bsky.app/profile/{}",crate::library::actions::query(&handle)));}}
+            context.following.extend(syntactic(&did));
+            context
+                .relationship_actors
+                .insert(format!("https://bsky.app/profile/{did}"));
+            context.relationship_actors.insert(format!(
+                "https://bsky.app/profile/{}",
+                crate::library::actions::query(&did)
+            ));
         }
         let hosts:Vec<String>=hosts.into_iter().collect();
         for row in db.query("SELECT host,shortcode,url FROM remote_custom_emojis WHERE host=ANY($1)",&[&hosts]).await? {let host:String=row.try_get(0)?;let code:String=row.try_get(1)?;let url:String=row.try_get(2)?;if url.starts_with("https://"){context.emoji.entry(host).or_default().insert(code,url);}}

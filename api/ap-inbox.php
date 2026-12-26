@@ -8236,7 +8236,9 @@ function ap_publish_status_text(
     ?string $quoteObjectId = null,
     ?array $poll = null,
     string $visibility = 'public',
-    ?callable $beforeStore = null
+    ?callable $beforeStore = null,
+    ?callable $scheduledStore = null,
+    ?array $scheduledCover = null
 ): array {
     if (!function_exists('ap_media_by_local_ids')) {
         require_once __DIR__ . '/ap-r2.php';
@@ -8251,6 +8253,15 @@ function ap_publish_status_text(
     $mediaRows = $mediaLocalIds ? ap_media_by_local_ids($mediaLocalIds) : [];
     if (count($mediaRows) !== count($mediaLocalIds)) {
         return ['ok' => false, 'error' => 'One or more media_ids are invalid'];
+    }
+
+    // Scheduled blog covers exist only in memory until the status has an ID.
+    // Never attach the source media row or enqueue its ID for delivery.
+    if ($scheduledCover !== null) {
+        if ($scheduledStore === null || $mediaLocalIds || (int) $scheduledCover['owner_user_id'] !== ap_db_session_owner_user_id()) {
+            throw new LogicException('Invalid scheduled cover context');
+        }
+        $mediaRows = [$scheduledCover];
     }
 
     $pollNorm = null;
@@ -8632,31 +8643,54 @@ function ap_publish_status_text(
     $plainForStore = $content !== ''
         ? $content
         : ($quoteObjectId !== '' ? '' : ($pollNorm !== null ? '(poll)' : '(media)'));
-    ap_outbox_store([
-        'id' => $noteId,
-        'create_id' => $createId,
-        'published' => $published,
-        'content' => $contentHtml !== '' ? $contentHtml : '<p></p>',
-        'in_reply_to' => $inReplyTo !== '' ? $inReplyTo : null,
-        'to' => $to,
-        'cc' => $cc,
-        'raw_create_json' => json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-        'kind' => $quoteObjectId !== '' ? 'quote' : ($pollNorm !== null ? 'poll' : 'compose'),
+    // Bluesky has no native polls — never mirror Question posts there.
+    $skipMirror = $pollNorm !== null || !empty($GLOBALS['ap_publish_skip_bsky']);
+    $deliveryPayload = [
+        'content' => $content,
         'visibility' => $visibility,
-    ]);
-    $localId = ap_masto_status_register(
-        $noteId,
-        $createId,
-        $published,
-        $plainForStore === '(poll)' ? '' : $plainForStore,
-        $replyLocalId,
-        $spoilerText,
-        $isSensitive,
-        $visibility
-    );
-    if ($mediaLocalIds) {
-        ap_media_attach_to_status($mediaLocalIds, $localId);
-    }
+        'media_local_ids' => $mediaLocalIds,
+        'spoiler_text' => $spoilerText,
+        'in_reply_to' => $inReplyTo,
+        'quote_object_id' => $quoteObjectId,
+        'quote_approval_pending' => $quoteApprovalPending,
+        'skip_bsky' => $skipMirror,
+        'skip_fedi' => $bskySide,
+    ];
+    // Only the scheduled publisher supplies this wrapper. Keep network calls,
+    // timeline fan-out and notifications outside the local commit.
+    $store = static function () use (
+        $noteId, $createId, $published, $contentHtml, $inReplyTo, $to, $cc, $create,
+        $quoteObjectId, $pollNorm, $visibility, $plainForStore, $replyLocalId,
+        $spoilerText, $isSensitive, $mediaLocalIds
+    ): int {
+        ap_outbox_store([
+            'id' => $noteId,
+            'create_id' => $createId,
+            'published' => $published,
+            'content' => $contentHtml !== '' ? $contentHtml : '<p></p>',
+            'in_reply_to' => $inReplyTo !== '' ? $inReplyTo : null,
+            'to' => $to,
+            'cc' => $cc,
+            'raw_create_json' => json_encode($create, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            'kind' => $quoteObjectId !== '' ? 'quote' : ($pollNorm !== null ? 'poll' : 'compose'),
+            'visibility' => $visibility,
+        ]);
+        $localId = ap_masto_status_register(
+            $noteId,
+            $createId,
+            $published,
+            $plainForStore === '(poll)' ? '' : $plainForStore,
+            $replyLocalId,
+            $spoilerText,
+            $isSensitive,
+            $visibility
+        );
+        if ($mediaLocalIds) {
+            ap_media_attach_to_status($mediaLocalIds, $localId);
+        }
+        return $localId;
+    };
+    $localId = $scheduledStore === null ? $store() : $scheduledStore($noteId, $deliveryPayload, $store);
     if ($pollNorm !== null) {
         $optsStore = [];
         foreach ($pollNorm['options'] as $title) {
@@ -8754,23 +8788,16 @@ function ap_publish_status_text(
     // the mirror below. CLI callers can run the same mirror worker inline.
     try {
         require_once __DIR__ . '/ap-publish-delivery.php';
-        $deliveryOwnerId = function_exists('ap_db_owner_user_id_for_actor')
-            ? ap_db_owner_user_id_for_actor($actor) : 0;
-        // Bluesky has no native polls — never mirror Question posts there.
-        $skipMirror = $pollNorm !== null || !empty($GLOBALS['ap_publish_skip_bsky']);
-        $deliveryPayload = [
-            'local_id' => $localId,
-            'content' => $content,
-            'visibility' => $visibility,
-            'media_local_ids' => $mediaLocalIds,
-            'spoiler_text' => $spoilerText,
-            'in_reply_to' => $inReplyTo,
-            'quote_object_id' => $quoteObjectId,
-            'quote_approval_pending' => $quoteApprovalPending,
-            'skip_bsky' => $skipMirror,
-            'skip_fedi' => $bskySide,
-        ];
-        if (!$bskySide && ap_publish_delivery_enqueue($deliveryOwnerId, $noteId, $deliveryPayload)) {
+        $queued = $scheduledStore !== null;
+        if ($queued) {
+            if (function_exists('ap_redis_queue_push')) ap_redis_queue_push('publish-delivery', $noteId);
+        } elseif (!$bskySide) {
+            $deliveryOwnerId = function_exists('ap_db_owner_user_id_for_actor')
+                ? ap_db_owner_user_id_for_actor($actor) : 0;
+            $deliveryPayload['local_id'] = $localId;
+            $queued = ap_publish_delivery_enqueue($deliveryOwnerId, $noteId, $deliveryPayload);
+        }
+        if ($queued) {
             // Best effort immediate wake; the scheduled worker is the durable
             // recovery path if process spawning is unavailable or interrupted.
             ap_publish_delivery_wake_async();
@@ -8795,6 +8822,8 @@ function ap_publish_status_text(
             ];
         }
     } catch (Throwable $e) {
+        // A committed scheduled job already owns delivery. Never replay it inline.
+        if ($scheduledStore !== null) throw $e;
         // Preserve the established synchronous path if the durable queue is
         // unavailable; never silently claim success without recording work.
         error_log('[ap-inbox] publish queue unavailable; using synchronous delivery: ' . $e->getMessage());

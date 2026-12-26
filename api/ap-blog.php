@@ -516,7 +516,7 @@ function ap_blog_save(int $ownerId, string $actorKey, array $in, ?array $coverFi
  * @param array<string, mixed> $row
  * @return array{ok:bool,error?:string,note_id?:string}
  */
-function ap_blog_publish_row(array $row, string $actorKey): array
+function ap_blog_publish_row(array $row, string $actorKey, ?callable $scheduledStore = null, ?array $scheduledCover = null): array
 {
     $ownerId = (int) ($row['owner_user_id'] ?? 0);
     $slug = (string) ($row['slug'] ?? '');
@@ -529,10 +529,12 @@ function ap_blog_publish_row(array $row, string $actorKey): array
         ap_blog_require_inbox();
         $teaser = ap_blog_teaser($row, $actorKey);
         $media = [];
-        $teaserMedia = ap_blog_teaser_media_copy((int) ($row['cover_media_id'] ?? 0), (string) ($row['cover_alt'] ?? ''));
-        if ($teaserMedia > 0) {
-            $media[] = $teaserMedia;
-            ap_blog_update_fields($ownerId, $actorKey, $slug, ['cover_teaser_media_id' => $teaserMedia]);
+        if ($scheduledStore === null) {
+            $teaserMedia = ap_blog_teaser_media_copy((int) ($row['cover_media_id'] ?? 0), (string) ($row['cover_alt'] ?? ''));
+            if ($teaserMedia > 0) {
+                $media[] = $teaserMedia;
+                ap_blog_update_fields($ownerId, $actorKey, $slug, ['cover_teaser_media_id' => $teaserMedia]);
+            }
         }
         $prevSkip = $GLOBALS['ap_publish_skip_bsky'] ?? null;
         $GLOBALS['ap_publish_skip_bsky'] = (int) ($row['teaser_bsky'] ?? 1) === 0;
@@ -546,7 +548,10 @@ function ap_blog_publish_row(array $row, string $actorKey): array
                 $teaser['spoiler'] !== '' ? true : null,
                 null,
                 null,
-                in_array($visibility, ['public', 'unlisted', 'private'], true) ? $visibility : 'public'
+                in_array($visibility, ['public', 'unlisted', 'private'], true) ? $visibility : 'public',
+                null,
+                $scheduledStore,
+                $scheduledCover
             );
         } finally {
             $GLOBALS['ap_publish_skip_bsky'] = $prevSkip;
@@ -555,6 +560,8 @@ function ap_blog_publish_row(array $row, string $actorKey): array
             return ['ok' => false, 'error' => (string) ($published['error'] ?? 'unknown error')];
         }
         $noteId = (string) ($published['note_id'] ?? '');
+        // Claude: the timer links the blog inside the outbox transaction.
+        if ($scheduledStore !== null) return ['ok'=>true, 'note_id'=>$noteId];
         ap_blog_set_note($actorKey, $slug, $noteId);
     }
     ap_blog_update_fields($ownerId, $actorKey, $slug, ['status' => 'published', 'published_at' => ap_db_now(), 'scheduled_at' => null, 'last_error' => '']);
@@ -617,63 +624,6 @@ function ap_blog_delete(int $ownerId, string $actorKey, string $slug): array
         return ['ok' => false, 'error' => 'Could not delete the blog post.'];
     }
     return ['ok' => true, 'notice' => (string) ($row['status'] ?? '') === 'published' ? 'Blog post deleted.' : 'Blog draft deleted.'];
-}
-
-/**
- * Publish scheduled posts that are due (cron: ap-queue-publish.php).
- *
- * @return array{due:int,published:int,failed:int}
- */
-function ap_blog_publish_due(int $limit = 5, ?int $now = null): array
-{
-    $now ??= time();
-    $stats = ['due' => 0, 'published' => 0, 'failed' => 0];
-    foreach (ap_blog_scheduled_rows(50) as $row) {
-        if ($stats['due'] >= $limit) {
-            break;
-        }
-        $ownerId = (int) ($row['owner_user_id'] ?? 0);
-        $actorKey = (string) ($row['actor_key'] ?? '');
-        $slug = (string) ($row['slug'] ?? '');
-        $status = (string) ($row['status'] ?? '');
-        if ($status === 'publishing') {
-            // A crashed run left it claimed; give it back after ten minutes.
-            $touched = strtotime((string) ($row['updated_at'] ?? '')) ?: $now;
-            if ($touched < $now - 600 && (string) ($row['note_id'] ?? '') === '') {
-                ap_blog_claim_status($ownerId, $actorKey, $slug, 'publishing', 'scheduled');
-            }
-            continue;
-        }
-        $due = strtotime((string) ($row['scheduled_at'] ?? '')) ?: PHP_INT_MAX;
-        if ($due > $now) {
-            continue;
-        }
-        $stats['due']++;
-        if (!ap_blog_claim_status($ownerId, $actorKey, $slug, 'scheduled', 'publishing')) {
-            continue;
-        }
-        $prevActor = function_exists('ap_request_actor_get') ? ap_request_actor_get() : null;
-        if (function_exists('ap_request_actor_set')) {
-            ap_request_actor_set($actorKey);
-        }
-        try {
-            $pub = ap_blog_publish_row($row, $actorKey);
-        } catch (Throwable $e) {
-            $pub = ['ok' => false, 'error' => $e->getMessage()];
-        } finally {
-            if (function_exists('ap_request_actor_set')) {
-                ap_request_actor_set(is_array($prevActor) && !empty($prevActor['key']) ? (string) $prevActor['key'] : null);
-            }
-        }
-        if (!empty($pub['ok'])) {
-            $stats['published']++;
-        } else {
-            $stats['failed']++;
-            // Back to drafts with the reason, so it never retries in a loop.
-            ap_blog_update_fields($ownerId, $actorKey, $slug, ['status' => 'draft', 'scheduled_at' => null, 'last_error' => 'Scheduled publish failed: ' . mb_substr((string) ($pub['error'] ?? 'unknown error'), 0, 400)]);
-        }
-    }
-    return $stats;
 }
 
 /**

@@ -308,12 +308,8 @@ try {
                 ap_followers_id_set(null, $warmOwner, true);
                 ap_blocks_actor_id_set($warmOwner);
                 $stats['relationship_sets_warmed'] = 3;
-                $bskyLib = __DIR__ . '/ap-bsky.php';
-                if (is_file($bskyLib)) {
-                    require_once $bskyLib;
-                    ap_bsky_followed_handle_map_warm($warmOwner);
-                    $stats['relationship_sets_warmed']++;
-                }
+                ap_bsky_followed_handle_map_warm($warmOwner);
+                $stats['relationship_sets_warmed']++;
             } catch (Throwable $e) {
                 error_log('[ap-maintain] relationship set warm: ' . $e->getMessage());
             }
@@ -545,22 +541,22 @@ try {
         try {
             if (is_file(__DIR__ . '/ap-bsky.php')) {
                 require_once __DIR__ . '/ap-bsky.php';
-                $bskyPrune = ap_bsky_posts_prune($eventsCutoff, $dryRun);
+                $bskyPrune = ap_bsky_posts_prune($eventsCutoff, $dryRun, $pruneProgress);
                 $stats['bsky_posts_deleted'] = (int) ($bskyPrune['posts'] ?? 0);
                 $stats['bsky_post_links_deleted'] = (int) ($bskyPrune['links'] ?? 0);
                 $stats['bsky_post_observations_deleted'] = (int) ($bskyPrune['observations'] ?? 0);
                 $stats['bsky_post_gone_deleted'] = (int) ($bskyPrune['gone'] ?? 0);
-                if ($stats['bsky_posts_deleted'] > 0 || $stats['bsky_post_links_deleted'] > 0
-                    || $stats['bsky_post_observations_deleted'] > 0) {
-                    $log(
-                        ($dryRun ? 'would_delete' : 'deleted')
-                        . " bsky_posts older_than=$eventsCutoff count={$stats['bsky_posts_deleted']}"
-                        . " orphan_links={$stats['bsky_post_links_deleted']}"
-                        . " orphan_observations={$stats['bsky_post_observations_deleted']}"
-                    );
-                } else {
-                    $log("bsky_posts prune: nothing older than $eventsCutoff");
-                }
+                $stats['bsky_prune_batches'] = $pruneProgress['rounds'];
+                $stats['bsky_prune_limited'] = $pruneProgress['limited'];
+                $stats['bsky_gone_checks_deleted'] = $pruneProgress['checks'];
+                $log(
+                    ($dryRun ? 'would_delete' : 'deleted')
+                    . " bsky_posts older_than=$eventsCutoff count={$bskyPrune['posts']}"
+                    . " orphan_links={$bskyPrune['links']} orphan_observations={$bskyPrune['observations']}"
+                    . " gone={$bskyPrune['gone']}"
+                    . ($dryRun ? '' : " sweep_checks={$pruneProgress['checks']} batches={$pruneProgress['rounds']}")
+                    . ($pruneProgress['limited'] ? ' budget_reached=1' : '')
+                );
             }
         } catch (Throwable $e) {
             $stats['errors']++;
