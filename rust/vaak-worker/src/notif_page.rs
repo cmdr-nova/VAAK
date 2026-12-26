@@ -921,12 +921,7 @@ pub async fn load_notification_page(
                         targets.push(target);
                     }
                 }
-                let missing = notif::missing_local_note_uris(db, &targets).await.unwrap_or_default();
-                let texts = if hidden_sets.muted_phrases.is_empty() {
-                    HashMap::new()
-                } else {
-                    status_texts(db, &targets).await.unwrap_or_default()
-                };
+                let checks = notif::targets::load(db, &targets, !hidden_sets.muted_phrases.is_empty()).await;
                 for row in rows {
                     let id: i64 = row.get(0);
                     let created: String = row.try_get::<_, Option<String>>(1)?.unwrap_or_default();
@@ -971,17 +966,18 @@ pub async fn load_notification_page(
                         }
                     }
                     let target = notif::mention_target_object_id(&object_id);
-                    let (body, spoiler) = texts.get(target.trim_end_matches('/')).cloned().unwrap_or_default();
-                    let hidden_row = notification_hidden(HideFlags {
-                        deleted: false,
-                        undone_follow: false,
-                        blocked: hidden_sets.is_hidden(actor_id.trim_end_matches('/')),
-                        missing_target: notif::is_local_vaak_note(&target) && missing.contains(target.trim_end_matches('/')),
-                        type_name: &type_name,
-                        want: &want,
-                        texts: &[content.as_str(), body.as_str(), spoiler.as_str()],
-                        muted: &hidden_sets.muted_phrases,
-                    }) || type_name.is_empty();
+                    let hidden_row = type_name.is_empty() || checks.any_text(&target, |body, spoiler| {
+                        notification_hidden(HideFlags {
+                            deleted: false,
+                            undone_follow: false,
+                            blocked: hidden_sets.is_hidden(actor_id.trim_end_matches('/')),
+                            missing_target: checks.missing.contains(&target),
+                            type_name: &type_name,
+                            want: &want,
+                            texts: &[content.as_str(), body, spoiler],
+                            muted: &hidden_sets.muted_phrases,
+                        })
+                    });
                     let sort = sort_secs(&created);
                     oldest = oldest.min(sort);
                     let snow = notif::snowflake_id(Some(&created), id, 5);
@@ -1229,28 +1225,6 @@ pub async fn load_notification_page(
     };
     let _ = BATCH;
     Ok(PageOutcome::Page { items, has_more: has_more && !next_cursor.is_empty(), next_cursor })
-}
-
-async fn status_texts(db: &Client, uris: &[String]) -> Result<HashMap<String, (String, String)>> {
-    let mut keys: Vec<String> = uris.iter().map(|uri| uri.trim().trim_end_matches('/').to_string()).filter(|uri| uri.starts_with("https://")).collect();
-    keys.sort();
-    keys.dedup();
-    let mut out = HashMap::new();
-    if keys.is_empty() {
-        return Ok(out);
-    }
-    for row in db
-        .query(
-            "SELECT rtrim(note_id, '/'), COALESCE(content_text, ''), COALESCE(spoiler_text, '')
-             FROM masto_statuses WHERE rtrim(note_id, '/') = ANY($1)",
-            &[&keys],
-        )
-        .await
-        .context("notification muted status text")?
-    {
-        out.insert(row.get(0), (row.get(1), row.get(2)));
-    }
-    Ok(out)
 }
 
 async fn load_poll_batch(db: &Client, now: &str, before: Option<i64>) -> Result<Vec<tokio_postgres::Row>> {

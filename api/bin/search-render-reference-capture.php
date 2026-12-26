@@ -43,6 +43,10 @@ $captures=[];
 foreach ([['name'=>'rust','following'=>false],['name'=>'café & tea','following'=>true],['name'=>"\u{00A0}tag\u{2009}",'following'=>'0'],['name'=>'','following'=>true],['name'=>'0','following'=>'1']] as $i=>$tag) {
  ob_start();admin_search_render_hashtag($tag);$captures['tag_'.$i]=['kind'=>'hashtag','input'=>$tag,'html'=>ob_get_clean()];
 }
+// A fixture handle must resolve locally even when the full Bluesky helpers
+// are loaded. No session credentials or remote identity lookup.
+ap_db()->exec("CREATE TEMP TABLE bsky_sessions(handle TEXT, did TEXT)");
+ap_db()->exec("INSERT INTO bsky_sessions VALUES('alice.test','did:plc:fixturealice')");
 $base=['id'=>'','uri'=>'https://remote.test/users/alice','url'=>'https://remote.test/@alice','username'=>'alice','acct'=>'alice@remote.test','display_name'=>'Alice'];
 foreach (['remote'=>$base,'following'=>$base,'local'=>array_replace($base,['uri'=>'https://mkultra.monster/users/Another/','url'=>'https://mkultra.monster/users/Another','username'=>'Another']),'own'=>array_replace($base,['uri'=>vaak_actor_id(),'url'=>vaak_actor_id(),'username'=>'fixture','acct'=>'fixture']),'empty'=>array_replace($base,['uri'=>'','url'=>'']),'unicode'=>array_replace($base,['display_name'=>"\u{00A0}Alice\u{2009}"]),'emoji'=>array_replace($base,['display_name'=>'Alice :wave: & :unknown:']),'rich'=>array_replace($base,['avatar'=>'http://plain.test/a.png','avatar_static'=>' https://remote.test/a.png?x=1&y="2" ','bot'=>true,'locked'=>true,'followers_count'=>12345,'note'=>'<p>Tom &amp; Jerry\t <b>"quoted"</b> &lt;3</p><p>'.str_repeat('é',190).' &amp;tail</p>']),'bsky'=>array_replace($base,['uri'=>'','url'=>'https://bsky.app/profile/alice.test','acct'=>'alice.test','followers_count'=>'1','bot'=>'1','note'=>"  line\none  "])] as $name=>$acc) {
  $following=$name==='following'?[$acc['uri']=>true]:[];
@@ -53,6 +57,7 @@ foreach (['remote'=>$base,'following'=>$base,'local'=>array_replace($base,['uri'
  $facts['emoji_map']=ap_remote_emoji_map_for_host((string)(parse_url($target,PHP_URL_HOST)??''));
  ob_start();admin_search_render_account($acc,$following);$captures['account_'.$name]=['kind'=>'account','input'=>$acc,'facts'=>$facts,'following_ids'=>$following,'owner_actor'=>vaak_actor_id(),'viewer_username'=>admin_search_viewer_username(),'html'=>ob_get_clean()];
 }
+ap_db()->exec('DROP TABLE temp.bsky_sessions');
 foreach ([['q'=>'a & café','counts'=>[1,0,2],'more'=>[false,false,true]],['q'=>"\u{00A0}",'counts'=>[0,1,1],'more'=>[true,true,false]]] as $i=>$case) {
  $results=[];$more=[];foreach(['accounts','hashtags','statuses'] as $j=>$section){$results[$section]=array_fill(0,$case['counts'][$j],null);$more[$section]=$case['more'][$j];}
  ob_start();admin_search_render_summary($case['q'],$results,$more);$captures['summary_'.$i]=['kind'=>'summary','input'=>$case,'html'=>ob_get_clean()];
@@ -68,6 +73,7 @@ foreach ($cards['captures'] as $name=>$case) {
   foreach($case['context'][$field]??[] as $row){$keys=array_keys($row);ap_db()->prepare('INSERT INTO '.$table.'('.implode(',',$keys).') VALUES('.implode(',',array_fill(0,count($keys),'?')).')')->execute(array_values($row));}
  }
  unset($GLOBALS['ap_masto_flag_memo']);
+ ap_masto_owner_flag_set_forget();
  ap_db()->exec('UPDATE actor_profile SET auto_unblur_sensitive='.(int)!empty($case['context']['profile']['auto_unblur_sensitive']));
  $source=is_array($case['normalized_status']??null)?$case['normalized_status']:$case['status'];
  $seedSource=function(array $source)use(&$seedSource):void {

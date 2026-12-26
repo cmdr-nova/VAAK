@@ -8,13 +8,14 @@ declare(strict_types=1);
 require __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_post_gone_migrate', 'ap_bsky_post_gone_remember', 'ap_bsky_post_is_gone',
-    'ap_bsky_gone_check_due', 'ap_bsky_gone_sweep',
+    'ap_bsky_confirm_post_batch',
 ]);
 reference_load(dirname(__DIR__) . '/ap-mastodon.php', ['ap_masto_timeline_body_drop_deleted_bsky']);
 const AP_BSKY_PUBLIC_API = 'https://public.api.test';
 const AP_BSKY_GONE_CHECK_POINTS = [300, 1800, 10800, 43200, 129600];
 const AP_BSKY_GONE_SWEEP_WINDOW = 172800;
 const AP_BSKY_GONE_SWEEP_BATCH = 100;
+require dirname(__DIR__) . '/ap-bsky-gone-sweep.php';
 
 $GLOBALS['db'] = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 function ap_db(): PDO { return $GLOBALS['db']; }
@@ -25,14 +26,15 @@ $GLOBALS['gone'] = [];
 $GLOBALS['xrpc_down'] = false;
 function ap_bsky_xrpc(string $host, string $nsid, string $method, array $query, $body, $tok, int $timeout): array
 {
-    $uris = explode(',', (string) $query['uris']);
+    $uris = $query['uris'];
     $GLOBALS['calls'][] = $uris;
+    if (isset($GLOBALS['bad_body'])) return ['ok' => true, 'status' => 200, 'body' => $GLOBALS['bad_body']];
     if ($GLOBALS['xrpc_down']) return ['ok' => false, 'status' => 502];
     $posts = [];
     foreach ($uris as $u) {
         if (!isset($GLOBALS['gone'][$u])) $posts[] = ['uri' => $u];
     }
-    return ['ok' => true, 'json' => ['posts' => $posts]];
+    return ['ok' => true, 'status' => 200, 'body' => json_encode(['posts' => $posts]), 'json' => ['posts' => $posts]];
 }
 $GLOBALS['tombstoned'] = [];
 function ap_bsky_tombstone_uri(string $uri, ?int $owner = null, bool $remember = false): bool
@@ -81,6 +83,15 @@ $ins->execute(['at://did:plc:friend/app.bsky.feed.post/f', 'did:plc:friend', $at
 $ins->execute(['at://did:plc:me/app.bsky.feed.post/m', 'did:plc:me', $at(600), $at(10)]);
 $GLOBALS['gone']['at://did:plc:stranger/app.bsky.feed.post/b'] = true;
 
+foreach (['{}', '{"posts":{}}', '{"posts":[{}]}', '{"posts":[{"uri":"other"}]}', '{"error":"bad","posts":[]}'] as $invalid) {
+    $GLOBALS['bad_body'] = $invalid;
+    $r = ap_bsky_gone_sweep(100, 8.0, $now);
+    $check($r['failed'] === 2 && !$GLOBALS['tombstoned'], 'invalid response rejected ' . $invalid);
+}
+$GLOBALS['bad_body'] = '{"posts":[]}';
+$check(ap_bsky_confirm_post_batch(['at://did:plc:stranger/app.bsky.feed.post/b'], 6) === [], 'valid empty result');
+unset($GLOBALS['bad_body']);
+$GLOBALS['calls'] = [];
 $GLOBALS['xrpc_down'] = true;
 $r = ap_bsky_gone_sweep(100, 8.0, $now);
 $check($r === ['checked' => 0, 'removed' => 0, 'failed' => 2], 'failed call removes nothing ' . json_encode($r));

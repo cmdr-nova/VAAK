@@ -37,24 +37,12 @@ function ap_phyrian_moments_enabled(): bool
 }
 
 /**
- * @return array{memo: array<int, array{ok:bool, row:?array<string, mixed>}>, lookups:int}
+ * @return array<int, array{ok:bool, row:?array<string, mixed>}>
  */
-function &ap_phyrian_moments_state(): array
+function &ap_phyrian_moments_memo(): array
 {
-    static $state = ['memo' => [], 'lookups' => 0];
-    return $state;
-}
-
-function ap_phyrian_moments_cache_reset(): void
-{
-    $state = &ap_phyrian_moments_state();
-    $state['memo'] = [];
-    $state['lookups'] = 0;
-}
-
-function ap_phyrian_moments_lookup_count(): int
-{
-    return (int) ap_phyrian_moments_state()['lookups'];
+    static $memo = [];
+    return $memo;
 }
 
 function ap_phyrian_moments_h(string $value): string
@@ -106,9 +94,9 @@ function ap_phyrian_moments_snapshot(int $ownerUserId, ?PDO $db = null): array
     if (!ap_phyrian_moments_enabled() || $ownerUserId < 1) {
         return ['ok' => true, 'row' => null];
     }
-    $state = &ap_phyrian_moments_state();
-    if (isset($state['memo'][$ownerUserId])) {
-        return $state['memo'][$ownerUserId];
+    $memo = &ap_phyrian_moments_memo();
+    if (isset($memo[$ownerUserId])) {
+        return $memo[$ownerUserId];
     }
     if (!$db instanceof PDO) {
         if (!function_exists('ap_db')) {
@@ -121,7 +109,6 @@ function ap_phyrian_moments_snapshot(int $ownerUserId, ?PDO $db = null): array
         }
     }
     try {
-        $state['lookups']++;
         $st = $db->prepare(
             'SELECT status, strain, resonance, generation, level,
                     banked_resonance, resonance_exchanges, inductions_given,
@@ -140,7 +127,7 @@ function ap_phyrian_moments_snapshot(int $ownerUserId, ?PDO $db = null): array
         $result = ['ok' => false, 'row' => null];
         error_log('[phyrian-moments] lookup failed: ' . $e->getMessage());
     }
-    $state['memo'][$ownerUserId] = $result;
+    $memo[$ownerUserId] = $result;
     return $result;
 }
 

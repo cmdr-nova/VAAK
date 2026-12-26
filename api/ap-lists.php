@@ -899,20 +899,6 @@ function ap_lists_moderation_dids(int $ownerUserId): array
     return $out;
 }
 
-/** Nostr keys (lowercase hex) on this viewer's active moderation lists. */
-function ap_lists_moderation_nostr_keys(int $ownerUserId): array
-{
-    $out = [];
-    try {
-        foreach (ap_lists_moderation_members($ownerUserId) as $row) {
-            if (ap_list_is_nostr_ref((string) $row['actor_id'])) $out[strtolower(substr((string) $row['actor_id'], 6))] = true;
-        }
-    } catch (Throwable $e) {
-        return [];
-    }
-    return $out;
-}
-
 function ap_list_is_nostr_ref(string $ref): bool
 {
     return preg_match('/^nostr:[0-9a-f]{64}$/i', trim($ref)) === 1;

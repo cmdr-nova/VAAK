@@ -6,7 +6,7 @@ declare(strict_types=1);
  * posts AppView does not return. SQLite in memory, XRPC recorded.
  */
 require __DIR__ . '/migration-reference-functions.php';
-reference_load(dirname(__DIR__) . '/ap-bsky.php', ['ap_bsky_reconcile_author_cache_deletes', 'ap_bsky_purge_missing_uris']);
+reference_load(dirname(__DIR__) . '/ap-bsky.php', ['ap_bsky_reconcile_author_cache_deletes', 'ap_bsky_confirm_post_batch', 'ap_bsky_purge_missing_uris']);
 const AP_BSKY_PUBLIC_API = 'https://public.api.test';
 
 $GLOBALS['db'] = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
@@ -19,13 +19,13 @@ $GLOBALS['tombstoned'] = [];
 $GLOBALS['gone'] = [];
 function ap_bsky_xrpc(string $host, string $nsid, string $method, array $query, $body, $tok, int $timeout): array
 {
-    $uris = explode(',', (string) $query['uris']);
+    $uris = $query['uris'];
     $GLOBALS['calls'][] = count($uris);
     $posts = [];
     foreach ($uris as $u) {
         if (!isset($GLOBALS['gone'][$u])) $posts[] = ['uri' => $u];
     }
-    return ['ok' => true, 'json' => ['posts' => $posts]];
+    return ['ok' => true, 'status' => 200, 'body' => json_encode(['posts' => $posts]), 'json' => ['posts' => $posts]];
 }
 function ap_bsky_tombstone_uri(string $uri, ?int $owner): bool { $GLOBALS['tombstoned'][] = $uri; return true; }
 

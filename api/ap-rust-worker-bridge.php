@@ -1,0 +1,65 @@
+<?php
+declare(strict_types=1);
+if (PHP_SAPI !== 'cli') exit(1);
+
+/**
+ * One Rust process per cron run. Only the CLI launcher invokes the adapter.
+ * Null permits legacy fallback before the handshake. Once acknowledged, a
+ * broken pipe must leave recovery to the next run, never a second writer.
+ */
+function ap_rust_worker_exchange(string $command, array $args, callable $apply): ?array
+{
+    $flag = match ($command) {
+        'listenbrainz-poll' => 'VAAK_RUST_LISTENBRAINZ',
+        'bsky-gone-plan' => 'VAAK_RUST_BSKY_GONE_PLAN',
+        'poll-tally-plan' => 'VAAK_RUST_POLL_TALLY_PLAN',
+        'search-index' => 'VAAK_RUST_SEARCH_INDEX',
+        'search-gaps' => 'VAAK_RUST_SEARCH_GAPS',
+        'search-prune' => 'VAAK_RUST_SEARCH_PRUNE',
+        'action-drain' => 'VAAK_RUST_ACTION_DRAIN',
+        'publish-queue' => 'VAAK_RUST_PUBLISH_QUEUE',
+        'media-warm-queue' => 'VAAK_RUST_MEDIA_WARM',
+        'actor-refresh' => 'VAAK_RUST_ACTOR_REFRESH',
+        'jetstream-ingest' => 'VAAK_RUST_JETSTREAM_INGEST',
+    };
+    $bin = getenv('VAAK_WORKER_BIN') ?: '/usr/local/bin/vaak-worker';
+    if (getenv($flag) === '0' || !is_executable($bin) || !function_exists('proc_open')) {
+        return null;
+    }
+    $proc = proc_open([$bin, $command, ...$args], [['pipe', 'r'], ['pipe', 'w'], STDERR], $pipes);
+    if (!is_resource($proc)) return null;
+    $done = null;
+    try {
+        $read = [$pipes[1]];
+        $write = $except = [];
+        if (stream_select($read, $write, $except, 5) !== 1) {
+            proc_terminate($proc);
+            return null;
+        }
+        if (json_decode((string) fgets($pipes[1]), true) !== ['ready' => 1]) {
+            error_log("[rust-worker] $command unavailable before handshake, using PHP");
+            return null;
+        }
+        $reply = "ok\n";
+        while (true) {
+            if (fwrite($pipes[0], $reply) !== strlen($reply)) {
+                throw new RuntimeException("$command acknowledgement lost");
+            }
+            $line = fgets($pipes[1]);
+            if ($line === false) throw new RuntimeException("$command stopped without result");
+            $message = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+            if (is_array($message['done'] ?? null)) {
+                $done = $message['done'];
+                break;
+            }
+            if (!is_string($message['op'] ?? null)) throw new RuntimeException('Invalid worker operation');
+            $reply = $apply($message) . "\n";
+        }
+    } finally {
+        fclose($pipes[0]);
+        fclose($pipes[1]);
+        $exit = proc_close($proc);
+    }
+    if ($exit !== 0) throw new RuntimeException("$command failed after dispatch");
+    return $done;
+}

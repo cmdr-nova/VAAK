@@ -6031,25 +6031,21 @@ function ap_masto_resolve_our_liked_status(string $objectId): ?array
 
     // Outbox note by exact id
     try {
-        $st = ap_db()->prepare('SELECT * FROM outbox_notes WHERE id = ? OR id = ? LIMIT 1');
-        $st->execute([$objectId, $objectId . '/']);
+        $st = ap_db()->prepare('SELECT * FROM outbox_notes WHERE id IN (?, ?) ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1');
+        $st->execute([$objectId, $objectId . '/', $objectId]);
         $ob = $st->fetch();
-        if (is_array($ob) && function_exists('ap_masto_status_from_as2_note')) {
-            $raw = (string) ($ob['raw_create_json'] ?? '');
-            $decoded = $raw !== '' ? json_decode($raw, true) : null;
-            $note = is_array($decoded) ? ($decoded['object'] ?? $decoded) : null;
-            if (is_array($note)) {
+        $note = is_array($ob) ? ap_masto_public_outbox_note($ob) : null;
+        if ($note !== null) {
+            if ($note !== []) {
                 $status = ap_masto_status_from_as2_note($note, $objectId);
                 if (is_array($status)) {
                     return $status;
                 }
             }
-            // Plain outbox row → ensure masto_statuses then re-read
-            if (function_exists('ap_masto_backfill_outbox_statuses')) {
-                ap_masto_backfill_outbox_statuses();
-            }
-            $local2 = ap_masto_status_by_note_id($objectId);
-            if (is_array($local2)) {
+            // Ice Cubes can request many targets at once. Never repair unrelated shares here.
+            ap_masto_register_outbox_row($ob);
+            $local2 = ap_masto_status_by_note_id((string) $ob['id']);
+            if (is_array($local2) && ($local2['visibility'] ?? '') === 'public') {
                 return ap_masto_status_from_row($local2);
             }
         }
@@ -18640,46 +18636,6 @@ function ap_masto_search_statuses(string $q, int $limit): array
     return array_slice($out, 0, $limit);
 }
 
-/** True if hashtag was recently seen in local cache (cheap existence check). */
-function ap_masto_search_tag_seen(string $name): bool
-{
-    $escapeSql = ap_masto_search_like_escape_sql();
-    $name = ap_masto_normalize_tag_name($name);
-    if ($name === '') {
-        return false;
-    }
-    if (!function_exists('ap_search_fts_exists')) {
-        require_once __DIR__ . '/ap-search-fts.php';
-    }
-    if (function_exists('ap_search_fts_exists') && ap_search_fts_available() && ap_search_fts_exists('#' . $name, $name)) {
-        return true;
-    }
-    $needle = '%#' . str_replace(['%', '_'], ['\\%', '\\_'], $name) . '%';
-    try {
-        $st = ap_db()->prepare(
-            "SELECT 1 FROM events WHERE summary IS NOT NULL AND lower(summary) LIKE ? $escapeSql LIMIT 1"
-        );
-        $st->execute([$needle]);
-        if ($st->fetchColumn()) {
-            return true;
-        }
-    } catch (Throwable $e) {
-        // ignore
-    }
-    try {
-        $st = ap_db()->prepare(
-            "SELECT 1 FROM outbox_notes WHERE lower(COALESCE(content,'')) LIKE ? $escapeSql LIMIT 1"
-        );
-        $st->execute([$needle]);
-        if ($st->fetchColumn()) {
-            return true;
-        }
-    } catch (Throwable $e) {
-        // ignore
-    }
-    return false;
-}
-
 /**
  * Find an Announce whose fabricated inner Note id matches $statusId.
  * Covers type-8 announce_inner ids and legacy type-1 crc32 phantoms (pre-fix).
@@ -19256,15 +19212,7 @@ function ap_masto_status_from_reblog(array $reblogRow, array $original): array
  */
 function ap_masto_own_reblogs_as_statuses(int $limit = 40, ?string $maxId = null, ?int $ownerUserId = null, ?string $notBefore = null): array
 {
-    static $didBackfill = false;
-    if (!$didBackfill && function_exists('ap_masto_backfill_reblogs_from_events')) {
-        $didBackfill = true;
-        try {
-            ap_masto_backfill_reblogs_from_events();
-        } catch (Throwable $e) {
-            // non-fatal
-        }
-    }
+    // Only persisted boosts have real activity IDs. Historical boost_ok events do not.
     $limit = max(1, min(80, $limit));
     $out = [];
     $notBeforeTs = ($notBefore !== null && $notBefore !== '') ? strtotime($notBefore) : false;

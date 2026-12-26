@@ -2978,15 +2978,19 @@ SQL);
 
     ap_profile_ensure_default($db);
 
-    // Site blog/note shares used to land in outbox only — keep Ice Cubes in sync.
+    // SQLite development migration only. Never sweep the outbox from notification reads.
     try {
-        $missing = (int) $db->query(
-            "SELECT COUNT(*) FROM outbox_notes o
+        $missing = $db->query(
+            "SELECT o.* FROM outbox_notes o
              WHERE COALESCE(o.kind, 'compose') IN ('blog', 'note', 'compose')
-             AND NOT EXISTS (SELECT 1 FROM masto_statuses s WHERE s.note_id = o.id)"
-        )->fetchColumn();
-        if ($missing > 0 && function_exists('ap_masto_backfill_outbox_statuses')) {
-            ap_masto_backfill_outbox_statuses();
+             AND o.visibility = 'public'
+             AND NOT EXISTS (SELECT 1 FROM masto_statuses s WHERE s.note_id = o.id)
+             ORDER BY o.published ASC"
+        )->fetchAll();
+        foreach ($missing as $row) {
+            if (ap_masto_public_outbox_note($row) !== null) {
+                ap_masto_register_outbox_row($row);
+            }
         }
     } catch (Throwable $e) {
         // tables may still be mid-create on first boot
@@ -4660,48 +4664,6 @@ function ap_account_media_resolve(mixed $url, ?string $actorUrl = null): ?string
         return null;
     }
     return $sanitized;
-}
-
-/**
- * What a maintenance pass should do with a stored avatar or header URL.
- *
- * @return array{action:'keep'|'clear'|'replace',replacement:?string}
- */
-function ap_account_media_repair_decision(?string $url, ?string $actorId, ?string $profileJson, string $kind): array
-{
-    $url = is_string($url) ? trim($url) : '';
-    if ($url === '' || !ap_account_media_is_broken_local($url)) {
-        return ['action' => 'keep', 'replacement' => null];
-    }
-    if (is_string($profileJson) && $profileJson !== '' && in_array($kind, ['icon', 'image'], true)) {
-        $doc = json_decode($profileJson, true);
-        $field = $kind === 'image' ? 'image' : 'icon';
-        if (is_array($doc)) {
-            $replacement = ap_remote_actor_as2_media_url($doc[$field] ?? null, $actorId);
-            if (is_string($replacement) && $replacement !== '' && !ap_account_media_is_broken_local($replacement)) {
-                return ['action' => 'replace', 'replacement' => $replacement];
-            }
-        }
-    }
-    return ['action' => 'clear', 'replacement' => null];
-}
-
-/**
- * Cached account media whose public URL 404s on this host.
- * A usable remote source URL replaces it; otherwise the cache row should go.
- *
- * @return array{action:'keep'|'delete'|'replace',replacement:?string}
- */
-function ap_account_media_cache_repair_decision(?string $publicUrl, ?string $sourceUrl): array
-{
-    if (!ap_account_media_is_broken_local((string) $publicUrl)) {
-        return ['action' => 'keep', 'replacement' => null];
-    }
-    $source = ap_account_media_resolve($sourceUrl);
-    if (is_string($source) && !ap_account_media_is_broken_local($source)) {
-        return ['action' => 'replace', 'replacement' => $source];
-    }
-    return ['action' => 'delete', 'replacement' => null];
 }
 
 /**
@@ -6443,29 +6405,6 @@ function ap_events_refresh_create_from_update(
     }
 }
 
-/** One-shot: mark Creates deleted when a Delete event already exists for the same object. */
-function ap_events_backfill_deleted_from_deletes(): int
-{
-    try {
-        $st = ap_db()->prepare(
-            "UPDATE events SET action_taken = 'deleted'
-             WHERE type IN ('Create', 'Announce', 'Update', 'Quote', 'QuotePost')
-               AND action_taken IN ('log', 'local_observe', 'local_fav_update')
-               AND object_id IS NOT NULL AND object_id != ''
-               AND EXISTS (
-                 SELECT 1 FROM events d
-                 WHERE d.type = 'Delete'
-                   AND (d.object_id = events.object_id OR d.object_id = events.object_id || '/')
-               )"
-        );
-        $st->execute();
-        return (int) $st->rowCount();
-    } catch (Throwable $e) {
-        error_log('[ap-db] events_backfill_deleted: ' . $e->getMessage());
-        return 0;
-    }
-}
-
 /** Look up a firehose event by ActivityPub object URL. */
 function ap_event_by_object_id(string $objectId): ?array
 {
@@ -7121,57 +7060,6 @@ function ap_notification_missing_local_notes(array $uris): array
         }
     }
     return $missing;
-}
-
-/**
- * Remote (or any https) targets that have a Delete or Tombstone event.
- * action_taken=deleted is also used for an undone boost, so it is not a deleted post.
- *
- * @param list<string> $uris
- * @return array<string,true>
- */
-function ap_notification_event_deleted_objects(array $uris): array
-{
-    $want = [];
-    foreach ($uris as $uri) {
-        $uri = rtrim(trim((string) $uri), '/');
-        if ($uri !== '' && str_starts_with($uri, 'https://')) {
-            $want[$uri] = true;
-        }
-    }
-    if ($want === []) {
-        return [];
-    }
-    $found = [];
-    try {
-        $db = ap_db();
-        foreach (array_chunk(array_keys($want), 80) as $chunk) {
-            $keys = [];
-            foreach ($chunk as $uri) {
-                $keys[] = $uri;
-                $keys[] = $uri . '/';
-            }
-            $ph = implode(',', array_fill(0, count($keys), '?'));
-            $st = $db->prepare(
-                "SELECT object_id FROM events
-                 WHERE object_id IN ($ph)
-                   AND type IN ('Delete', 'Tombstone')"
-            );
-            $st->execute($keys);
-            foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $id) {
-                $found[rtrim((string) $id, '/')] = true;
-            }
-        }
-    } catch (Throwable $e) {
-        return [];
-    }
-    $out = [];
-    foreach (array_keys($want) as $uri) {
-        if (!empty($found[$uri])) {
-            $out[$uri] = true;
-        }
-    }
-    return $out;
 }
 
 /**
@@ -8032,69 +7920,6 @@ function ap_mention_soft_delete_at_uri(string $atUri): int
         error_log('[ap-db] soft-delete at uri failed');
         return 0;
     }
-}
-
-/**
- * Active mentions whose target post is a missing local note, or any https
- * target with a Delete/Tombstone event. Paged. Does not print account ids.
- *
- * @return list<array{id:int,reason:string}>
- */
-function ap_notification_stale_mention_ids(): array
-{
-    $out = [];
-    $last = 0;
-    try {
-        $db = ap_db();
-        while (true) {
-            $st = $db->prepare(
-                'SELECT id, object_id FROM mentions
-                 WHERE deleted_at IS NULL AND id > ? AND object_id LIKE ?
-                 ORDER BY id LIMIT 400'
-            );
-            $st->execute([$last, 'https://%']);
-            $rows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-            if ($rows === []) {
-                break;
-            }
-            $local = [];
-            $remote = [];
-            foreach ($rows as $row) {
-                if (!is_array($row)) {
-                    continue;
-                }
-                $last = (int) ($row['id'] ?? $last);
-                $target = ap_notification_target_object_id((string) ($row['object_id'] ?? ''));
-                if (ap_notification_is_local_note($target)) {
-                    $local[$target][] = (int) $row['id'];
-                } elseif (str_starts_with($target, 'https://')) {
-                    $remote[$target][] = (int) $row['id'];
-                }
-            }
-            if ($local !== []) {
-                $missing = ap_notification_missing_local_notes(array_keys($local));
-                foreach ($missing as $uri => $_) {
-                    foreach ($local[$uri] ?? [] as $id) {
-                        $out[] = ['id' => $id, 'reason' => 'local_missing'];
-                    }
-                }
-            }
-            if ($remote !== []) {
-                $deleted = ap_notification_event_deleted_objects(array_keys($remote));
-                foreach ($deleted as $uri => $_) {
-                    foreach ($remote[$uri] ?? [] as $id) {
-                        $out[] = ['id' => $id, 'reason' => 'remote_delete'];
-                    }
-                }
-            }
-            if (count($rows) < 400) {
-                break;
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-db] stale mention scan failed');
-    }
-    return $out;
 }
 
 function ap_mention_soft_delete(string $objectId): int
@@ -17367,54 +17192,57 @@ function ap_masto_reblog_row_by_announce_id(string $announceActivityId, ?int $ow
 }
 
 /**
- * Event-table backfill for boosts is intentionally a no-op.
- *
- * Older Announce rows only record action_taken=boost_ok — not the real
- * announce activity id — so reconstructing them invented fake boosts (and
- * made accidental test Announces reappear in Ice Cubes). Live boosts already
- * write masto_reblogs with the real announce id.
- *
- * @return int always 0
+ * Both recovery paths produce public statuses. Return null when unsafe,
+ * an empty array for plain legacy shares, or the decoded public note.
  */
-function ap_masto_backfill_reblogs_from_events(): int
+function ap_masto_public_outbox_note(array $row): ?array
 {
-    return 0;
+    $id = rtrim((string) ($row['id'] ?? ''), '/');
+    if ($id === '' || ($row['visibility'] ?? '') !== 'public') {
+        return null;
+    }
+    $to = json_decode((string) ($row['to_json'] ?? '[]'), true);
+    $cc = json_decode((string) ($row['cc_json'] ?? '[]'), true);
+    if (!is_array($to) || !is_array($cc)) {
+        return null;
+    }
+    // Legacy shares can lack audience lists. Public in CC alone means unlisted.
+    $raw = (string) ($row['raw_create_json'] ?? '');
+    $create = $raw === '' ? [] : json_decode($raw, true);
+    if (!is_array($create)) {
+        return null;
+    }
+    $note = $create['object'] ?? $create;
+    if (!is_array($note) || (isset($note['id']) && (!is_string($note['id']) || rtrim($note['id'], '/') !== $id))) {
+        return null;
+    }
+    foreach ([['to' => $to, 'cc' => $cc], $create, $note] as $audience) {
+        if ((!empty($audience['to']) || !empty($audience['cc'])) &&
+            !ap_note_addressed_public(['to' => $audience['to'] ?? []])) {
+            return null;
+        }
+    }
+    // A deleted DM is still private. Let database errors abort public recovery.
+    $dm = ap_db()->prepare('SELECT 1 FROM direct_messages WHERE object_id IN (?, ?) LIMIT 1');
+    $dm->execute([$id, $id . '/']);
+    return $dm->fetchColumn() === false ? $note : null;
 }
 
-/**
- * Ensure outbox blog/note (and compose) rows exist in masto_statuses so Ice Cubes
- * profile/timelines see site shares. Idempotent.
- * @return int number of newly registered rows
- */
-function ap_masto_backfill_outbox_statuses(): int
+/** Register only the already selected public share. Preserve its stored ID including a trailing slash. */
+function ap_masto_register_outbox_row(array $row): void
 {
-    $st = ap_db()->query(
-        "SELECT id, create_id, published, content, COALESCE(kind, 'compose') AS kind
-         FROM outbox_notes
-         WHERE COALESCE(kind, 'compose') IN ('compose', 'blog', 'note')
-         ORDER BY published ASC"
-    );
-    $added = 0;
-    foreach ($st->fetchAll() as $row) {
-        $noteId = (string) ($row['id'] ?? '');
-        if ($noteId === '' || ap_masto_status_by_note_id($noteId)) {
-            continue;
-        }
-        $html = (string) ($row['content'] ?? '');
-        $text = trim(html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
-        $text = preg_replace('/\s+/u', ' ', $text) ?? $text;
-        if ($text === '') {
-            $text = '(shared post)';
-        }
-        ap_masto_status_register(
-            $noteId,
-            (string) ($row['create_id'] ?? ''),
-            (string) ($row['published'] ?? gmdate('c')),
-            $text
-        );
-        $added++;
+    if (!in_array($row['kind'] ?? 'compose', ['compose', 'blog', 'note'], true)) {
+        return;
     }
-    return $added;
+    $html = (string) ($row['content'] ?? '');
+    $text = trim(html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    $text = preg_replace('/\s+/u', ' ', $text) ?? $text;
+    ap_masto_status_register(
+        (string) $row['id'],
+        (string) ($row['create_id'] ?? ''),
+        (string) ($row['published'] ?? gmdate('c')),
+        $text === '' ? '(shared post)' : $text
+    );
 }
 
 /** @return array{blog_posts:int,notes:int} */

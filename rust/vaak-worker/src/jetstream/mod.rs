@@ -47,7 +47,7 @@ pub async fn report_once(cfg: &Config, max_files: usize, max_thin: usize) -> Res
         incoming_count,
         processing_count,
         source: "vaak-worker-shadow",
-        note: "Read-only scan. Python spooler + PHP ingest remain live owners.",
+        note: "Read-only scan. The Python spooler and scheduled ingest worker own the live queue.",
         ..SpoolReport::default()
     };
 

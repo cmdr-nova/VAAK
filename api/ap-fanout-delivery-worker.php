@@ -39,27 +39,23 @@ try {
     require_once __DIR__ . '/ap-r2.php';
     require_once __DIR__ . '/ap-bsky.php';
     require_once __DIR__ . '/ap-inbox.php';
+    require_once __DIR__ . '/ap-fanout-worker-effects.php';
     $db = ap_db();
-    if (function_exists('ap_fanout_host_backfill')) {
-        ap_fanout_host_backfill($db);
-    }
-    if (function_exists('ap_fanout_host_requeue_probe')) {
-        ap_fanout_host_requeue_probe($db);
-    }
+    ap_fanout_host_backfill($db);
+    ap_fanout_host_requeue_probe($db);
     $pendingCount = (int) $db->query("SELECT COUNT(*) FROM ap_fanout_delivery_queue WHERE status = 'pending'")->fetchColumn();
     if (function_exists('ap_worker_backpressure_limit')) {
         $limit = ap_worker_backpressure_limit('fanout-delivery', $limit, $pendingCount);
     }
     $now = gmdate('c');
     $stale = gmdate('c', time() - 600);
-    $db->prepare("UPDATE ap_fanout_delivery_queue SET status='pending', claimed_at=NULL, attempts=attempts+1, last_error='Worker lease expired', updated_at=? WHERE status='processing' AND claimed_at < ?")->execute([$now, $stale]);
-    $st = $db->prepare("SELECT * FROM ap_fanout_delivery_queue WHERE status='pending' AND next_attempt_at <= ? ORDER BY priority, next_attempt_at, id LIMIT ?");
+    $db->prepare("UPDATE ap_fanout_delivery_queue SET status='pending', claimed_at=NULL, attempts=attempts+1, last_error='Worker lease expired', updated_at=? WHERE status='processing' AND (claimed_at IS NULL OR claimed_at < ?)")->execute([$now, $stale]);
+    $st = $db->prepare("SELECT id, inbox_url FROM ap_fanout_delivery_queue WHERE status='pending' AND next_attempt_at <= ? ORDER BY priority, next_attempt_at, id LIMIT ?");
     $st->bindValue(1, $now); $st->bindValue(2, $limit, PDO::PARAM_INT); $st->execute();
     $stats = ['claimed'=>0,'succeeded'=>0,'retried'=>0,'failed'=>0];
-    foreach ($st->fetchAll() as $row) {
-        $claim = $db->prepare("UPDATE ap_fanout_delivery_queue SET status='processing',claimed_at=?,updated_at=? WHERE id=? AND status='pending'");
-        $claim->execute([$now, $now, (int) $row['id']]);
-        if ($claim->rowCount() !== 1) continue;
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $candidate) {
+        $row = ap_fanout_claim($db, (int) $candidate['id'], $candidate['inbox_url']);
+        if ($row === null) continue;
         $stats['claimed']++;
         // A row that is not attempted must not inherit the previous row's
         // delivery error: that text decides dead versus live for its host.
@@ -76,43 +72,34 @@ try {
             && ap_fanout_activity_is_bluesky((string) ($row['activity_json'] ?? ''));
         $blueskyHost = function_exists('ap_fanout_host_is_bluesky_host') && ap_fanout_host_is_bluesky_host($host);
         if ($blueskyActivity && !$blueskyHost) {
-            $db->prepare("UPDATE ap_fanout_delivery_queue SET status='failed', attempts=attempts+1, claimed_at=NULL, last_error=?, updated_at=? WHERE id=?")->execute([
-                'Bluesky activity is not delivered', gmdate('c'), (int) $row['id'],
-            ]);
-            $stats['failed']++;
+            if (ap_fanout_finish($db, $row, 'failed', null, 'Bluesky activity is not delivered')) {
+                $stats['failed']++;
+            }
             continue;
         }
         $suspended = function_exists('ap_fanout_host_is_suspended_host') && ap_fanout_host_is_suspended_host($host);
         $circuitUntil = ap_fanout_circuit_open($host);
         $circuitOpen = $circuitUntil > time();
-        $plan = function_exists('ap_fanout_worker_outcome')
-            ? ap_fanout_worker_outcome($suspended, $probe, $circuitOpen, false, (int) $row['attempts'])
-            : ['try_http' => $circuitUntil <= time(), 'status' => 'pending', 'terminal' => false, 'record_terminal' => false];
+        $plan = ap_fanout_worker_outcome($suspended, $probe, $circuitOpen, false, (int) $row['attempts']);
         $ok = false;
         if (!empty($plan['try_http'])) {
             $ok = is_array($activity) && ap_deliver_signed_json((string) $row['inbox_url'], $activity, (string) $row['key_id'], (string) $row['priv_path'], 2.5);
-            $sendError = (string) ($GLOBALS['ap_delivery_last_error'] ?? '');
-            $answered = !$ok && function_exists('ap_fanout_host_answered') && ap_fanout_host_answered($sendError);
-            if ($ok || $answered) ap_fanout_circuit_success($host);
-            else ap_fanout_circuit_failure($host);
-            if ($ok && function_exists('ap_fanout_host_note_success')) ap_fanout_host_note_success($host);
         }
-        $outcome = function_exists('ap_fanout_worker_outcome')
-            ? ap_fanout_worker_outcome($suspended, $probe, $circuitOpen, $ok, (int) $row['attempts'])
-            : ['status' => $ok ? 'succeeded' : (((int) $row['attempts'] + 1) >= 12 ? 'failed' : 'pending'), 'terminal' => !$ok && ((int) $row['attempts'] + 1) >= 12, 'record_terminal' => !$ok && ((int) $row['attempts'] + 1) >= 12];
-        if (!empty($plan['try_http']) && !$ok && function_exists('ap_fanout_inbox_gone') && ap_fanout_inbox_gone((string) ($GLOBALS['ap_delivery_last_error'] ?? ''))) {
+        $outcome = ap_fanout_worker_outcome($suspended, $probe, $circuitOpen, $ok, (int) $row['attempts']);
+        if (!empty($plan['try_http']) && !$ok && ap_fanout_inbox_gone((string) ($GLOBALS['ap_delivery_last_error'] ?? ''))) {
             $outcome = ['try_http' => true, 'status' => 'failed', 'terminal' => true, 'record_terminal' => true];
         }
         if (($outcome['status'] ?? '') === 'succeeded') {
-            $db->prepare("UPDATE ap_fanout_delivery_queue SET status='succeeded',claimed_at=NULL,last_error=NULL,updated_at=? WHERE id=?")->execute([gmdate('c'), (int) $row['id']]);
-            $stats['succeeded']++;
+            if (ap_fanout_finish($db, $row, 'succeeded', null, null)) {
+                ap_fanout_circuit_success($host);
+                ap_fanout_host_note_success($host);
+                $stats['succeeded']++;
+            }
             continue;
         }
         $attempts = (int) $row['attempts'] + 1;
         $terminal = !empty($outcome['terminal']);
-        $delay = function_exists('ap_fanout_retry_delay')
-            ? ap_fanout_retry_delay($circuitUntil, time(), $attempts)
-            : ($circuitUntil > time() ? max(60, $circuitUntil - time()) : min(3600, 15 * (2 ** min(8, $attempts - 1))));
+        $delay = ap_fanout_retry_delay($circuitUntil, time(), $attempts);
         if ($suspended && !$probe) {
             $detail = 'Suspended remote host';
         } else {
@@ -121,12 +108,15 @@ try {
                 $detail = $circuitUntil > time() ? 'Remote host circuit is open' : 'Remote inbox delivery failed';
             }
         }
-        if ($terminal && !empty($outcome['record_terminal']) && function_exists('ap_fanout_host_note_terminal')) {
+        if (!ap_fanout_finish($db, $row, $terminal ? 'failed' : 'pending',
+            gmdate('c', time() + $delay), mb_strcut($detail, 0, 500, 'UTF-8'))) continue;
+        if (!empty($plan['try_http'])) {
+            if (ap_fanout_host_answered($detail)) ap_fanout_circuit_success($host);
+            else ap_fanout_circuit_failure($host);
+        }
+        if ($terminal && !empty($outcome['record_terminal'])) {
             ap_fanout_host_note_terminal($host, $detail);
         }
-        $db->prepare('UPDATE ap_fanout_delivery_queue SET status=?, attempts=?, next_attempt_at=?, claimed_at=NULL, last_error=?, updated_at=? WHERE id=?')->execute([
-            $terminal ? 'failed' : 'pending', $attempts, gmdate('c', time() + $delay), substr($detail, 0, 500), gmdate('c'), (int) $row['id']
-        ]);
         $stats[$terminal ? 'failed' : 'retried']++;
     }
     fwrite(STDOUT, sprintf("[%s] fanout_delivery claimed=%d succeeded=%d retried=%d failed=%d\n", gmdate('c'), $stats['claimed'], $stats['succeeded'], $stats['retried'], $stats['failed']));

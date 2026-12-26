@@ -1457,30 +1457,6 @@ function ap_masto_is_filters_path(string $path): bool
     return (bool) preg_match('#^/api/v[12]/filters(?:/\d+(?:/(?:keywords|statuses)(?:/\d+)?)?)?$#', $path);
 }
 
-function ap_masto_is_lists_path(string $path): bool
-{
-    return $path === '/api/v1/lists'
-        || (bool) preg_match('#^/api/v1/lists/\d+$#', $path)
-        || (bool) preg_match('#^/api/v1/lists/\d+/accounts$#', $path)
-        || (bool) preg_match('#^/api/v1/accounts/\d+/lists$#', $path)
-        || (bool) preg_match('#^/api/v1/timelines/list/\d+$#', $path);
-}
-
-/**
- * Account refresh reads the lists collection and the filter collection.
- * Both must be real routes: a 404 on either is the Pachli "lists and filters may be incomplete" dialog.
- */
-function ap_masto_account_refresh_route(string $method, string $path): ?string
-{
-    if ($method === 'GET' && $path === '/api/v1/lists') {
-        return 'lists';
-    }
-    if ($method === 'GET' && ($path === '/api/v1/filters' || $path === '/api/v2/filters')) {
-        return 'filters';
-    }
-    return null;
-}
-
 function ap_masto_filter_phrase_from_input(array $in): string
 {
     $phrase = trim((string) ($in['phrase'] ?? ''));
@@ -1716,13 +1692,13 @@ function ap_masto_api(string $method, string $path): void
     }
 
     // Pachli account refresh. A missing collection is "Not found: GET /api/v2/filters".
-    if (ap_masto_account_refresh_route($method, $path) === 'filters' || ap_masto_is_filters_path($path)) {
+    if (ap_masto_is_filters_path($path)) {
         ap_masto_filters_dispatch($method, $path);
         return;
     }
 
     // ----- Lists (private follow subsets; Library → Lists) -----
-    if (ap_masto_account_refresh_route($method, $path) === 'lists') {
+    if ($method === 'GET' && $path === '/api/v1/lists') {
         ap_masto_require_token('read:lists');
         $out = [];
         foreach (ap_lists_all() as $row) {

@@ -1,8 +1,10 @@
 # Background job runner
 
-`api/bin/job-runner.php` (unit `deploy/vaak-job-runner.service`) runs the Redis
-job queue in `api/ap-jobs.php`: Mastodon's Sidekiq model in PHP. Queues are
-taken in the order default, push, ingress, pull. `VAAK_JOB_SLOTS` (default 2)
+Web requests load the registry and enqueue functions in `api/ap-jobs.php`.
+The CLI entry point `api/bin/job-runner.php` loads `api/ap-job-runner.php`
+for scheduling, retries and process control. The systemd unit is
+`deploy/vaak-job-runner.service`. Queues are taken in the order default,
+push, ingress, pull, scheduler. `VAAK_JOB_SLOTS` (default 2)
 jobs run at once, each as its own `php` process, and the whole process group
 is killed at the job type's time limit. Failures retry with backoff; the last
 200 dead jobs are kept.
@@ -31,8 +33,8 @@ sudo -u www-data php /srv/mkultra/html/api/bin/job-runner.php --status   # "runn
 
 Add `vaak-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart vaak-job-runner.service`
 to `/etc/sudoers.d/vaak-deploy` (or reinstall `deploy/vaak-deploy.sudoers`) so
-deploys restart it. The runner loads `ap-jobs.php` once, so a changed job
-registry only takes effect after that restart. Jobs it is running when it
+deploys restart it. The runner loads both PHP modules once. Restart it after changing
+the registry or execution loop. Jobs it is running when it
 restarts finish on their own. Without the sudoers line the deploy only warns.
 
 Job output goes to `/var/log/mkultra/vaak-jobs.log` (`VAAK_JOB_LOG`).

@@ -98,3 +98,45 @@ echo ($apply ? 'applied' : 'dry-run')
     . ' delete=' . $cache['delete']
     . ' replace=' . $cache['replace']
     . "\n";
+
+/**
+ * What a maintenance pass should do with a stored avatar or header URL.
+ *
+ * @return array{action:'keep'|'clear'|'replace',replacement:?string}
+ */
+function ap_account_media_repair_decision(?string $url, ?string $actorId, ?string $profileJson, string $kind): array
+{
+    $url = is_string($url) ? trim($url) : '';
+    if ($url === '' || !ap_account_media_is_broken_local($url)) {
+        return ['action' => 'keep', 'replacement' => null];
+    }
+    if (is_string($profileJson) && $profileJson !== '' && in_array($kind, ['icon', 'image'], true)) {
+        $doc = json_decode($profileJson, true);
+        $field = $kind === 'image' ? 'image' : 'icon';
+        if (is_array($doc)) {
+            $replacement = ap_remote_actor_as2_media_url($doc[$field] ?? null, $actorId);
+            if (is_string($replacement) && $replacement !== '' && !ap_account_media_is_broken_local($replacement)) {
+                return ['action' => 'replace', 'replacement' => $replacement];
+            }
+        }
+    }
+    return ['action' => 'clear', 'replacement' => null];
+}
+
+/**
+ * Cached account media whose public URL 404s on this host.
+ * A usable remote source URL replaces it; otherwise the cache row should go.
+ *
+ * @return array{action:'keep'|'delete'|'replace',replacement:?string}
+ */
+function ap_account_media_cache_repair_decision(?string $publicUrl, ?string $sourceUrl): array
+{
+    if (!ap_account_media_is_broken_local((string) $publicUrl)) {
+        return ['action' => 'keep', 'replacement' => null];
+    }
+    $source = ap_account_media_resolve($sourceUrl);
+    if (is_string($source) && !ap_account_media_is_broken_local($source)) {
+        return ['action' => 'replace', 'replacement' => $source];
+    }
+    return ['action' => 'delete', 'replacement' => null];
+}

@@ -135,7 +135,11 @@ foreach ($rows as $rawOwner) {
 // lineage=skipped; it does not fail the body sync.
 $lineage = 'skipped';
 if ($owner === 0) {
-    $lineageRes = ap_phyrian_bridge_lineage_sync();
+    require_once $apiDir . '/ap-phyrian-lineage-sync.php';
+    $lineageRes = ap_phyrian_bridge_lineage_sync($db);
+    if (!empty($lineageRes['ok']) && empty($lineageRes['worlds'])) {
+        fwrite(STDERR, "phyrian-sync lineage world badges unavailable\n");
+    }
     $lineage = !empty($lineageRes['ok'])
         ? (string) (int) ($lineageRes['rows'] ?? 0)
         : 'skipped(' . preg_replace('/\s+/', '_', substr((string) ($lineageRes['error'] ?? ''), 0, 60)) . ')';

@@ -15,15 +15,16 @@ try {
     require_once __DIR__ . '/ap-action-queue.php';
     require_once __DIR__ . '/ap-inbox.php';
     require_once __DIR__ . '/ap-publish-delivery.php';
+    require_once __DIR__ . '/ap-publish-delivery-effects.php';
     // Backstop inside the run. If a blocking call ignores the signal, the
-    // next scheduled run kills this one (ap_publish_delivery_reap_stale_holder).
+    // next scheduled run kills this one through the shared lock reaper.
     require_once __DIR__ . '/ap-worker-lock.php';
     ap_worker_lock_alarm(AP_PUBLISH_DELIVERY_MAX_SECONDS, 'publish_delivery');
     $stats = ap_publish_delivery_worker_run($limit);
-    fwrite(STDOUT, sprintf("[%s] publish_delivery claimed=%d succeeded=%d retried=%d failed=%d%s%s\n",
+    fwrite(STDOUT, sprintf("[%s] publish_delivery claimed=%d succeeded=%d retried=%d failed=%d%s%s engine=%s superseded=%d\n",
         gmdate('c'), $stats['claimed'], $stats['succeeded'], $stats['retried'], $stats['failed'],
         !empty($stats['reaped']) ? ' reaped_hung=1' : '',
-        !empty($stats['busy']) ? ' busy=1 (' . ($stats['busy_reason'] ?? '') . ')' : ''));
+        !empty($stats['busy']) ? ' busy=1 (' . ($stats['busy_reason'] ?? '') . ')' : '', $stats['engine'] ?? 'idle', $stats['superseded']));
 } catch (Throwable $e) {
     error_log('[ap-publish-delivery-worker] ' . $e->getMessage());
     fwrite(STDERR, sprintf("[%s] publish_delivery worker failed\n", gmdate('c')));

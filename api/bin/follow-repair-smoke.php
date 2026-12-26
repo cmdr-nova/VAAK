@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 require_once dirname(__DIR__) . '/ap-follow-state.php';
+require_once __DIR__ . '/migration-reference-functions.php';
+reference_load(__DIR__ . '/repair-silent-follows.php', ['ap_follow_repair_pick']);
 
 $n = 0;
 function check(bool $ok, string $why): void

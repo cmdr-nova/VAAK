@@ -86,6 +86,14 @@ mod recommendations;
 mod redis_util;
 mod self_thread;
 mod actor_warm;
+mod bsky_workers;
+mod worker_bridge;
+mod media_warm_queue;
+mod publish_queue;
+mod poll_tally;
+mod search_prune;
+mod search_index;
+mod search_gaps;
 mod bsky_gone;
 mod bsky_observations;
 mod bsky_post_identity;
@@ -102,6 +110,7 @@ mod settings;
 mod shadow_auth;
 mod library;
 mod listenbrainz;
+mod listenbrainz_poll;
 mod wrapped;
 mod onthisday;
 mod nowplaying;
@@ -158,6 +167,70 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// PHP CLI adapter only. Requires a ready handshake before queue writes.
+    ActorRefresh {
+        #[arg(long)] limit: usize,
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+    },
+    /// PHP CLI adapter only. The caller holds the spool lock.
+    JetstreamIngest,
+    /// Audit one bounded window behind the Search cursor. Read only unless --apply.
+    SearchGaps {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] sources: String,
+        #[arg(long)] batch: i64,
+        #[arg(long)] apply: bool,
+    },
+    /// Scheduled Search catch-up with a transactional event cursor.
+    SearchIndex {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] sources: String,
+        #[arg(long)] batch: i64,
+        #[arg(long)] passes: usize,
+    },
+    /// Scheduled removal of Search documents with missing source rows.
+    SearchPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] sources: String,
+    },
+    /// Read-only closed poll selection for the scheduled PHP tally flush.
+    PollTallyPlan {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Scheduled PHP action launcher only. The action-queue inspector remains read-only.
+    ActionDrain {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: usize,
+    },
+    /// Scheduled PHP publication launcher only. Never sends posts itself.
+    PublishQueue {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: usize,
+    },
+    /// PHP CLI adapter only. The parent holds the media warm flock.
+    MediaWarmQueue {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: usize,
+        #[arg(long)] budget: u64,
+    },
+    /// Read-only PostgreSQL plan for the scheduled Jetstream delete sweep.
+    BskyGonePlan {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+        #[arg(long)] limit: usize,
+    },
+    /// PHP CLI adapter only. Schedule guarded ListenBrainz requests.
+    ListenbrainzPoll,
     /// Read daily Mastodon API counters from cache Redis (no database writes).
     MastoRouteReport {
         #[arg(long, default_value_t = 7)]
@@ -399,6 +472,50 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // CLI workers speak a private line protocol over pipes. Keep stdout
+    // free of tracing and avoid starting the web runtime or reading its secrets.
+    match &cli.cmd {
+        Command::ActorRefresh {limit, backend, table} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(bsky_workers::refresh(*limit, *backend, *table));
+        }
+        Command::SearchGaps {backend, table, sources, batch, apply} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(search_gaps::run(*backend, *table, sources, *batch, *apply));
+        }
+        Command::SearchIndex {backend, table, sources, batch, passes} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(search_index::run(*backend, *table, sources, *batch, *passes));
+        }
+        Command::SearchPrune {backend, table, sources} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(search_prune::run(*backend, *table, sources));
+        }
+        Command::PollTallyPlan {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(poll_tally::run(*backend, *table, *now));
+        }
+        Command::ActionDrain {backend, table, limit} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(action_queue::drain::run(*backend, *table, *limit));
+        }
+        Command::PublishQueue {backend, table, limit} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(publish_queue::run(*backend, *table, *limit));
+        }
+        Command::MediaWarmQueue {backend, table, limit, budget} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(media_warm_queue::run(*backend, *table, *limit, *budget));
+        }
+        Command::BskyGonePlan {backend, table, now, limit} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(bsky_workers::gone_plan(*backend, *table, *now, *limit));
+        }
+        Command::ListenbrainzPoll => return listenbrainz_poll::run(),
+        Command::JetstreamIngest => return bsky_workers::ingest(),
+        _ => {}
+    }
     // Pinned complete-profile projection is one large async function. Debug
     // builds, which the database smoke uses, overflow tokio's default 2MB
     // worker stack there. Eight megabytes covers that frame; the budget still
@@ -408,11 +525,10 @@ fn main() -> Result<()> {
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("vaak-worker runtime")
-        .block_on(worker_main())
+        .block_on(worker_main(cli))
 }
 
-async fn worker_main() -> Result<()> {
-    let cli = Cli::parse();
+async fn worker_main(cli: Cli) -> Result<()> {
     if let Command::ParityReplay { producer, input } = &cli.cmd {
         // Stay offline. Do not load worker config or open Postgres/Redis.
         parity_replay::run(producer, input)?;
@@ -448,7 +564,7 @@ async fn worker_main() -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::JetstreamIngest | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,

@@ -27,7 +27,8 @@ const AP_POLL_TALLY_GAP_SECS = 180;
 
 $pdo = new PDO('sqlite::memory:');
 $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-$pdo->exec('CREATE TABLE masto_polls (local_id INTEGER PRIMARY KEY, note_id TEXT, expires_at TEXT, options_json TEXT, voters_json TEXT, votes_count INTEGER, voters_count INTEGER)');
+$pdo->exec('CREATE TABLE masto_polls (local_id INTEGER PRIMARY KEY, note_id TEXT, expires_at TEXT, options_json TEXT, voters_json TEXT, votes_count INTEGER, voters_count INTEGER, status_local_id INTEGER)');
+$pdo->exec("CREATE TABLE masto_statuses (local_id INTEGER PRIMARY KEY, note_id TEXT, visibility TEXT)");
 $pdo->exec('CREATE TABLE outbox_notes (id TEXT PRIMARY KEY, published TEXT, in_reply_to TEXT, to_json TEXT, cc_json TEXT, raw_create_json TEXT)');
 $pdo->exec("CREATE TABLE events (id INTEGER PRIMARY KEY, type TEXT, object_id TEXT, actor_id TEXT, in_reply_to TEXT, created_at TEXT, visibility TEXT, action_taken TEXT)");
 function ap_db(): PDO
@@ -62,11 +63,12 @@ $question = [
     'oneOf' => [['type' => 'Note', 'name' => 'Yes'], ['type' => 'Note', 'name' => 'No']],
     'endTime' => '2030-01-01T00:00:00Z',
 ];
-$pdo->prepare('INSERT INTO masto_polls VALUES (1, ?, ?, ?, ?, 3, 3)')->execute([
+$pdo->prepare('INSERT INTO masto_polls VALUES (1, ?, ?, ?, ?, 3, 3, 42)')->execute([
     $poll, '2030-01-01T00:00:00Z',
     json_encode([['title' => 'Yes', 'votes_count' => 2], ['title' => 'No', 'votes_count' => 1]]),
     json_encode(['https://a.example/users/x', 'https://b.example/users/y', $actor . '2']),
 ]);
+$pdo->prepare("INSERT INTO masto_statuses VALUES (42, ?, 'public')")->execute([$poll]);
 $pdo->prepare('INSERT INTO outbox_notes VALUES (?, ?, NULL, ?, ?, ?)')->execute([
     $poll, '2026-12-01T00:00:00Z', json_encode($pub), json_encode([$actor . '/followers']),
     json_encode(['type' => 'Create', 'actor' => $actor, 'object' => $question]),

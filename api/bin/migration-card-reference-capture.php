@@ -59,6 +59,7 @@ $api = dirname(__DIR__);
 // and cold actor lookup remain outside this bounded fixture's coverage.
 reference_load($api.'/ap-db.php',['ap_remote_object_web_url','ap_is_threads_url','ap_threads_profile_web_url']);
 reference_load($api.'/ap-inbox.php',['ap_text_looks_like_as2_json','ap_text_scrub_as2_dump','ap_plain_strip_raw_quote_lines']);
+reference_load($api.'/ap-db.php',['ap_masto_owner_flag_set','ap_masto_owner_flag_set_has','ap_masto_owner_flag_set_forget']);
 reference_load($api.'/ap-db.php',['ap_db_session_bound','ap_db_session_owner_user_id','ap_db_default_owner_user_id','ap_masto_object_id_lookup_keys','ap_masto_status_is_favourited','ap_masto_status_is_bookmarked','ap_masto_status_is_reblogged','ap_profile_defaults','ap_profile_get','ap_profile_supporter_awarded','ap_profile_authorized_badges','ap_profile_normalize_badges','ap_profile_badge_catalog','ap_fix_utf8','ap_profile_sanitize_https_url']);
 reference_load($api.'/ap-db.php',['ap_db_owner_actor_id_for_user_id','ap_user_is_blocked','ap_is_muted_actor','ap_moderation_syntactic_refs','ap_moderation_path_segment_forms','ap_muted_words_match','ap_muted_words_normalize_haystack','ap_is_blocked_actor','ap_is_blocked_host','ap_is_globally_muted_actor','ap_actor_moderation_aliases','ap_actor_moderation_refs_match','ap_row_is_hidden','ap_row_is_blocked']);
 reference_load($api.'/ap-db.php',['ap_ordinary_note_owned','ap_ordinary_ask_questions_muted','ap_visibility_ordinary_status_hidden']);
@@ -153,7 +154,10 @@ foreach ($cases as $name=>$case) {
   if($name==='denied_late_blocked_quote') ap_db()->prepare('INSERT INTO fixture_blocks VALUES(1,"actor",?)')->execute([$quoted['account']['uri']]);
  }
  if($name==='preview_budget1') { $GLOBALS['admin_status_link_preview_budget']=3; $GLOBALS['preview_http_requests']=[]; $GLOBALS['preview_warm_requests']=[]; }
+ // Claude: every case replaces its saved rows directly, bypassing normal
+ // write invalidation. Reset both request caches before rendering again.
  unset($GLOBALS['ap_masto_flag_memo']);
+ ap_masto_owner_flag_set_forget();
  ap_db()->exec("UPDATE actor_profile SET auto_unblur_sensitive=" . (int)in_array($name,['sensitive_auto_unblur','cw_auto_unblur'],true));
  foreach(['masto_favourites','masto_bookmarks','masto_reblogs'] as $table) ap_db()->exec('DELETE FROM '.$table);
  if($name==='saved_flags') foreach(['masto_favourites','masto_bookmarks','masto_reblogs'] as $table) ap_db()->prepare('INSERT INTO '.$table.' VALUES(?,?,?)')->execute([1,'123',$case['uri']]);
@@ -175,6 +179,16 @@ foreach ($cases as $name=>$case) {
  if ($name==='sensitive_auto_unblur' && str_contains($html,'cw-gate')) throw new RuntimeException('saved sensitive preference ignored');
  if ($name==='cw_auto_unblur' && !str_contains($html,'cw-gate')) throw new RuntimeException('explicit CW must remain');
  if ($name==='saved_flags' && (!str_contains($html,'unfavourite_status') || !str_contains($html,'unbookmark_status') || !str_contains($html,'unreblog_status'))) throw new RuntimeException('durable saved flags missing');
+ if ($name === 'saved_flags') {
+  // A different viewer has no saved rows for the same status.
+  unset($GLOBALS['ap_masto_flag_memo']);
+  if (ap_masto_status_is_favourited('123', 2, $case['uri']) ||
+      ap_masto_status_is_bookmarked('123', 2, $case['uri']) ||
+      ap_masto_status_is_reblogged('123', 2)) {
+   throw new RuntimeException('saved flags leaked to another owner');
+  }
+  unset($GLOBALS['ap_masto_flag_memo']);
+ }
  if ($name==='rss' && (!str_contains($html,'rss_remove_feed') || !str_contains($html,'rss_quote'))) throw new RuntimeException('RSS dedicated actions missing');
  if($name==='preview_budget4' && (count($GLOBALS['preview_http_requests'])!==3 || count($GLOBALS['preview_warm_requests'])!==4 || $GLOBALS['admin_status_link_preview_budget']!==0)) throw new RuntimeException('actual preview budget/async fallback mismatch');
  $captures[$name] = ['normalized_status'=>isset($case['post'])?ap_normalize_from_bsky_post($case['post']):null,'status'=>$case,'expected_admitted'=>!$expectedDenied,'context'=>[

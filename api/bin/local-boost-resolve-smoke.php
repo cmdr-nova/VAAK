@@ -72,7 +72,7 @@ $GLOBALS['by_url'][$own] = ['id' => '9', 'uri' => $own, 'visibility' => 'public'
 lb_check(ap_masto_resolve_boost_target(0, $own)['is_ours'] === true, 'own note is ours');
 
 // 6. The worker passes the payload object id (or target key) to the helper.
-$queueSrc = (string) file_get_contents($api . '/ap-action-queue.php');
+$queueSrc = (string) file_get_contents($api . '/ap-action-queue-effects.php');
 lb_check(str_contains($queueSrc, "ap_masto_resolve_boost_target((int) (\$payload['status_id'] ?? 0),"), 'worker resolves boosts through the fallback helper');
 lb_check(str_contains($queueSrc, "(string) (\$payload['object_id'] ?? \$target)"), 'worker falls back to the queue target key');
 $adminSrc = (string) file_get_contents($api . '/ap-admin.php');

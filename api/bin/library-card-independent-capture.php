@@ -34,6 +34,7 @@ $out = [];
 foreach ($cases as $name => [$candidate, $view, $auto]) {
     foreach (['fixture_mutes','fixture_blocks','fixture_words','fixture_server_blocks','fixture_status_cache','events','following','mentions','masto_favourites','masto_bookmarks','masto_reblogs','bsky_hide_dids'] as $table) ap_db()->exec('DELETE FROM '.$table);
     unset($GLOBALS['ap_masto_flag_memo'], $GLOBALS['ap_bsky_hide_did_cache']);
+    ap_masto_owner_flag_set_forget();
     ap_db()->exec('UPDATE actor_profile SET auto_unblur_sensitive='.(int)$auto);
     $GLOBALS['admin_bookmark_lazy_media']=str_starts_with($name,'lazy_bookmark_');
     $renderedAt=time();

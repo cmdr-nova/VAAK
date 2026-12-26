@@ -49,10 +49,12 @@ $GLOBALS['pds_writes'] = [];
 $GLOBALS['pds_deletes'] = [];
 
 reference_load($api . '/ap-db.php', ['ap_moderation_syntactic_refs', 'ap_moderation_path_segment_forms']);
+// Claude: exercise the actual inbox policy, including its owner filter.
+reference_load($api . '/ap-nostr.php', ['ap_nostr_hidden_keys']);
 reference_load($api . '/ap-lists.php', [
     'ap_list_owner_user_id', 'ap_lists_all', 'ap_list_by_id', 'ap_list_accounts', 'ap_list_add_account', 'ap_list_remove_account',
     'ap_lists_moderation_action_for_actor', 'ap_lists_moderation_members', 'ap_lists_moderation_dids',
-    'ap_lists_moderation_nostr_keys', 'ap_list_is_nostr_ref', 'ap_list_member_ref', 'ap_list_picker_state',
+    'ap_list_is_nostr_ref', 'ap_list_member_ref', 'ap_list_picker_state',
     'ap_lists_moderation_cache_clear', 'ap_list_resolve_actor_ref', 'ap_list_bsky_hide_set_mark_stale',
 ]);
 
@@ -66,6 +68,8 @@ function lp_check(bool $condition, string $message): void
 }
 
 $db = ap_db();
+$db->exec('CREATE TABLE nostr_mutes (owner_user_id INTEGER, pubkey TEXT, on_nostr INTEGER, hidden_vaak INTEGER)');
+$db->exec('CREATE TABLE nostr_blocks (pubkey TEXT)');
 $db->exec("CREATE TABLE masto_lists (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_user_id INTEGER NOT NULL, title TEXT NOT NULL, replies_policy TEXT NOT NULL DEFAULT 'list', exclusive INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, list_kind TEXT NOT NULL DEFAULT 'curation', bsky_list_uri TEXT, bsky_moderation_action TEXT NOT NULL DEFAULT 'none', bsky_mod_action_uri TEXT, bsky_list_source TEXT NOT NULL DEFAULT 'vaak')");
 $db->exec('CREATE TABLE masto_list_accounts (list_id INTEGER NOT NULL, actor_id TEXT NOT NULL, added_at TEXT NOT NULL, bsky_did TEXT, bsky_item_uri TEXT, PRIMARY KEY (list_id, actor_id))');
 $mk = static function (string $title, string $kind, string $action, string $source = 'vaak', int $owner = 1) use ($db): int {
@@ -106,7 +110,8 @@ lp_check(ap_lists_moderation_action_for_actor('https://fedi.example/users/parked
 lp_check(ap_lists_moderation_action_for_actor('https://fedi.example/users/friend') === 'none', 'regular list hides nobody');
 lp_check(ap_lists_moderation_action_for_actor($troll, 2) === 'none', 'another user\'s view unaffected');
 lp_check(isset(ap_lists_moderation_dids(1)['did:plc:pest']), 'DID feeds the Bluesky hide set');
-lp_check(isset(ap_lists_moderation_nostr_keys(1)[$nostrHex]), 'Nostr key feeds the Nostr hide set');
+lp_check(isset(ap_nostr_hidden_keys($db, 1)[$nostrHex]), 'active list feeds the inbox hide set');
+lp_check(!isset(ap_nostr_hidden_keys($db, 2)[$nostrHex]), 'Nostr list policy stays with its owner');
 
 // Picker state: membership, refusals, ordering, other owners hidden.
 $state = ap_list_picker_state($troll, 1);

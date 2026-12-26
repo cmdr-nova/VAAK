@@ -4,36 +4,40 @@ declare(strict_types=1);
  * ap_bsky_posts_prune also drops bsky_post_observations rows whose post left
  * the cache, once they are older than the cutoff. Observations for cached
  * posts, and recent orphans (the post may still be on its way in), stay.
- * SQLite in memory; no network.
+ * Temporary tables only. No Bluesky requests.
  */
 $api = dirname(__DIR__);
-if (!function_exists('reference_load')) {
-    require __DIR__ . '/migration-reference-functions.php';
-}
+require_once __DIR__ . '/maintenance-cache-fixture.php';
+require_once $api . '/ap-maintain-cache.php';
 stream_wrapper_unregister('http');
 stream_wrapper_unregister('https');
 
-$GLOBALS['pdo'] = new PDO('sqlite::memory:');
-$GLOBALS['pdo']->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-$GLOBALS['pdo']->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-$db = $GLOBALS['pdo'];
-$db->exec('CREATE TABLE bsky_posts (bsky_uri TEXT PRIMARY KEY, seen_at TEXT NOT NULL)');
-$db->exec('CREATE TABLE bsky_post_links (bsky_uri TEXT PRIMARY KEY, seen_at TEXT NOT NULL)');
-$db->exec('CREATE TABLE bsky_crossposts (bsky_uri TEXT)');
-$db->exec('CREATE TABLE bsky_post_observations (bsky_uri TEXT NOT NULL, owner_user_id INTEGER NOT NULL,
+$db = maintenance_fixture_db();
+$db->exec('CREATE TEMP TABLE bsky_posts (bsky_uri TEXT PRIMARY KEY, seen_at TEXT NOT NULL)');
+$db->exec('CREATE TEMP TABLE bsky_post_links (bsky_uri TEXT PRIMARY KEY, seen_at TEXT NOT NULL)');
+$db->exec('CREATE TEMP TABLE bsky_crossposts (bsky_uri TEXT)');
+$db->exec('CREATE TEMP TABLE bsky_post_observations (bsky_uri TEXT NOT NULL, owner_user_id INTEGER NOT NULL,
     first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, PRIMARY KEY (bsky_uri, owner_user_id))');
 
-function ap_db(): PDO { return $GLOBALS['pdo']; }
+function ap_db(): PDO { return $GLOBALS['db']; }
 function ap_bsky_posts_migrate(): void {}
 function ap_bsky_post_links_migrate(): void {}
 function ap_bsky_post_observations_migrate(?PDO $db = null): void {}
 
-reference_load($api . '/ap-bsky.php', ['ap_bsky_posts_prune']);
+function ap_bsky_post_gone_migrate(?PDO $db = null): void {}
+const AP_BSKY_GONE_SWEEP_WINDOW = 172800;
+$db->exec('CREATE TEMP TABLE bsky_post_gone (bsky_uri TEXT PRIMARY KEY, deleted_at TEXT NOT NULL)');
+$db->exec('CREATE TEMP TABLE bsky_post_gone_checks (bsky_uri TEXT PRIMARY KEY, checked_at TEXT NOT NULL)');
 
 $old = '2026-10-01T00:00:00+00:00';
 $cutoff = '2026-11-01T00:00:00+00:00';
 $new = '2026-11-20T00:00:00+00:00';
 $db->exec("INSERT INTO bsky_posts VALUES ('at://old-post', '{$old}'), ('at://kept-post', '{$new}')");
+$db->exec("INSERT INTO bsky_crossposts VALUES ('at://mapped')");
+$db->exec("INSERT INTO bsky_post_links VALUES ('at://mapped', '$old'), ('at://orphan', '$old'),
+    ('at://kept-post', '$old'), ('at://recent', '$new')");
+$db->exec("INSERT INTO bsky_post_gone VALUES ('at://old', '$old'), ('at://boundary', '$cutoff')");
+$db->exec("INSERT INTO bsky_post_gone_checks VALUES ('at://kept-post', '2999-01-01'), ('at://orphan', '2999-01-01')");
 $obs = $db->prepare('INSERT INTO bsky_post_observations VALUES (?, ?, ?, ?)');
 foreach ([
     ['at://kept-post', 1, $old, $old],      // cached post: stays even when old
@@ -59,10 +63,18 @@ $dry = ap_bsky_posts_prune($cutoff, true);
 op_check(($dry['observations'] ?? -1) === 2, 'dry run counts the two old orphans before the post prune');
 op_check((int) $db->query('SELECT COUNT(*) FROM bsky_post_observations')->fetchColumn() === 5, 'dry run deletes nothing');
 
+op_check($dry === ['posts' => 1, 'links' => 1, 'observations' => 2, 'gone' => 1], 'dry run reports all four counts');
+op_check((int) $db->query('SELECT COUNT(*) FROM bsky_post_gone_checks')->fetchColumn() === 2, 'dry run keeps sweep stamps');
 $res = ap_bsky_posts_prune($cutoff, false);
 op_check(($res['posts'] ?? -1) === 1, 'old post pruned');
 op_check(($res['observations'] ?? -1) === 3, 'three orphan observations pruned');
 $left = $db->query('SELECT bsky_uri FROM bsky_post_observations ORDER BY bsky_uri')->fetchAll(PDO::FETCH_COLUMN);
 op_check($left === ['at://kept-post', 'at://not-cached-yet'], 'kept rows: ' . implode(',', $left));
+
+op_check($res['links'] === 1 && $db->query('SELECT bsky_uri FROM bsky_post_links ORDER BY bsky_uri')->fetchAll(PDO::FETCH_COLUMN)
+    === ['at://kept-post', 'at://mapped', 'at://recent'], 'protect crosspost mappings and cached or recent links');
+op_check($res['gone'] === 1 && $db->query('SELECT bsky_uri FROM bsky_post_gone')->fetchColumn() === 'at://boundary', 'keep tombstones at cutoff');
+op_check($db->query('SELECT bsky_uri FROM bsky_post_gone_checks')->fetchAll(PDO::FETCH_COLUMN) === ['at://kept-post'], 'keep active sweep stamps');
+op_check(array_sum(ap_bsky_posts_prune($cutoff)) === 0, 'repeat prune has nothing to delete');
 
 echo "bsky-observations-prune-smoke: PASS ({$checks} checks)\n";

@@ -162,7 +162,7 @@ $reconcile = function_source($bsky, 'ap_bsky_reconcile_deleted_crossposts');
 $originAt = strpos($reconcile, "ap_bsky_imported_note_origin(\$noteId) === 'bluesky'");
 $deleteAt = strpos($reconcile, 'ap_delete_local_status');
 backfill_check($originAt !== false && $deleteAt !== false && $originAt < $deleteAt, 'bluesky-origin crossposts retract locally before any federating delete');
-$ingest = function_source($bsky, 'ap_bsky_jetstream_ingest_event');
+$ingest = function_source($api . '/ap-bsky-jetstream-effects.php', 'ap_bsky_jetstream_ingest_event');
 backfill_check(str_contains($ingest, 'ap_bsky_jetstream_backfill_own('), 'jetstream ingest backfills own commits');
 
 $pdo = $GLOBALS['pdo'];

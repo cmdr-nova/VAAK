@@ -57,6 +57,9 @@ $st = $db->prepare(
 $st->execute([$now]);
 $rows = $st->fetchAll(PDO::FETCH_ASSOC);
 
+if (!$rows) exit(0);
+require_once __DIR__ . '/ap-listenbrainz-poll.php';
+
 $lastCall = 0.0;
 $pause = static function () use (&$lastCall): void {
     $wait = 1.1 - (microtime(true) - $lastCall);
@@ -72,10 +75,9 @@ $get = static function (string $path) use (&$lastCall, $pause): array {
 
 $polled = 0;
 $errors = 0;
-foreach ($rows as $row) {
+$store = static function (array $row, array $result) use ($db, &$polled, &$errors): void {
     $userId = (int) $row['owner_user_id'];
     $username = (string) $row['lb_username'];
-    $result = ap_listenbrainz_poll($row, time(), $get, $pause);
     try {
         ap_listenbrainz_store_poll($db, $userId, $username, $result['update']);
     } catch (Throwable $e) {
@@ -87,7 +89,14 @@ foreach ($rows as $row) {
     }
     if ($result['rate_limited'] > 0) {
         fwrite(STDERR, '[listenbrainz] rate limited, reset in ' . $result['rate_limited'] . "s\n");
-        break;
+    }
+};
+$rust = ap_listenbrainz_rust_batch($rows, $get, $store, 'time');
+if ($rust === null) {
+    foreach ($rows as $row) {
+        $result = ap_listenbrainz_poll($row, time(), $get, $pause);
+        $store($row, $result);
+        if ($result['rate_limited'] > 0) break;
     }
 }
 if ($polled > 0 && $errors > 0) {

@@ -50,26 +50,10 @@ $check = static function (bool $ok, string $label) use (&$failures, &$checks): v
     }
 };
 
-final class PhyrianCardForbidPdo extends PDO
-{
-    public function prepare(string $query, array $options = []): PDOStatement|false
-    {
-        throw new RuntimeException('database touched while the profile card switch is off');
-    }
-}
+require_once __DIR__ . '/phyrian-lookup-fixture.php';
+$db = new PhyrianLookupPdo();
+$forbid = new PhyrianLookupPdo(true);
 
-final class PhyrianCardCountingPdo extends PDO
-{
-    public int $prepares = 0;
-
-    public function prepare(string $query, array $options = []): PDOStatement|false
-    {
-        $this->prepares++;
-        return parent::prepare($query, $options);
-    }
-}
-
-$forbid = new PhyrianCardForbidPdo('sqlite::memory:');
 $stats = '<div class="remote-profile-stats" aria-label="Profile stats">'
     . '<div><span class="n">5169</span><span class="l">Posts</span></div>'
     . '<a href="/users/cmdr_nova/following"><span class="n">804</span><span class="l">Following</span></a>'
@@ -78,33 +62,32 @@ $stats = '<div class="remote-profile-stats" aria-label="Profile stats">'
 
 putenv('VAAK_PHYRIAN_PROFILE_CARD');
 $GLOBALS['phyrian_card_redis_forbid'] = true;
-ap_phyrian_profile_card_cache_reset();
+$db->reset(ap_phyrian_profile_card_memo());
 $check(ap_phyrian_profile_card_enabled() === false, 'unset switch is off');
 $off = ap_phyrian_profile_card_markup(true, 7, ['is_self' => true], $forbid);
 $check($off === '', 'switch off renders nothing');
 $check($off . $stats === $stats, 'switch off leaves the counts row unchanged');
-$check(ap_phyrian_profile_card_lookup_count() === 0, 'switch off does no player lookup');
+$check($forbid->prepares === 0, 'switch off does no player lookup');
 $check($GLOBALS['phyrian_card_redis_gets'] === 0 && $GLOBALS['phyrian_card_redis_sets'] === 0, 'switch off does no redis work');
 
 foreach (['0', 'false', 'off', 'no', ''] as $disabled) {
     putenv('VAAK_PHYRIAN_PROFILE_CARD=' . $disabled);
-    ap_phyrian_profile_card_cache_reset();
+    $db->reset(ap_phyrian_profile_card_memo());
     $check(ap_phyrian_profile_card_enabled() === false, 'disabled value ' . ($disabled === '' ? 'empty' : $disabled));
     $check(ap_phyrian_profile_card_markup(true, 7, [], $forbid) === '', 'disabled value renders nothing');
 }
 
 putenv('VAAK_PHYRIAN_PROFILE_CARD=1');
 $GLOBALS['phyrian_card_redis_forbid'] = false;
-ap_phyrian_profile_card_cache_reset();
+$db->reset(ap_phyrian_profile_card_memo());
 $check(ap_phyrian_profile_card_markup(false, 7, ['is_self' => true], $forbid) === '', 'remote profile renders nothing');
-$check(ap_phyrian_profile_card_lookup_count() === 0, 'remote profile does no lookup');
+$check($forbid->prepares === 0, 'remote profile does no lookup');
 
 $invite = ap_phyrian_profile_card_markup(true, 0, ['is_self' => true], $forbid);
 $check(str_contains($invite, 'Not imprinted yet.') && str_contains($invite, 'Start playing'), 'local user with no id still gets the invitation');
-$check(ap_phyrian_profile_card_lookup_count() === 0, 'missing owner id does no lookup');
+$check($forbid->prepares === 0, 'missing owner id does no lookup');
 $check(str_contains($invite, 'width:100%'), 'invitation card spans the profile width');
 
-$db = new PhyrianCardCountingPdo('sqlite::memory:');
 $db->exec(
     'CREATE TABLE phyrian_players (
         owner_user_id INTEGER PRIMARY KEY,
@@ -128,7 +111,7 @@ $db->exec(
         (9, 'imprinted', 'Cosmic Alien <script>', 40, 3, 12, 8, 2, 1, 4, 5)"
 );
 
-ap_phyrian_profile_card_cache_reset();
+$db->reset(ap_phyrian_profile_card_memo());
 $GLOBALS['phyrian_card_redis_gets'] = 0;
 $GLOBALS['phyrian_card_redis_sets'] = 0;
 $unmarked = ap_phyrian_profile_card_markup(true, 4, ['is_self' => true], $db);
@@ -136,17 +119,17 @@ $check(str_contains($unmarked, 'data-phyrian-card="unmarked"'), 'existing unmark
 $check(str_contains($unmarked, 'Not imprinted yet.') && str_contains($unmarked, 'Start playing to receive a strain.'), 'unmarked row invites the player');
 $check(str_contains($unmarked, 'Level <b>1</b>') && str_contains($unmarked, 'Resonance <b>0</b>'), 'unmarked row shows basic stats from that row');
 $check(!str_contains($unmarked, 'Cosmic Alien'), 'unmarked row does not invent a strain');
-$check(ap_phyrian_profile_card_lookup_count() === 1, 'unmarked row is one lookup');
+$check($db->prepares === 1, 'unmarked row is one lookup');
 $again = ap_phyrian_profile_card_markup(true, 4, ['is_self' => true], $db);
 $check($again === $unmarked, 'cached unmarked card matches');
-$check(ap_phyrian_profile_card_lookup_count() === 1, 'second paint uses the cache');
-$check($db->prepares === 1, 'database prepare runs once');
+$check($db->prepares === 1, 'second paint uses the cache');
+$check($GLOBALS['phyrian_card_redis_gets'] === 1 && $GLOBALS['phyrian_card_redis_sets'] === 1, 'second paint avoids another Redis round trip');
 
 $missing = ap_phyrian_profile_card_markup(true, 15, ['is_self' => false], $db);
 $check(str_contains($missing, 'Not imprinted yet.') && !str_contains($missing, 'Start playing'), 'other local user with no row gets status without the self invitation');
-$check(ap_phyrian_profile_card_lookup_count() === 2, 'missing row is its own lookup');
+$check($db->prepares === 2, 'missing row is its own lookup');
 
-ap_phyrian_profile_card_cache_reset();
+$db->reset(ap_phyrian_profile_card_memo());
 $imprinted = ap_phyrian_profile_card_markup(true, 9, [
     'is_self' => false,
     'opensim_linked' => true,
@@ -160,14 +143,14 @@ $check(str_contains($imprinted, 'Newly Marked') && str_contains($imprinted, 'Fad
 $check(str_contains($imprinted, 'OpenSim linked as <b>val3r1e flux &lt;b&gt;</b>'), 'already loaded OpenSim name is escaped');
 $check(str_contains($imprinted, 'page=dossier&amp;owner=9'), 'other players link to the existing readout');
 $check(str_contains($imprinted, 'width:100%'), 'full card spans the profile width');
-$check(ap_phyrian_profile_card_lookup_count() === 1, 'imprinted card is one lookup after the cache reset');
+$check($db->prepares === 1, 'imprinted card is one lookup after the cache reset');
 
-ap_phyrian_profile_card_cache_reset();
+$db->reset(ap_phyrian_profile_card_memo());
 $key = ap_phyrian_profile_card_cache_key(9);
-$before = ap_phyrian_profile_card_lookup_count();
+$before = $forbid->prepares;
 $fromRedis = ap_phyrian_profile_card_markup(true, 9, ['is_self' => true], $forbid);
 $check($fromRedis !== '' && str_contains($fromRedis, 'Cosmic Alien'), 'redis cache paints without a new query');
-$check(ap_phyrian_profile_card_lookup_count() === $before, 'redis hit does not query');
+$check($forbid->prepares === $before, 'redis hit does not query');
 $check(($GLOBALS['phyrian_card_redis_ttl'] ?? 0) === AP_PHYRIAN_PROFILE_CARD_TTL, 'cache ttl is bounded');
 
 $pure = ap_phyrian_profile_card_html([
@@ -183,7 +166,7 @@ $pure = ap_phyrian_profile_card_html([
     'daily_resonance_decay' => 5,
 ], ['owner_user_id' => 3, 'is_self' => true]);
 $check(str_contains($pure, 'Rose Static') && str_contains($pure, 'Open game'), 'markup helper renders a supplied row with no lookup');
-$check(ap_phyrian_profile_card_lookup_count() === $before, 'markup helper does not query');
+$check($forbid->prepares === $before, 'markup helper does not query');
 
 $admin = vaak_admin_shell_source(dirname(__DIR__) . '/ap-admin.php');
 $flagAt = strpos($admin, "getenv('VAAK_PHYRIAN_PROFILE_CARD')");
@@ -253,7 +236,7 @@ $cardCases = [
 ];
 $fixtureCards = [];
 foreach ($cardCases as $case) {
-    ap_phyrian_profile_card_cache_reset();
+    $db->reset(ap_phyrian_profile_card_memo());
     $GLOBALS['phyrian_card_redis'] = [];
     if ($case['owner'] > 0) {
         $GLOBALS['phyrian_card_redis'][ap_phyrian_profile_card_cache_key($case['owner'])] = ['found' => $case['row'] !== null, 'row' => $case['row']];
@@ -264,7 +247,7 @@ foreach ($cardCases as $case) {
         'opensim_linked' => $linked,
         'avatar_name' => $linked ? (string) ($case['bridge']['avatar_name'] ?? '') : '',
     ], $forbid);
-    $check(ap_phyrian_profile_card_lookup_count() === 0, 'fixture card ' . $case['id'] . ' is served from the shared value');
+    $check($forbid->prepares === 0, 'fixture card ' . $case['id'] . ' is served from the shared value');
     $check(str_starts_with($case['html'], '<section class="phyrian-profile-card"'), 'fixture card ' . $case['id'] . ' renders a card');
     $fixtureCards[] = $case;
 }
@@ -284,11 +267,11 @@ $cacheCases = [
 ];
 $fixtureCache = [];
 foreach ($cacheCases as $case) {
-    ap_phyrian_profile_card_cache_reset();
+    $db->reset(ap_phyrian_profile_card_memo());
     $decoded = json_decode($case['cached'], true);
     $GLOBALS['phyrian_card_redis'] = [ap_phyrian_profile_card_cache_key(999) => is_array($decoded) ? $decoded : null];
     $snap = ap_phyrian_profile_card_snapshot(999, $db);
-    $case['hit'] = ap_phyrian_profile_card_lookup_count() === 0;
+    $case['hit'] = $db->prepares === 0;
     $case['row'] = $case['hit'] ? $snap['row'] : null;
     $check(!empty($snap['ok']), 'fixture cache ' . $case['id'] . ' snapshot is ok');
     $fixtureCache[] = $case;

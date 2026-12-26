@@ -313,7 +313,8 @@ $check(ap_bsky_own_posts_backfill_parse(ap_bsky_own_posts_backfill_ref($linkedDi
 $check(ap_bsky_own_posts_backfill_parse('https://mkultra.monster/users/cmdr_nova')['did'] === '', 'an actor URL is not a backfill DID');
 $bsky = (string) file_get_contents($api . '/ap-bsky.php');
 $check(str_contains($bsky, 'ap_bsky_session_did($row)'), 'crosspost uses the session DID');
-$check(str_contains($bsky, 'ap_bsky_own_posts_backfill_parse($actorRef)'), 'the backfill worker parses the queued session DID');
+$actorWorker = (string) file_get_contents($api . '/ap-bsky-actor-effects.php');
+$check(str_contains($actorWorker, 'ap_bsky_own_posts_backfill_parse($actorRef)'), 'the backfill worker parses the queued session DID');
 $check(str_contains($bsky, 'ap_bsky_session_did(is_array($session) ? $session : null)'), 'notification hydration uses the session DID');
 $jetstream = (string) file_get_contents($api . '/ap-bsky-jetstream-wanted.php');
 $check(str_contains($jetstream, 'SELECT did FROM bsky_sessions'), 'jetstream subscriptions come from linked sessions');
