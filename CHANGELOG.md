@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.173.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.173.0) - 2026-12-26
+
+### ✨ Features
+* Move background work to Rust and recover missing Search entries by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/647
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.172.0...v0.173.0
+
 ## [0.172.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.172.0) - 2026-12-25
 
 ### ✨ Features
