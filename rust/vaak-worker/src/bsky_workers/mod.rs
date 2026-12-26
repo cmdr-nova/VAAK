@@ -52,8 +52,29 @@ pub fn ingest() -> Result<()> {
     send(&json!({"done":ingest::run(std::path::Path::new(&dir), request)?}))
 }
 
-pub async fn gone_plan(backend: i32, table: i64, now: i64, limit: usize) -> Result<()> {
+pub async fn gone_plan(
+    backend: i32,
+    table: i64,
+    now: i64,
+    limit: usize,
+    sources: Option<&str>,
+) -> Result<()> {
     let db = connect(backend, table, "bsky_posts").await?;
+    if let Some(sources) = sources {
+        db.batch_execute("SET statement_timeout = '2s'; SET lock_timeout = '500ms'")
+            .await?;
+        let actual: String = db
+            .query_one(
+                "SELECT concat_ws(',', 'bsky_graph_sync'::regclass::oid,
+            'bsky_sessions'::regclass::oid, 'bsky_post_gone_checks'::regclass::oid)",
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(actual == sources, "sweep relations do not match PHP");
+        ready()?;
+        return send(&json!({"done":sweep::run(&db, now, limit).await?}));
+    }
     ready()?;
     db.batch_execute("SET statement_timeout = '2s'; SET default_transaction_read_only = on")
         .await?;

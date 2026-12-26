@@ -1,7 +1,8 @@
-//! Select only posts outside Jetstream coverage. No cache writes here.
+//! Select only posts outside Jetstream coverage. Only write check timestamps.
 //! PHP retains the guarded AppView call and validates the whole response.
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{json, Value};
 use tokio_postgres::Client;
 
 const WINDOW: i64 = 172800;
@@ -41,7 +42,15 @@ pub(super) async fn plan(db: &Client, now: i64, limit: usize) -> Result<Vec<Stri
         let Some(did) = row.try_get::<_, Option<&str>>(1)? else {
             continue;
         };
-        if !did.starts_with("did:") || !uri.starts_with(&format!("at://{did}/app.bsky.feed.post/"))
+        let Some(key) = uri.strip_prefix(&format!("at://{did}/app.bsky.feed.post/")) else {
+            continue;
+        };
+        if !did.starts_with("did:")
+            || did.len() == 4
+            || did.contains('/')
+            || key.is_empty()
+            || key.contains('/')
+            || uri.chars().any(char::is_whitespace)
         {
             continue;
         }
@@ -57,6 +66,61 @@ pub(super) async fn plan(db: &Client, now: i64, limit: usize) -> Result<Vec<Stri
         }
     }
     Ok(result)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum Confirmation {
+    Stop,
+    Failed,
+    Checked { found: Vec<String>, removed: usize },
+}
+
+pub(super) async fn run(db: &Client, now: i64, limit: usize) -> Result<Value> {
+    let stamp = DateTime::<Utc>::from_timestamp(now, 0)
+        .context("invalid sweep time")?
+        .to_rfc3339_opts(SecondsFormat::Secs, false);
+    let mut checked = 0;
+    let mut removed = 0;
+    let mut failed = 0;
+    for chunk in plan(db, now, limit).await?.chunks(25) {
+        // Claude: no open transaction during AppView I/O. PHP alone validates
+        // the entire reply and applies tombstones. Never infer absence on EOF.
+        let reply = crate::worker_bridge::exchange(json!({"op":"confirm","uris":chunk}))?;
+        match serde_json::from_value(reply)? {
+            Confirmation::Stop => break,
+            Confirmation::Failed => failed += chunk.len(),
+            Confirmation::Checked {
+                found,
+                removed: count,
+            } => {
+                let missing: Vec<_> = chunk.iter().filter(|uri| !found.contains(uri)).collect();
+                ensure!(
+                    found.len() + missing.len() == chunk.len()
+                        && found.iter().all(|uri| chunk.contains(uri))
+                        && count <= missing.len(),
+                    "invalid sweep confirmation"
+                );
+                // Disjoint keys in one atomic statement. A slower sweep must
+                // neither overwrite nor delete a newer UTC checkpoint.
+                db.execute(
+                    "WITH cleared AS (
+                    DELETE FROM bsky_post_gone_checks WHERE bsky_uri = ANY($1::text[])
+                      AND checked_at <= $2
+                )
+                INSERT INTO bsky_post_gone_checks (bsky_uri, checked_at)
+                SELECT uri, $2 FROM unnest($3::text[]) AS batch(uri) ORDER BY uri
+                ON CONFLICT (bsky_uri) DO UPDATE SET checked_at = excluded.checked_at
+                WHERE bsky_post_gone_checks.checked_at < excluded.checked_at",
+                    &[&missing, &stamp, &found],
+                )
+                .await?;
+                checked += chunk.len();
+                removed += count;
+            }
+        }
+    }
+    Ok(json!({"checked":checked,"removed":removed,"failed":failed}))
 }
 
 #[cfg(test)]

@@ -42,8 +42,6 @@ reference_load($api . '/ap-bsky.php', [
     'ap_bsky_observation_stamp',
     'ap_bsky_post_observation_touch',
     'ap_bsky_post_observations_migrate',
-    'ap_bsky_post_observations_refresh',
-    'ap_bsky_post_observations_refresh_batch',
 ]);
 
 $nowUnix = strtotime('2026-10-15T23:30:00+00:00');
@@ -141,12 +139,24 @@ for ($i = 0; $i < 3; $i++) {
 $paged = ap_bsky_post_observations_refresh($db, 2, 5, (int) $nowUnix);
 $check($paged === 3, 'refresh walks batches until the recent posts are covered');
 
+// Maintenance preview may prepare tables but must not populate observations.
+define('AP_MAINTAIN_BSKY_REFRESH', false);
+$preview = new PDO('sqlite::memory:');
+$preview->exec('CREATE TABLE bsky_posts (bsky_uri TEXT PRIMARY KEY, owner_user_id INTEGER, seen_at TEXT NOT NULL)');
+$preview->prepare('INSERT INTO bsky_posts VALUES (?,?,?)')->execute(['at://preview',1,gmdate('c')]);
+ap_bsky_post_observations_migrate($preview);
+$check((int) $preview->query('SELECT COUNT(*) FROM bsky_post_observations')->fetchColumn() === 0,
+    'maintenance preview skips bulk refresh');
+$check(!function_exists('ap_rust_worker_exchange'), 'non-maintenance CLI and preview do not load the bridge');
+
 $php = (string) file_get_contents($api . '/ap-bsky.php');
+$cli = (string) file_get_contents($api . '/ap-bsky-observations-cli.php');
+$check(!str_contains($php, 'function ap_bsky_post_observations_refresh'), 'bulk helpers absent from web module');
 $rust = (string) file_get_contents($root . '/rust/vaak-worker/src/bsky_observations.rs');
 $check(str_contains($php, 'ON CONFLICT (bsky_uri, owner_user_id) DO UPDATE'), 'PHP touch and batch use the primary key conflict target');
 $check(str_contains($php, 'WHERE bsky_post_observations.last_seen_at < ?'), 'PHP touch drops a no-op update');
-$check(str_contains($php, 'WHERE bsky_post_observations.last_seen_at < excluded.last_seen_at'), 'PHP batch drops a no-op update');
-$check(str_contains($php, 'LIMIT ?') && str_contains($php, 'NOT EXISTS'), 'PHP batch is bounded and skips a fresh row');
+$check(str_contains($cli, 'WHERE bsky_post_observations.last_seen_at < excluded.last_seen_at'), 'PHP batch drops a no-op update');
+$check(str_contains($cli, 'LIMIT ?') && str_contains($cli, 'NOT EXISTS'), 'PHP batch is bounded and skips a fresh row');
 $check(str_contains($rust, 'OBSERVATION_FRESH_SECS: i64 = 600'), 'Rust uses the same 10-minute window');
 $check(str_contains($rust, 'ON CONFLICT (bsky_uri, owner_user_id) DO UPDATE'), 'Rust uses the same conflict target');
 $check(str_contains($rust, 'SET last_seen_at = excluded.last_seen_at'), 'Rust writes last_seen_at only');

@@ -12,6 +12,9 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
     $flag = match ($command) {
         'follow-fallback-plan' => 'VAAK_RUST_FOLLOW_FALLBACK',
         'listenbrainz-poll' => 'VAAK_RUST_LISTENBRAINZ',
+        'emoji-prune' => 'VAAK_RUST_EMOJI_PRUNE',
+        'preview-prune' => 'VAAK_RUST_PREVIEW_PRUNE',
+        'bsky-observation-refresh' => 'VAAK_RUST_BSKY_OBSERVATIONS',
         'bsky-cache-prune' => 'VAAK_RUST_BSKY_CACHE_PRUNE',
         'bsky-followed-cache' => 'VAAK_RUST_BSKY_FOLLOWED_CACHE',
         'bsky-gone-plan' => 'VAAK_RUST_BSKY_GONE_PLAN',

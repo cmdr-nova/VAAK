@@ -83,6 +83,9 @@ foreach ($argv as $arg) {
     }
 }
 
+// Do not run the migration helper's observation writes during previews.
+define('AP_MAINTAIN_BSKY_REFRESH', !$dryRun && !$vacuumOnly && !in_array('--search-gaps-only', $argv, true));
+
 $lockPath = '/tmp/ap-maintain.lock';
 $lockFh = @fopen($lockPath, 'c+');
 if ($lockFh === false || !flock($lockFh, LOCK_EX | LOCK_NB)) {
@@ -731,23 +734,14 @@ try {
         // --- Remote custom emoji cache (re-fetched on demand) ---
         try {
             $emojiCutoff = $nowUtc->modify('-' . $emojiDays . ' days')->format('c');
-            if ($dryRun) {
-                $st = $db->prepare('SELECT COUNT(*) FROM remote_custom_emojis WHERE updated_at < ?');
-                $st->execute([$emojiCutoff]);
-                $nEmoji = (int) $st->fetchColumn();
-                $st = $db->prepare('SELECT COUNT(*) FROM remote_emoji_host_meta WHERE fetched_at < ?');
-                $st->execute([$emojiCutoff]);
-                $nMeta = (int) $st->fetchColumn();
-                $log("would_delete remote_custom_emojis count=$nEmoji host_meta=$nMeta older_than=$emojiCutoff");
-            } else {
-                $del = $db->prepare('DELETE FROM remote_custom_emojis WHERE updated_at < ?');
-                $del->execute([$emojiCutoff]);
-                $stats['emoji_deleted'] = $del->rowCount();
-                $del2 = $db->prepare('DELETE FROM remote_emoji_host_meta WHERE fetched_at < ?');
-                $del2->execute([$emojiCutoff]);
-                $stats['emoji_meta_deleted'] = $del2->rowCount();
-                $log("deleted remote_custom_emojis count={$stats['emoji_deleted']} host_meta={$stats['emoji_meta_deleted']} older_than=$emojiCutoff");
+            [$nEmoji, $nMeta] = ap_maintain_emoji_prune($db, $nowUtc->getTimestamp(), $emojiDays, $dryRun);
+            if (!$dryRun) {
+                $stats['emoji_deleted'] = $nEmoji;
+                $stats['emoji_meta_deleted'] = $nMeta;
             }
+            $log(($dryRun ? 'would_delete' : 'deleted')
+                . " remote_custom_emojis count=$nEmoji host_meta=$nMeta older_than=$emojiCutoff"
+                . (!$dryRun && max($nEmoji, $nMeta) === 10000 ? ' cap_reached=1' : ''));
         } catch (Throwable $e) {
             $stats['errors']++;
             $log('emoji purge error: ' . $e->getMessage());
@@ -822,16 +816,12 @@ try {
 
         // --- Expired link preview cards ---
         try {
-            $nowIso = $nowUtc->format('c');
+            $cards = ap_maintain_preview_prune($db, $nowUtc->getTimestamp(), $dryRun);
             if ($dryRun) {
-                $st = $db->prepare('SELECT COUNT(*) FROM link_preview_cards WHERE expires_at < ?');
-                $st->execute([$nowIso]);
-                $log('would_delete link_preview_cards expired count=' . (int) $st->fetchColumn());
+                $log("would_delete link_preview_cards expired count=$cards");
             } else {
-                $del = $db->prepare('DELETE FROM link_preview_cards WHERE expires_at < ?');
-                $del->execute([$nowIso]);
-                $stats['link_previews_deleted'] = $del->rowCount();
-                $log("deleted link_preview_cards count={$stats['link_previews_deleted']}");
+                $stats['link_previews_deleted'] = $cards;
+                $log("deleted link_preview_cards count=$cards" . ($cards === 10000 ? ' cap_reached=1' : ''));
             }
         } catch (Throwable $e) {
             $stats['errors']++;
