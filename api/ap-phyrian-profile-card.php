@@ -30,28 +30,12 @@ function ap_phyrian_profile_card_enabled(): bool
 }
 
 /**
- * @return array{memo: array<int, array{expires:int, ok:bool, row:?array<string, mixed>}>, lookups:int}
+ * @return array<int, array{expires:int, ok:bool, row:?array<string, mixed>}>
  */
-function &ap_phyrian_profile_card_state(): array
+function &ap_phyrian_profile_card_memo(): array
 {
-    static $state = [
-        'memo' => [],
-        'lookups' => 0,
-    ];
-    return $state;
-}
-
-function ap_phyrian_profile_card_cache_reset(): void
-{
-    $state = &ap_phyrian_profile_card_state();
-    $state['memo'] = [];
-    $state['lookups'] = 0;
-}
-
-function ap_phyrian_profile_card_lookup_count(): int
-{
-    $state = &ap_phyrian_profile_card_state();
-    return (int) $state['lookups'];
+    static $memo = [];
+    return $memo;
 }
 
 function ap_phyrian_profile_card_cache_key(int $ownerUserId): string
@@ -96,8 +80,8 @@ function ap_phyrian_profile_card_snapshot(int $ownerUserId, ?PDO $db = null): ar
     if (!ap_phyrian_profile_card_enabled() || $ownerUserId < 1) {
         return ['ok' => true, 'row' => null];
     }
-    $state = &ap_phyrian_profile_card_state();
-    $cached = $state['memo'][$ownerUserId] ?? null;
+    $memo = &ap_phyrian_profile_card_memo();
+    $cached = $memo[$ownerUserId] ?? null;
     if (is_array($cached) && (int) ($cached['expires'] ?? 0) >= time()) {
         return ['ok' => (bool) $cached['ok'], 'row' => $cached['row']];
     }
@@ -108,7 +92,7 @@ function ap_phyrian_profile_card_snapshot(int $ownerUserId, ?PDO $db = null): ar
             $row = (!empty($shared['found']) && is_array($shared['row'] ?? null))
                 ? ap_phyrian_profile_card_normalize($shared['row'])
                 : null;
-            $state['memo'][$ownerUserId] = ['expires' => time() + AP_PHYRIAN_PROFILE_CARD_TTL, 'ok' => true, 'row' => $row];
+            $memo[$ownerUserId] = ['expires' => time() + AP_PHYRIAN_PROFILE_CARD_TTL, 'ok' => true, 'row' => $row];
             return ['ok' => true, 'row' => $row];
         }
     }
@@ -123,7 +107,6 @@ function ap_phyrian_profile_card_snapshot(int $ownerUserId, ?PDO $db = null): ar
         }
     }
     try {
-        $state['lookups']++;
         $st = $db->prepare(
             'SELECT status, strain, resonance, generation, level,
                     banked_resonance, resonance_exchanges, inductions_given,
@@ -136,11 +119,11 @@ function ap_phyrian_profile_card_snapshot(int $ownerUserId, ?PDO $db = null): ar
         $fetched = $st->fetch(PDO::FETCH_ASSOC);
         $row = is_array($fetched) ? ap_phyrian_profile_card_normalize($fetched) : null;
     } catch (Throwable $e) {
-        $state['memo'][$ownerUserId] = ['expires' => time() + AP_PHYRIAN_PROFILE_CARD_TTL, 'ok' => false, 'row' => null];
+        $memo[$ownerUserId] = ['expires' => time() + AP_PHYRIAN_PROFILE_CARD_TTL, 'ok' => false, 'row' => null];
         error_log('[phyrian-profile-card] lookup failed: ' . $e->getMessage());
         return ['ok' => false, 'row' => null];
     }
-    $state['memo'][$ownerUserId] = ['expires' => time() + AP_PHYRIAN_PROFILE_CARD_TTL, 'ok' => true, 'row' => $row];
+    $memo[$ownerUserId] = ['expires' => time() + AP_PHYRIAN_PROFILE_CARD_TTL, 'ok' => true, 'row' => $row];
     if (function_exists('ap_redis_json_set')) {
         ap_redis_json_set($key, ['found' => $row !== null, 'row' => $row], AP_PHYRIAN_PROFILE_CARD_TTL);
     }

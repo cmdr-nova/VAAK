@@ -109,7 +109,7 @@ pub(crate) fn repair_known_text(text:&str,owner_actor:&str)->String {
     text
 }
 
-fn fix_utf8(text:&str)->String {
+pub(crate) fn fix_utf8(text:&str)->String {
     if !static_regex!(r"â.|Ã.|Â.|ðŸ").is_match(text){return text.into();}
     let bytes=text.chars().map(|c|if u32::from(c)<=255{c as u8}else{b'?'}).collect::<Vec<_>>();
     if let Ok(value)=String::from_utf8(bytes){if !value.is_empty()&&!static_regex!(r"â.|Ã.").is_match(&value){return value;}}

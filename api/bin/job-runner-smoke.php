@@ -23,6 +23,12 @@ function check(bool $ok, string $label): void
     $GLOBALS['checks']++;
 }
 
+// The request side must enqueue without loading the execution loop.
+check(function_exists('ap_jobs_enqueue'), 'enqueue is available to web callers');
+check(!function_exists('ap_jobs_run_loop') && !function_exists('ap_jobs_start')
+    && !function_exists('ap_jobs_schedule_tick'), 'request bootstrap excludes runner code');
+require_once $api . '/ap-job-runner.php';
+
 // Kick sites ask the runner first and keep their old path as fallback.
 $sites = [
     'ap-publish-delivery.php' => "ap_jobs_enqueue('publish-delivery')",

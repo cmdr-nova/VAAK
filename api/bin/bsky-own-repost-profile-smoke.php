@@ -60,7 +60,7 @@ repost_check(count(rows()) === 1, 'no session or a non at:// subject writes noth
 ap_bsky_own_repost_profile_sync(1, $uri, false);
 repost_check(rows() === [], 'undoing the repost removes the Boosts row');
 
-$queue = (string) file_get_contents($api . '/ap-action-queue.php');
+$queue = (string) file_get_contents($api . '/ap-action-queue-effects.php');
 repost_check(substr_count($queue, 'ap_bsky_own_repost_profile_sync(') === 3, 'action queue syncs the Boosts tab on repost and both undo paths');
 $import = (string) file_get_contents($api . '/ap-bsky.php');
 repost_check(str_contains($import, '$stable = ap_bsky_own_repost_status_id($selfDid, $uri);'), 'author-feed import shares the row key');

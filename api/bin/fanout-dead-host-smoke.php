@@ -20,6 +20,7 @@ if (!is_array($names) || $names === []) {
     exit(1);
 }
 reference_load(dirname(__DIR__) . '/ap-fanout-host.php', $names);
+reference_load(dirname(__DIR__) . '/ap-fanout-worker-effects.php', $lists['ap-fanout-worker-effects.php']);
 
 $failures = [];
 $checks = 0;
@@ -91,9 +92,6 @@ for ($i = 0; $i < 19; $i++) {
     $row = ap_fanout_host_after_terminal_failure($row, 'Connection refused', $now);
 }
 $check($row['suspended'] === true && $row['consecutive'] === 20, 'the 20th old transport failure suspends');
-$cleared = ap_fanout_host_after_success($row['last_live_at'], $now);
-$check($cleared['suspended'] === false && $cleared['consecutive'] === 0 && $cleared['streak_started_at'] === null && $cleared['last_success_at'] === $now, 'success clears the streak');
-
 $drain = ap_fanout_worker_outcome(true, false, false, false, 0);
 $check($drain['try_http'] === false && $drain['status'] === 'failed' && $drain['record_terminal'] === false, 'a suspended queue row fails closed without a request or a new streak');
 $probeFail = ap_fanout_worker_outcome(true, true, true, false, 0);
@@ -226,6 +224,16 @@ ap_fanout_host_cache_reset();
 $counts = ap_fanout_terminal_failure_counts($pdo);
 $check($counts['suspended'] === 1, 'the suspended host failure is counted apart');
 $check($counts['healthy'] >= 40, 'healthy-host failures remain');
+
+// Exercise the actual success write and both warm and cold suspension reads.
+ap_fanout_host_note_success('micro.charlesbeadle.tech');
+$check(!ap_fanout_host_is_suspended_host('micro.charlesbeadle.tech'), 'success evicts the suspended host');
+ap_fanout_host_cache_reset();
+$cleared = $pdo->query("SELECT * FROM ap_fanout_host_health WHERE host = 'micro.charlesbeadle.tech'")->fetch();
+$check($cleared && (int) $cleared['consecutive_terminal_failures'] === 0
+    && $cleared['streak_started_at'] === null && $cleared['last_success_at'] === gmdate('c', $now)
+    && $cleared['last_live_at'] === $stale, 'success clears the streak and preserves the last live response');
+$check(!ap_fanout_host_is_suspended_host('micro.charlesbeadle.tech'), 'success survives a cache reload');
 $check(!ap_fanout_counts_as_dead_failure('Bluesky activity is not delivered'), 'a refused bluesky activity is not a dead host');
 
 for ($i = 0; $i < 20; $i++) {

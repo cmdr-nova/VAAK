@@ -26,6 +26,8 @@ try {
     require_once __DIR__ . '/ap-auth.php';
     require_once __DIR__ . '/ap-r2.php';
     require_once __DIR__ . '/ap-bsky.php';
+    require_once __DIR__ . '/ap-rust-worker-bridge.php';
+    require_once __DIR__ . '/ap-bsky-actor-effects.php';
     $stats = ap_bsky_actor_refresh_worker_run($limit);
     $cpu = [];
     foreach ((array) ($stats['cpu_ms'] ?? []) as $kind => $ms) {
@@ -34,13 +36,14 @@ try {
     fwrite(STDOUT, sprintf(
         "[%s] actor_refresh claimed=%d succeeded=%d retried=%d failed=%d%s%s\n",
         gmdate('c'), $stats['claimed'], $stats['succeeded'], $stats['retried'], $stats['failed'],
-        !empty($stats['busy']) ? ' busy=1' : '',
+        (!empty($stats['busy']) ? ' busy=1' : '') . (!empty($stats['rust']) ? ' engine=rust' : ' engine=php'),
         $cpu !== [] ? ' cpu_ms=' . implode(',', $cpu) : ''
     ));
     // Poll tallies held back by the 3-minute gap, and final counts for polls
     // that just closed, ride this every-minute cron (no new timer to install).
     try {
         require_once __DIR__ . '/ap-inbox.php';
+        require_once __DIR__ . '/ap-poll-tally-worker.php';
         $tally = ap_poll_tally_flush(10);
         if ($tally['dirty'] + $tally['closed'] > 0) {
             fwrite(STDOUT, sprintf("[%s] poll_tally dirty=%d closed=%d\n", gmdate('c'), $tally['dirty'], $tally['closed']));

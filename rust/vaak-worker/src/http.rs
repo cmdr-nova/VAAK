@@ -405,6 +405,19 @@ async fn internal_phyrian_mutate(
                 Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"ok": false, "error": e.to_string()}))).into_response(),
             }
         }
+        "bridge_lineage_sync" => {
+            // Only an explicit pre-dispatch decline is safe to retry in PHP.
+            if state.cfg.phyrian_bridge_secret.is_none() {
+                return (StatusCode::CONFLICT, Json(serde_json::json!({"ok":false}))).into_response();
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(22),
+                crate::phyrian::lineage::sync(&state.cfg)).await {
+                Ok(Ok(data)) => Json(data).into_response(),
+                _ => (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({
+                    "ok":false, "error":"lineage import failed or busy"
+                }))).into_response(),
+            }
+        }
         "bridge_sync" => {
             let owner = input.owner_id.unwrap_or(0);
             match crate::phyrian::bridge_sync(&state.cfg, owner).await {

@@ -1,4 +1,5 @@
-//! Shadow action-queue inspector (never claims jobs from PHP).
+//! The action-queue inspector is read-only. Only the CLI drain claims rows.
+pub(crate) mod drain;
 
 use anyhow::{Context, Result};
 use serde::Serialize;

@@ -39,24 +39,9 @@ $check = static function (bool $ok, string $label) use (&$failures, &$checks): v
     }
 };
 
-final class PhyrianMomentsForbidPdo extends PDO
-{
-    public function prepare(string $query, array $options = []): PDOStatement|false
-    {
-        throw new RuntimeException('database touched while phyrian moments must not look up a player');
-    }
-}
-
-final class PhyrianMomentsCountingPdo extends PDO
-{
-    public int $prepares = 0;
-
-    public function prepare(string $query, array $options = []): PDOStatement|false
-    {
-        $this->prepares++;
-        return parent::prepare($query, $options);
-    }
-}
+require_once __DIR__ . '/phyrian-lookup-fixture.php';
+$db = new PhyrianLookupPdo();
+$forbid = new PhyrianLookupPdo(true);
 
 $deliverCalls = [];
 $throwingDeliver = static function (string $body, string $image, string $alt) use (&$deliverCalls): array {
@@ -68,57 +53,55 @@ $recordingDeliver = static function (string $body, string $image, string $alt) u
     return ['ok' => true];
 };
 
-$forbid = new PhyrianMomentsForbidPdo('sqlite::memory:');
 $hub = '<div class="phyrian-actions"><button class="btn btn-primary" type="submit">Daily check-in</button></div>';
 
 putenv('VAAK_PHYRIAN_MOMENTS');
-ap_phyrian_moments_cache_reset();
+$db->reset(ap_phyrian_moments_memo());
 $check(ap_phyrian_moments_enabled() === false, 'unset switch is off');
 $offHub = ap_phyrian_moments_hub_html(['status' => 'imprinted', 'strain' => 'Rose', 'level' => 4], 'cmdr_nova', 'csrf-ok');
 $check($offHub === '', 'switch off renders no share form');
 $check($hub . $offHub === $hub, 'switch off leaves the hub actions unchanged');
 $offPost = ap_phyrian_moments_publish(9, 'cmdr_nova', 'card', 'My card', true, 'csrf-ok', $forbid, $throwingDeliver);
 $check($offPost['ok'] === false, 'switch off refuses to post');
-$check(ap_phyrian_moments_lookup_count() === 0, 'switch off does no player lookup');
+$check($forbid->prepares === 0, 'switch off does no player lookup');
 $check($deliverCalls === [], 'switch off does not publish');
 $check($GLOBALS['phyrian_moments_redis_hits'] === 0, 'switch off does no redis work');
 
 foreach (['0', 'false', 'off', 'no', ''] as $disabled) {
     putenv('VAAK_PHYRIAN_MOMENTS=' . $disabled);
-    ap_phyrian_moments_cache_reset();
+    $db->reset(ap_phyrian_moments_memo());
     $check(ap_phyrian_moments_enabled() === false, 'disabled value ' . ($disabled === '' ? 'empty' : $disabled));
     $check(ap_phyrian_moments_hub_html(['level' => 3], 'cmdr_nova', 'csrf-ok') === '', 'disabled value renders nothing');
 }
 
 putenv('VAAK_PHYRIAN_MOMENTS=1');
-ap_phyrian_moments_cache_reset();
+$db->reset(ap_phyrian_moments_memo());
 $check(ap_phyrian_moments_enabled() === true, 'switch on is enabled');
 
 $badCsrf = ap_phyrian_moments_publish(9, 'cmdr_nova', 'card', 'My card', true, 'nope', $forbid, $throwingDeliver);
 $check($badCsrf['ok'] === false && str_contains((string) ($badCsrf['error'] ?? ''), 'Session expired'), 'bad csrf is rejected');
-$check(ap_phyrian_moments_lookup_count() === 0 && $deliverCalls === [], 'bad csrf does no lookup and does not publish');
+$check($forbid->prepares === 0 && $deliverCalls === [], 'bad csrf does no lookup and does not publish');
 
 $unconfirmed = ap_phyrian_moments_publish(9, 'cmdr_nova', 'card', 'My card', false, 'csrf-ok', $forbid, $throwingDeliver);
 $check($unconfirmed['ok'] === false && str_contains((string) ($unconfirmed['error'] ?? ''), 'Confirm'), 'unconfirmed post is refused');
-$check(ap_phyrian_moments_lookup_count() === 0 && $deliverCalls === [], 'unconfirmed post does no lookup and does not publish');
+$check($forbid->prepares === 0 && $deliverCalls === [], 'unconfirmed post does no lookup and does not publish');
 
 $empty = ap_phyrian_moments_publish(9, 'cmdr_nova', 'card', '   ', true, 'csrf-ok', $forbid, $throwingDeliver);
 $check($empty['ok'] === false, 'empty note is refused');
-$check(ap_phyrian_moments_lookup_count() === 0 && $deliverCalls === [], 'empty note does no lookup');
+$check($forbid->prepares === 0 && $deliverCalls === [], 'empty note does no lookup');
 
 $urlOnly = ap_phyrian_moments_publish(9, 'cmdr_nova', 'card', 'https://mkultra.monster/users/cmdr_nova', true, 'csrf-ok', $forbid, $throwingDeliver);
 $check($urlOnly['ok'] === false, 'a profile link alone is not a note');
-$check(ap_phyrian_moments_lookup_count() === 0, 'profile link alone does no lookup');
+$check($forbid->prepares === 0, 'profile link alone does no lookup');
 
 $unknown = ap_phyrian_moments_publish(9, 'cmdr_nova', 'loot', 'Found something', true, 'csrf-ok', $forbid, $throwingDeliver);
 $check($unknown['ok'] === false, 'unknown moment kind is refused');
-$check(ap_phyrian_moments_lookup_count() === 0, 'unknown kind does no lookup');
+$check($forbid->prepares === 0, 'unknown kind does no lookup');
 
 $signedOut = ap_phyrian_moments_publish(0, 'cmdr_nova', 'card', 'My card', true, 'csrf-ok', $forbid, $throwingDeliver);
 $check($signedOut['ok'] === false && str_contains((string) ($signedOut['error'] ?? ''), 'Not signed in'), 'missing owner is refused');
-$check(ap_phyrian_moments_lookup_count() === 0, 'missing owner does no lookup');
+$check($forbid->prepares === 0, 'missing owner does no lookup');
 
-$db = new PhyrianMomentsCountingPdo('sqlite::memory:');
 $db->exec(
     'CREATE TABLE phyrian_players (
         owner_user_id INTEGER PRIMARY KEY,
@@ -167,22 +150,20 @@ $check(is_string(ap_phyrian_moments_suggestion('level_up', $ready, $profile)), '
 $check(is_string(ap_phyrian_moments_suggestion('rare_find', $ready, $profile)), 'rare-find copy stays available to turn back on');
 $check(is_string(ap_phyrian_moments_suggestion('win', $ready, $profile)), 'win copy stays available to turn back on');
 
-ap_phyrian_moments_cache_reset();
-$db->prepares = 0;
+$db->reset(ap_phyrian_moments_memo());
 $deliverCalls = [];
 foreach (['level_up', 'rare_find', 'win'] as $hiddenKind) {
     $hiddenPost = ap_phyrian_moments_publish(9, 'cmdr_nova', $hiddenKind, 'Sharing this', true, 'csrf-ok', $db, $recordingDeliver);
     $check($hiddenPost['ok'] === false, $hiddenKind . ' is refused while it is off the allowlist');
 }
-$check(ap_phyrian_moments_lookup_count() === 0 && $db->prepares === 0, 'hidden moments do no player lookup');
+$check($db->prepares === 0, 'hidden moments do no player lookup');
 $check($deliverCalls === [], 'hidden moments do not publish');
 
-ap_phyrian_moments_cache_reset();
-$db->prepares = 0;
+$db->reset(ap_phyrian_moments_memo());
 $deliverCalls = [];
 $card = ap_phyrian_moments_publish(4, 'cmdr_nova', 'card', 'Sharing my card <script>alert(1)</script>', true, 'csrf-ok', $db, $recordingDeliver);
 $check(!empty($card['ok']), 'unmarked player can post the card after confirming');
-$check(ap_phyrian_moments_lookup_count() === 1 && $db->prepares === 1, 'confirmed card is one primary-key lookup');
+$check($db->prepares === 1, 'confirmed card is one primary-key lookup');
 $check(count($deliverCalls) === 1, 'confirmed card publishes once');
 $postedText = (string) ($deliverCalls[0]['body'] ?? '');
 $postedImage = (string) ($deliverCalls[0]['image'] ?? '');
@@ -232,14 +213,13 @@ $parsed = $pngInfo($postedImage);
 $check(!empty($parsed['ok']), 'card PNG chunks and IHDR are valid');
 
 $again = ap_phyrian_moments_publish(4, 'cmdr_nova', 'card', 'Sharing my card again', true, 'csrf-ok', $db, $recordingDeliver);
-$check(!empty($again['ok']) && ap_phyrian_moments_lookup_count() === 1 && $db->prepares === 1, 'second confirmed post reuses the request memo');
+$check(!empty($again['ok']) && $db->prepares === 1, 'second confirmed post reuses the request memo');
 
 $long = str_repeat('A', 800);
 $longText = ap_phyrian_moments_plain($long, $profile);
 $check(mb_strlen($longText) <= 500 && str_contains($longText, $profile), 'long notes stay within 500 characters and keep the profile link');
 
-ap_phyrian_moments_cache_reset();
-$db->prepares = 0;
+$db->reset(ap_phyrian_moments_memo());
 $deliverCalls = [];
 $shared = ap_phyrian_moments_publish(
     9,
@@ -257,14 +237,14 @@ $sharedAlt = (string) ($deliverCalls[0]['alt'] ?? '');
 $check(str_contains($sharedText, 'Cosmic Alien') && !str_contains($sharedText, '<script>'), 'strain note is plain text');
 $check(str_contains($sharedAlt, 'Cosmic Alien <script>') && str_contains($sharedAlt, 'level 12') && str_contains($sharedAlt, '@cmdr_nova'), 'alt text is built from the synced stats');
 $check(substr_count($sharedText, $profile) === 1, 'profile link is not duplicated when the player already included it');
-$check(ap_phyrian_moments_lookup_count() === 1, 'confirmed imprinted card is one lookup');
+$check($db->prepares === 1, 'confirmed imprinted card is one lookup');
 
 $failed = ap_phyrian_moments_publish(9, 'cmdr_nova', 'card', 'Won a resonance exchange', true, 'csrf-ok', $db, static function (): array {
     return ['ok' => false, 'error' => 'storage down'];
 });
 $check($failed['ok'] === false && str_contains((string) ($failed['error'] ?? ''), 'storage down'), 'a failed image post does not pretend to succeed');
 
-$lookupsBeforeHub = ap_phyrian_moments_lookup_count();
+$lookupsBeforeHub = $db->prepares;
 $hubOn = ap_phyrian_moments_hub_html([
     'status' => 'imprinted',
     'strain' => 'Cosmic Alien <script>',
@@ -281,7 +261,7 @@ $check(ap_phyrian_moments_h('Cosmic Alien <script>') === 'Cosmic Alien &lt;scrip
 $check(substr_count($hubOn, '<form') === 1 && str_contains($hubOn, 'value="card"'), 'imprinted hub offers only the strains card');
 $check(!str_contains($hubOn, 'value="level_up"') && !str_contains($hubOn, 'value="rare_find"') && !str_contains($hubOn, 'value="win"'), 'hub hides level-up, rare find, and win');
 $check(str_contains($hubOn, 'My Phyrian Strains card.'), 'card share keeps its suggested note');
-$check(ap_phyrian_moments_lookup_count() === $lookupsBeforeHub, 'hub form uses the player row it was given');
+$check($db->prepares === $lookupsBeforeHub, 'hub form uses the player row it was given');
 
 $hubUnmarked = ap_phyrian_moments_hub_html($unmarkedPlayer, 'cmdr_nova', 'csrf-ok');
 $check(substr_count($hubUnmarked, '<form') === 1 && str_contains($hubUnmarked, 'value="card"'), 'unmarked hub offers only the card');

@@ -113,8 +113,8 @@ $db->exec("CREATE TABLE ap_users (id INTEGER, actor_id TEXT, disabled_at TEXT);
     CREATE TABLE masto_statuses (local_id INTEGER,note_id TEXT,visibility TEXT,content_text TEXT,spoiler_text TEXT,in_reply_to_local_id INTEGER);
     CREATE TABLE masto_media (local_id INTEGER,owner_user_id INTEGER,status_local_id INTEGER);
     CREATE TABLE masto_polls (note_id TEXT, status_local_id INTEGER);
-    CREATE TABLE ap_publish_delivery_queue (id INTEGER PRIMARY KEY, payload_json TEXT, updated_at TEXT);
-    INSERT INTO ap_publish_delivery_queue(id) VALUES(1);
+    CREATE TABLE ap_publish_delivery_queue (id INTEGER PRIMARY KEY, payload_json TEXT, updated_at TEXT, status TEXT, claimed_at TEXT);
+    INSERT INTO ap_publish_delivery_queue(id,status,claimed_at) VALUES(1,'processing','fixture');
     CREATE TABLE outbox_notes (id TEXT PRIMARY KEY, in_reply_to TEXT, raw_create_json TEXT, to_json TEXT, cc_json TEXT, visibility TEXT DEFAULT 'public')");
 $db->prepare("INSERT INTO masto_statuses VALUES(1,?,'public','test','',NULL)")->execute([NOTE]);
 $db->prepare('INSERT INTO outbox_notes(id,raw_create_json) VALUES (?,?)')
@@ -274,6 +274,7 @@ echo "bsky-delivery-recovery: PASS\n";
 // Before the first record exists, ordinary queued delivery and the retry
 // worker must derive exactly the same mirror from the committed Note.
 require dirname(__DIR__).'/ap-publish-delivery.php';
+require dirname(__DIR__).'/ap-publish-delivery-effects.php';
 function ap_jobs_enqueue(string $kind): bool { $GLOBALS['wakes'][] = $kind; return true; }
 function ap_home_recommendation_record_publication(): void { throw new LogicException('duplicate suggestion signal'); }
 function ap_outbox_store(): void { throw new LogicException('duplicate local publication'); }
@@ -287,7 +288,7 @@ foreach (json_decode(file_get_contents(dirname(__DIR__).'/fixtures/bsky-mirror-r
 $db->exec("DELETE FROM bsky_delivery; DELETE FROM bsky_crosspost_retries; DELETE FROM post_interaction_policies");
 $calls = $remote = $wakes = [];
 $mode = 'before-plan';
-$job = ['owner_user_id'=>1, 'note_id'=>NOTE, 'id'=>1];
+$job = ['owner_user_id'=>1, 'note_id'=>NOTE, 'id'=>1, 'claimed_at'=>'fixture'];
 $payload = ['local_id'=>1, 'visibility'=>'public', 'content'=>'obsolete answer', 'fedi_done'=>true, 'skip_fedi'=>true];
 $create = ['actor'=>$actor, 'object'=>['type'=>'Note', 'id'=>NOTE, 'attributedTo'=>$actor, 'tag'=>[['type'=>'AskQuestion']]]];
 $db->prepare('UPDATE outbox_notes SET raw_create_json=?')->execute([json_encode($create)]);

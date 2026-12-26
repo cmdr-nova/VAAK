@@ -58,11 +58,12 @@ function ap_phyrian_rust_mutation(string $action, array $payload): ?array
     if ($ch === false) {
         return null;
     }
+    $lineage = PHP_SAPI === 'cli' && $action === 'bridge_lineage_sync';
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_CONNECTTIMEOUT => 1,
-        CURLOPT_TIMEOUT => 3,
+        CURLOPT_TIMEOUT => $lineage ? 25 : 3,
         CURLOPT_HTTPHEADER => [
             'Content-Type: application/json',
             'Accept: application/json',
@@ -72,6 +73,11 @@ function ap_phyrian_rust_mutation(string $action, array $payload): ?array
     ]);
     $raw = curl_exec($ch);
     $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    if ($lineage) {
+        $errno = curl_errno($ch);
+        curl_close($ch);
+        return ap_phyrian_lineage_worker_result($http, $errno, $raw);
+    }
     curl_close($ch);
     // 409 is the deliberate Rust→PHP fallback signal for origin randomness
     // and other behavior that still belongs to the canonical PHP path.

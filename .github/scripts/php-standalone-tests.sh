@@ -95,6 +95,7 @@ php_tests=(
   api/bin/bsky-list-delete-sync-smoke.php
   api/bin/bsky-reply-parent-pending-smoke.php
   api/bin/bsky-observations-prune-smoke.php
+  api/bin/maintenance-cache-smoke.php
   api/bin/session-prune-smoke.php
   api/bin/bsky-appview-takedown-smoke.php
   api/bin/bsky-self-thread-tip-smoke.php
@@ -171,6 +172,7 @@ php_tests=(
   api/bin/follow-fallback-smoke.php
   api/bin/follow-repair-smoke.php
   api/bin/fanout-dead-host-smoke.php
+  api/bin/fanout-lease-smoke.php
   api/bin/move-fanout-cap-smoke.php
   api/bin/fanout-sync-rust-smoke.php
   api/bin/fanout-actions-rust-smoke.php
@@ -218,6 +220,7 @@ php_tests=(
   api/bin/notif-grouped-schema-smoke.php
   api/bin/notif-hidden-filter-smoke.php
   api/bin/notif-bsky-hide-list-smoke.php
+  api/bin/masto-outbox-recovery-smoke.php
   api/bin/notif-deleted-undo-mute-smoke.php
   api/bin/masto-local-acct-smoke.php
   api/bin/notif-list-epoch-smoke.php

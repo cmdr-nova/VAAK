@@ -41,9 +41,9 @@ function ap_bsky_session_row(int $owner): ?array { return ['did' => 'did:plc:me'
 function ap_bsky_local_note_id_for_at_uri(string $uri, int $owner = 0, bool $allowFetch = true): ?string { return null; }
 function ap_bsky_xrpc(string $host, string $nsid, string $method, array $q, $body = null, $tok = null, int $timeout = 8): array
 {
-    $GLOBALS['xrpc'][] = $nsid . ':' . $q['uris'];
+    $GLOBALS['xrpc'][] = $nsid . ':' . implode(',', $q['uris']);
     $posts = [];
-    foreach (explode(',', $q['uris']) as $u) {
+    foreach ($q['uris'] as $u) {
         if (isset($GLOBALS['remote'][$u])) $posts[] = $GLOBALS['remote'][$u];
     }
     return ['ok' => true, 'json' => ['posts' => $posts]];

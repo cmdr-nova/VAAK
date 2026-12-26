@@ -107,6 +107,27 @@ assemble() {
   [[ ! -e "${output}/api/bin/library-client-smoke.php" ]] || { echo "release leaked replay tooling" >&2; return 1; }
   [[ -f "${output}/api/bin/home-timeline-warm.php" ]] || { echo "missing production CLI" >&2; return 1; }
   [[ -f "${output}/vaak/index.php" ]] || { echo "missing vaak front controller" >&2; return 1; }
+  for name in ap-jobs.php ap-job-runner.php bin/job-runner.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing job runner file ${name}" >&2; return 1; }
+  done
+  for name in ap-maintain.php ap-maintain-cache.php ap-action-queue-worker.php ap-bsky.php ap-search-fts.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing maintenance file ${name}" >&2; return 1; }
+  done
+  for name in ap-fanout-host.php ap-fanout-worker-effects.php ap-fanout-delivery-worker.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing fanout file ${name}" >&2; return 1; }
+  done
+  for name in ap-action-queue.php ap-action-queue-worker.php ap-action-queue-effects.php ap-publish-delivery.php ap-publish-delivery-worker.php ap-publish-delivery-effects.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing queue file ${name}" >&2; return 1; }
+  done
+  for name in ap-r2.php ap-media-warm-worker.php ap-media-warm-effects.php ap-rust-worker-bridge.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing media warm file ${name}" >&2; return 1; }
+  done
+  for name in ap-listenbrainz.php ap-listenbrainz-poll.php ap-listenbrainz-worker.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing ListenBrainz file ${name}" >&2; return 1; }
+  done
+  for name in ap-actor-refresh-worker.php ap-poll-tally-worker.php ap-bsky-jetstream-worker.php ap-rust-worker-bridge.php ap-bsky-actor-effects.php ap-bsky-jetstream-effects.php ap-bsky-gone-sweep.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing Bluesky worker file ${name}" >&2; return 1; }
+  done
   # agents.mkultra.monster advertises the separate VAAK registration endpoint.
   # Keep both the signed gateway and its owner review center in the release.
   for name in agent-registration.php ap-agent-registration.php agent-registration-center.php ap-agent-registration-center.php; do
@@ -134,6 +155,8 @@ self_test() {
   [[ ! -e "${tmp}/out/api/bin/notif-list-warm.php" ]]
   [[ ! -e "${tmp}/out/api/bin/masto-route-report.php" ]]
   [[ -f "${tmp}/out/api/bin/notif-projection-fill.php" ]]
+  [[ -f "${tmp}/out/api/bin/bsky-jetstream-media-backfill.php" ]]
+  [[ -f "${tmp}/out/api/bin/bsky-notif-quote-backfill.php" ]]
   [[ -f "${tmp}/out/api/bin/bsky-notif-subject-backfill.php" ]]
   [[ -f "${tmp}/out/api/bin/bsky-thread-local-notify-backfill.php" ]]
   [[ -f "${tmp}/out/api/bin/notif-deleted-target-cleanup.php" ]]
@@ -144,6 +167,8 @@ self_test() {
   [[ -f "${tmp}/out/api/deploy/agent-registration/read-projection.py" ]]
   [[ ! -e "${tmp}/out/api/deploy/agent-registration/test_notice.py" ]]
   [[ -f "${tmp}/out/api/bin/repair-remote-avatar-urls.php" ]]
+  [[ -f "${tmp}/out/api/bin/repair-silent-follows.php" ]]
+  [[ ! -e "${tmp}/out/api/bin/timeline-older-explain.php" ]]
   [[ ! -e "${tmp}/out/api/bin/deploy-canary-smoke.php" ]]
   [[ ! -e "${tmp}/out/api/bin/bsky-notif-subject-backfill-smoke.php" ]]
   [[ ! -e "${tmp}/out/api/bin/bsky-thread-local-notify-smoke.php" ]]
@@ -155,6 +180,9 @@ self_test() {
   [[ -x "${tmp}/out/bin/vaak-worker" ]]
   [[ -f "${tmp}/out/migrate.php" ]]
   [[ -f "${tmp}/out/api/migrations/20261014_phyrian_clans_postgres.sql" ]]
+  [[ -f "${tmp}/out/api/ap-phyrian-lineage-sync.php" ]]
+  [[ -f "${tmp}/out/api/bin/phyrian-sync.php" ]]
+  [[ ! -e "${tmp}/out/api/bin/phyrian-lookup-fixture.php" ]]
   [[ -f "${tmp}/out/api/migrations/20261019_phyrian_grid_lineage_postgres.sql" ]]
   [[ -f "${tmp}/out/api/migrations/20261021_bsky_follow_carry_postgres.sql" ]]
   [[ -f "${tmp}/out/api/migrations/20261026_ml_shadow_scorecard_postgres.sql" ]]

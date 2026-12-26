@@ -1,5 +1,7 @@
 //! Shadow notification unread badge (parity with PHP ap_masto_notifications_unread_state).
 
+pub(crate) mod targets;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -66,24 +68,7 @@ pub async fn compute_unread(db: &Client, owner_user_id: i64, scan: i64) -> Resul
             mention_targets.push(target);
         }
     }
-    let missing_local = match missing_local_note_uris(db, &mention_targets).await {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::warn!(error = %err, "notification missing-note check skipped");
-            std::collections::HashSet::new()
-        }
-    };
-    let status_texts = if hidden.muted_phrases.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        match status_texts_for_notes(db, &mention_targets).await {
-            Ok(map) => map,
-            Err(err) => {
-                tracing::warn!(error = %err, "notification muted-text check skipped");
-                std::collections::HashMap::new()
-            }
-        }
-    };
+    let checks = targets::load(db, &mention_targets, !hidden.muted_phrases.is_empty()).await;
     let mut seen_activity = std::collections::HashSet::new();
     for row in mention_rows {
         let activity_id: String = row
@@ -171,17 +156,16 @@ pub async fn compute_unread(db: &Client, owner_user_id: i64, scan: i64) -> Resul
         };
 
         let target = mention_target_object_id(&object_id);
-        if is_local_vaak_note(&target) && missing_local.contains(&target) {
+        if checks.missing.contains(&target) {
             mention_skipped += 1;
             continue;
         }
-        if !hidden.muted_phrases.is_empty() {
-            let (body, spoiler) = status_texts.get(&target).map(|pair| (pair.0.as_str(), pair.1.as_str())).unwrap_or(("", ""));
-            if hidden::texts_match_muted_phrases(&hidden.muted_phrases, &[content.as_str(), body, spoiler]) {
-                hidden_skipped += 1;
-                mention_skipped += 1;
-                continue;
-            }
+        if !hidden.muted_phrases.is_empty() && checks.any_text(&target, |body, spoiler| {
+            hidden::texts_match_muted_phrases(&hidden.muted_phrases, &[content.as_str(), body, spoiler])
+        }) {
+            hidden_skipped += 1;
+            mention_skipped += 1;
+            continue;
         }
 
         // Snowflake type 5 = mention/fav/boost/quote/update row in mentions table.
@@ -402,62 +386,7 @@ pub(crate) async fn missing_local_notes_in_items(db: &Client, items: &[serde_jso
     for item in items {
         collect_local_note_uris(item, &mut uris, 0, true);
     }
-    if uris.is_empty() {
-        return std::collections::HashSet::new();
-    }
-    match missing_local_note_uris(db, &uris).await {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::warn!(error = %err, "notification missing-note check skipped");
-            std::collections::HashSet::new()
-        }
-    }
-}
-
-pub(crate) async fn missing_local_note_uris(db: &Client, uris: &[String]) -> Result<std::collections::HashSet<String>> {
-    let mut local: Vec<String> = uris.iter().map(|uri| uri.trim().trim_end_matches('/').to_string()).filter(|uri| is_local_vaak_note(uri)).collect();
-    local.sort();
-    local.dedup();
-    let mut present = std::collections::HashSet::new();
-    if local.is_empty() {
-        return Ok(present);
-    }
-    for batch in local.chunks(200) {
-        let selected = batch.to_vec();
-        for row in db.query(
-            "SELECT rtrim(note_id, '/') FROM masto_statuses WHERE rtrim(note_id, '/') = ANY($1)",
-            &[&selected],
-        ).await.context("notification local notes in masto_statuses")? {
-            present.insert(row.get::<_, String>(0));
-        }
-        for row in db.query(
-            "SELECT rtrim(id, '/') FROM outbox_notes WHERE rtrim(id, '/') = ANY($1)",
-            &[&selected],
-        ).await.context("notification local notes in outbox")? {
-            present.insert(row.get::<_, String>(0));
-        }
-    }
-    Ok(local.into_iter().filter(|uri| !present.contains(uri)).collect())
-}
-
-async fn status_texts_for_notes(db: &Client, uris: &[String]) -> Result<std::collections::HashMap<String, (String, String)>> {
-    let mut keys: Vec<String> = uris.iter().map(|uri| uri.trim().trim_end_matches('/').to_string()).filter(|uri| uri.starts_with("https://")).collect();
-    keys.sort();
-    keys.dedup();
-    let mut out = std::collections::HashMap::new();
-    if keys.is_empty() {
-        return Ok(out);
-    }
-    for batch in keys.chunks(200) {
-        let selected = batch.to_vec();
-        for row in db.query(
-            "SELECT rtrim(note_id, '/'), COALESCE(content_text, ''), COALESCE(spoiler_text, '') FROM masto_statuses WHERE rtrim(note_id, '/') = ANY($1)",
-            &[&selected],
-        ).await.context("notification muted status text")? {
-            out.insert(row.get(0), (row.get(1), row.get(2)));
-        }
-    }
-    Ok(out)
+    targets::load(db, &uris, false).await.missing
 }
 
 /// PHP `ap_masto_mention_is_quote_of_ours`. The `RE:` form is hardcoded to

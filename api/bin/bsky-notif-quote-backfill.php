@@ -76,3 +76,77 @@ fwrite(STDOUT, sprintf(
     $r['updated'],
     $r['ids'] === [] ? 'none' : implode(',', $r['ids'])
 ));
+
+/**
+ * Repair Bluesky reply / mention notifications stored before ingest kept the
+ * post they quote. Re-reads those posts from the public AppView, appends the
+ * "↪ QT <url>" line and caches the quoted post so the card paints it.
+ * Opt-in only: api/bin/bsky-notif-quote-backfill.php.
+ *
+ * @return array{rows:int,fetched:int,quoting:int,updated:int,dry_run:bool,ids:list<int>}
+ */
+function ap_bsky_notification_quotes_backfill(int $ownerUserId, int $days, int $limit, bool $dryRun): array
+{
+    $out = ['rows' => 0, 'fetched' => 0, 'quoting' => 0, 'updated' => 0, 'dry_run' => $dryRun, 'ids' => []];
+    if ($ownerUserId < 1) {
+        return $out;
+    }
+    $st = ap_db()->prepare(
+        "SELECT id, activity_id, content FROM mentions
+         WHERE owner_user_id = ? AND deleted_at IS NULL AND created_at >= ?
+           AND activity_type = 'Create' AND activity_id LIKE 'at://%/app.bsky.feed.post/%'
+           AND content NOT LIKE '%↪ QT%'
+         ORDER BY id DESC LIMIT ?"
+    );
+    $st->bindValue(1, $ownerUserId, PDO::PARAM_INT);
+    $st->bindValue(2, gmdate('Y-m-d\TH:i:s', time() - max(1, $days) * 86400));
+    $st->bindValue(3, max(1, $limit), PDO::PARAM_INT);
+    $st->execute();
+    $rows = [];
+    foreach ($st->fetchAll() ?: [] as $row) {
+        $at = trim((string) ($row['activity_id'] ?? ''));
+        if (preg_match('~^at://did:[^/\s]+/app\.bsky\.feed\.post/[A-Za-z0-9._:\~-]+$~D', $at)) {
+            $rows[$at][] = ['id' => (int) $row['id'], 'content' => (string) ($row['content'] ?? '')];
+        }
+    }
+    $out['rows'] = array_sum(array_map('count', $rows));
+    $notifs = [];
+    $upd = ap_db()->prepare('UPDATE mentions SET content = ? WHERE id = ? AND owner_user_id = ?');
+    foreach (array_chunk(array_keys($rows), 25) as $chunk) {
+        $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', ['uris' => implode(',', $chunk)], null, null, 8);
+        if (empty($got['ok']) || !is_array($got['json']['posts'] ?? null)) {
+            continue;
+        }
+        foreach ($got['json']['posts'] as $post) {
+            $uri = is_array($post) ? (string) ($post['uri'] ?? '') : '';
+            if (!isset($rows[$uri]) || !is_array($post['record'] ?? null)) {
+                continue;
+            }
+            $out['fetched']++;
+            $quoted = ap_bsky_record_quoted_post_uri($post['record']);
+            if ($quoted === null) {
+                continue;
+            }
+            $out['quoting']++;
+            $notifs[] = ['reason' => 'reply', 'record' => $post['record']];
+            $line = '↪ QT ' . ap_bsky_https_url_from_at_uri($quoted, null);
+            foreach ($rows[$uri] as $row) {
+                $out['ids'][] = $row['id'];
+                if ($dryRun) {
+                    continue;
+                }
+                $text = trim($row['content']);
+                $upd->execute([$text !== '' ? ($text . "\n\n" . $line) : $line, $row['id'], $ownerUserId]);
+                $out['updated']++;
+            }
+        }
+    }
+    if (!$dryRun && $notifs !== []) {
+        foreach (array_chunk($notifs, 50) as $chunk) {
+            ap_bsky_notification_subjects_warm($ownerUserId, $chunk);
+        }
+        ap_notification_projection_invalidate_owner($ownerUserId);
+    }
+    sort($out['ids']);
+    return $out;
+}

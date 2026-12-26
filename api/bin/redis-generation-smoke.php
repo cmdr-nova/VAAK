@@ -2,8 +2,7 @@
 declare(strict_types=1);
 /**
  * Redis client bounds and per-user cache generations.
- * No Redis server: key builders take an explicit generation, and the SCAN
- * gate is a pure clock check. A failed read must not alias generation 0.
+ * Key builders take an explicit generation. A failed read must not alias generation 0.
  */
 $api = dirname(__DIR__);
 require $api . '/ap-redis.php';
@@ -73,12 +72,16 @@ $newer = ap_masto_notifications_list_redis_key(1, 30, null, null, ['mention'], [
 redis_gen_check(str_starts_with($older, 'vaak:notifications:v4:1:2:7:'), 'notification pages stay in the v4 prefix');
 redis_gen_check($older !== $newer, 'a list epoch bump changes the page key without a SCAN');
 
-$t = 1_000_000.0;
-redis_gen_check(ap_redis_pattern_scan_allowed('vaak:test:*', $t), 'the first SCAN in a quiet minute is allowed');
-redis_gen_check(!ap_redis_pattern_scan_allowed('vaak:test:*', $t + 1), 'the same pattern cannot SCAN again immediately');
-redis_gen_check(!ap_redis_pattern_scan_allowed('vaak:other:*', $t + 2), 'a second pattern cannot SCAN inside the global gap');
-redis_gen_check(ap_redis_pattern_scan_allowed('vaak:test:*', $t + 61), 'a pattern may SCAN again after a minute');
-redis_gen_check(!ap_redis_pattern_scan_allowed('', $t + 120), 'an empty pattern is never scanned');
+// Generation changes are scoped by owner and feed. Invalidation must not
+// reintroduce a Redis keyspace walk on a request.
+redis_gen_check(!function_exists('ap_redis_delete_pattern'), 'no wildcard deletion fallback');
+redis_gen_check($older !== ap_masto_notifications_list_redis_key(2, 30, null, null, ['mention'], [], '2:7'), 'notification pages isolate owners');
+redis_gen_check($older !== ap_masto_notifications_list_redis_key(1, 30, null, null, ['mention'], [], '3:7'), 'server epoch changes the page key');
+redis_gen_check($unreadA !== ap_notification_unread_redis_key(4, 80, '100', '1'), 'unread badges isolate owners');
+redis_gen_check(count(array_unique(array_map(
+    static fn(string $feed): string => ap_redis_ranked_key($feed, '3'),
+    ['home', 'local', 'federated']
+))) === 3, 'same generation keeps the three feeds separate');
 
 ap_redis_discard_client('cache');
 ap_redis_discard_client('queue');

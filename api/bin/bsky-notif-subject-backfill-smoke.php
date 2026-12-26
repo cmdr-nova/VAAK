@@ -3,9 +3,8 @@ declare(strict_types=1);
 /** Old Bluesky like/repost notifications get their subject post backfilled. */
 require __DIR__ . '/migration-reference-functions.php';
 require_once dirname(__DIR__) . '/ap-bsky-urls.php';
+reference_load(__DIR__ . '/bsky-notif-subject-backfill.php', ['ap_bsky_notification_subjects_backfill', 'ap_bsky_notification_non_post_backfill_row']);
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
-    'ap_bsky_notification_subjects_backfill',
-    'ap_bsky_notification_non_post_backfill_row',
     'ap_bsky_notification_non_post_subject_label',
 ]);
 $db = new PDO('sqlite::memory:');

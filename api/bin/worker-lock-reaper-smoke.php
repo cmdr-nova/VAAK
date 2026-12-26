@@ -55,7 +55,7 @@ if (!function_exists('posix_kill') || !is_dir('/proc/self')) {
     proc_close($proc);
 }
 
-$queue = (string) file_get_contents(dirname(__DIR__) . '/ap-action-queue.php');
+$queue = (string) file_get_contents(dirname(__DIR__) . '/ap-action-queue-effects.php');
 check(str_contains($queue, "ap_worker_lock_take(ap_action_queue_lock_path(), AP_ACTION_QUEUE_MAX_SECONDS, 'ap-action-queue-worker')"), 'action queue uses the reaping lock');
 $cli = (string) file_get_contents(dirname(__DIR__) . '/ap-action-queue-worker.php');
 check(str_contains($cli, 'ap_worker_lock_alarm(AP_ACTION_QUEUE_MAX_SECONDS'), 'action queue CLI arms a run-time alarm');
@@ -64,7 +64,7 @@ check(str_contains($cli, 'ap_worker_lock_alarm(AP_ACTION_QUEUE_MAX_SECONDS'), 'a
 // shared reaper, so one hang cannot stop its job for good.
 foreach ([
     'ap-bsky-notif-poll.php' => 'ap-bsky-notif-poll',
-    'ap-publish-delivery.php' => 'ap-publish-delivery-worker',
+    'ap-publish-delivery-effects.php' => 'ap-publish-delivery-worker',
     'ap-deliver-sweep.php' => 'ap-deliver-sweep',
     'ap-queue-publish.php' => 'ap-queue-publish',
     'ap-bsky-crosspost-retry.php' => 'ap-bsky-crosspost-retry',

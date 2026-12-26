@@ -50,7 +50,9 @@ function ap_action_queue_enqueue(int $owner, string $platform, string $kind, str
 
 require_once $api . '/ap-bsky-urls.php';
 reference_load($api . '/ap-bsky.php', ['ap_bsky_follow_carry_enabled', 'ap_bsky_follow_carry_set', 'ap_bsky_follow_mirror_reconcile',
-    'ap_bsky_follow_mirror_reconcile_all', 'ap_bsky_follow_mirror_after_local_change', 'ap_bsky_masto_api_follow', 'ap_bsky_is_profile_ref']);
+    'ap_bsky_follow_mirror_after_local_change', 'ap_bsky_masto_api_follow', 'ap_bsky_is_profile_ref']);
+
+reference_load($api . '/ap-action-queue-worker.php', ['ap_bsky_follow_mirror_reconcile_all']);
 
 $checks = 0;
 function mirror_check(bool $condition, string $message): void

@@ -2310,7 +2310,11 @@ function ap_bsky_xrpc(
     }
     $url = $base . '/xrpc/' . $nsid;
     if ($method === 'GET' && is_array($query) && $query !== []) {
-        $url .= '?' . http_build_query($query);
+        if ($nsid === 'app.bsky.feed.getPosts' && is_array($query['uris'] ?? null)) {
+            $url .= '?' . implode('&', array_map(static fn ($uri) => 'uris=' . rawurlencode($uri), $query['uris']));
+        } else {
+            $url .= '?' . http_build_query($query);
+        }
     }
     $headers = [
         'Accept: application/json',
@@ -2681,7 +2685,7 @@ function ap_bsky_own_posts_backfill_enqueue(int $ownerUserId, string $did, ?stri
     $nextAttempt = gmdate('c', time() + max(0, min(300, $delaySeconds)));
     try {
         $db = ap_db();
-        $db->prepare("INSERT INTO bsky_actor_refresh_queue (owner_user_id, actor_ref, status, queued_at, next_attempt_at, attempts) VALUES (?, ?, 'pending', ?, ?, 0) ON CONFLICT (owner_user_id, actor_ref) DO UPDATE SET status = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN 'pending' ELSE bsky_actor_refresh_queue.status END, queued_at = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN excluded.queued_at ELSE bsky_actor_refresh_queue.queued_at END, next_attempt_at = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN excluded.next_attempt_at ELSE bsky_actor_refresh_queue.next_attempt_at END, attempts = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN 0 ELSE bsky_actor_refresh_queue.attempts END, locked_at = NULL, last_error = NULL")
+        $db->prepare("INSERT INTO bsky_actor_refresh_queue (owner_user_id, actor_ref, status, queued_at, next_attempt_at, attempts) VALUES (?, ?, 'pending', ?, ?, 0) ON CONFLICT (owner_user_id, actor_ref) DO UPDATE SET status = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN 'pending' ELSE bsky_actor_refresh_queue.status END, queued_at = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN excluded.queued_at ELSE bsky_actor_refresh_queue.queued_at END, next_attempt_at = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN excluded.next_attempt_at ELSE bsky_actor_refresh_queue.next_attempt_at END, attempts = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN 0 ELSE bsky_actor_refresh_queue.attempts END, locked_at = CASE WHEN bsky_actor_refresh_queue.status IN ('succeeded','failed') THEN NULL ELSE bsky_actor_refresh_queue.locked_at END, last_error = NULL")
             ->execute([$ownerUserId, $actorRef, $now, $nextAttempt]);
     } catch (Throwable $e) {
         error_log('[ap-bsky] own post backfill enqueue failed: ' . $e->getMessage());
@@ -2938,28 +2942,6 @@ function ap_bsky_follow_mirror_reconcile(int $ownerUserId): array
         if (!$q['on'] || !$q['ours'] || isset($wanted[$did]) || !str_starts_with($did, 'did:')) continue;
         $res = ap_action_queue_enqueue($ownerUserId, 'bsky', 'follow', $did, false, ['actor' => $did, 'source' => 'local_follow_mirror']);
         if (!empty($res['ok']) && empty($res['coalesced'])) $out['unfollow']++;
-    }
-    return $out;
-}
-
-/** Run the follow mirror for every active account with Bluesky connected (opted-out ones return at once). */
-function ap_bsky_follow_mirror_reconcile_all(): array
-{
-    $out = ['owners' => 0, 'follow' => 0, 'unfollow' => 0];
-    try {
-        $ids = ap_db()->query(
-            'SELECT s.owner_user_id FROM bsky_sessions s
-             JOIN ap_users u ON u.id = s.owner_user_id
-             WHERE u.disabled_at IS NULL ORDER BY s.owner_user_id'
-        )->fetchAll(PDO::FETCH_COLUMN);
-    } catch (Throwable $e) {
-        return $out;
-    }
-    foreach ($ids ?: [] as $id) {
-        $r = ap_bsky_follow_mirror_reconcile((int) $id);
-        $out['owners']++;
-        $out['follow'] += $r['follow'];
-        $out['unfollow'] += $r['unfollow'];
     }
     return $out;
 }
@@ -3848,28 +3830,6 @@ function ap_bsky_post_is_gone(string $uri): bool
 }
 
 /**
- * True when a delete check for a post published at $published is due: the
- * newest check point it has passed came after its last check.
- */
-function ap_bsky_gone_check_due(int $published, ?int $checkedAt, int $now): bool
-{
-    $age = $now - $published;
-    if ($age < 0 || $age > AP_BSKY_GONE_SWEEP_WINDOW) {
-        return false;
-    }
-    $due = null;
-    foreach (AP_BSKY_GONE_CHECK_POINTS as $point) {
-        if ($age >= $point) {
-            $due = $point;
-        }
-    }
-    if ($due === null) {
-        return false;
-    }
-    return $checkedAt === null || $checkedAt < $published + $due;
-}
-
-/**
  * Track which connected VAAK accounts have observed a canonical Bluesky post.
  *
  * The post body is intentionally shared in bsky_posts.  This relation keeps
@@ -4252,79 +4212,6 @@ function ap_bsky_jetstream_backfill_own(string $did, string $collection, string 
         return ['ok' => false, 'actions' => $actions];
     }
     return ['ok' => true, 'actions' => $actions];
-}
-
-/** Ingest one filtered Jetstream commit into the shared canonical cache. */
-function ap_bsky_jetstream_ingest_event(array $event): array
-{
-    $did = trim((string) ($event['did'] ?? ''));
-    $commit = is_array($event['commit'] ?? null) ? $event['commit'] : [];
-    $collection = trim((string) ($commit['collection'] ?? ''));
-    $action = trim((string) ($commit['operation'] ?? $commit['action'] ?? ''));
-    $rkey = trim((string) ($commit['rkey'] ?? ''));
-    if (!str_starts_with($did, 'did:') || $collection === '' || $rkey === '') {
-        return ['ok' => false, 'ignored' => true, 'error' => 'Invalid Jetstream commit'];
-    }
-    // Wafrn Asks on Bluesky come from the asks-only stream (any DID).
-    if ($collection === 'net.wafrn.feed.ask') {
-        if (!function_exists('ap_ask_bsky_ingest_commit')) {
-            require_once __DIR__ . '/ap-asks.php';
-        }
-        $askRecord = is_array($commit['record'] ?? null) ? $commit['record'] : [];
-        $askResult = ap_ask_bsky_ingest_commit($did, $action, $rkey, $askRecord);
-        if (!empty($askResult['ok']) && empty($askResult['stored']) && empty($askResult['removed'])) {
-            $askResult['ignored'] = true;
-        }
-        return $askResult;
-    }
-    $uri = 'at://' . $did . '/' . $collection . '/' . $rkey;
-    $owners = ap_bsky_jetstream_observer_ids($did);
-    // Own AppView commits land in VAAK here. The import and sync workers do
-    // not enqueue ActivityPub delivery.
-    ap_bsky_jetstream_backfill_own($did, $collection, $action, $uri, $commit);
-    if ($collection === 'app.bsky.feed.post' && $action === 'create') {
-        $record = is_array($commit['record'] ?? null) ? $commit['record'] : [];
-        $post = [
-            'uri' => $uri,
-            'cid' => (string) ($commit['cid'] ?? ''),
-            'author' => ['did' => $did],
-            'record' => $record,
-        ];
-        ap_bsky_post_upsert_from_feed_item($post, null);
-        foreach ($owners as $owner) {
-            ap_bsky_post_observation_touch($uri, (int) $owner);
-            if (function_exists('ap_bsky_actor_refresh_enqueue')) {
-                ap_bsky_actor_refresh_enqueue((int) $owner, $did, true);
-            }
-        }
-        // Media and cached quotes paint from the record; queue the AppView view
-        // for labels and quotes that were not cached.
-        $recEmbedType = (string) ($record['embed']['$type'] ?? '');
-        if (ap_bsky_record_embed_looks_media(is_array($record['embed'] ?? null) ? $record['embed'] : null)
-            || $recEmbedType === 'app.bsky.embed.record') {
-            ap_bsky_post_preview_warm_enqueue($uri, (int) ($owners[0] ?? 0));
-        }
-        return ['ok' => true, 'type' => 'post', 'owners' => count($owners)];
-    }
-    if ($action === 'delete' && $collection === 'app.bsky.feed.like' && function_exists('ap_mention_soft_delete_at_uri')) {
-        ap_mention_soft_delete_at_uri($uri);
-    }
-    if ($action === 'delete' && $collection === 'app.bsky.graph.follow' && function_exists('ap_notification_dismiss_follow_object')) {
-        ap_notification_dismiss_follow_object($uri);
-    }
-    if ($action === 'delete' && ($collection === 'app.bsky.feed.post' || $collection === 'app.bsky.feed.repost')) {
-        ap_bsky_tombstone_uri($uri, null, $collection === 'app.bsky.feed.post');
-        try {
-            ap_db()->prepare('DELETE FROM bsky_post_observations WHERE bsky_uri = ?')->execute([$uri]);
-        } catch (Throwable $e) { /* optional relation cleanup */ }
-        return ['ok' => true, 'type' => 'delete', 'owners' => count($owners)];
-    }
-    // Reposts/likes/follows still reconcile through the account-scoped workers;
-    // enqueue recent author refreshes for observers without blocking the stream.
-    if ($collection === 'app.bsky.feed.repost' && $action === 'create') {
-        foreach ($owners as $owner) ap_bsky_author_feed_refresh_enqueue((int) $owner, $did, 60);
-    }
-    return ['ok' => true, 'ignored' => true, 'owners' => count($owners)];
 }
 
 /**
@@ -7645,111 +7532,23 @@ function ap_bsky_tombstone_uri(string $uri, ?int $ownerUserId = null, bool $reme
     return $removed;
 }
 
-/**
- * Delete sweep for cached posts by accounts that no VAAK user follows.
- *
- * Jetstream only carries commits from followed DIDs and VAAK's own accounts
- * (wanted-dids.json), so a stranger's post that reached Home as a
- * recommendation, a followed hashtag, a quote or a reply parent stayed
- * cached after its author deleted it. This asks AppView about those posts
- * at fixed ages (AP_BSKY_GONE_CHECK_POINTS) and removes the ones it no longer
- * returns. Only a successful getPosts answer counts: a failed call checks
- * nothing and removes nothing.
- *
- * @return array{checked:int,removed:int,failed:int}
- */
-function ap_bsky_gone_sweep(int $batch = AP_BSKY_GONE_SWEEP_BATCH, float $budgetSec = 8.0, ?int $now = null): array
+/** A malformed response must never authorize tombstones, even on HTTP 200. */
+function ap_bsky_confirm_post_batch(array $chunk, int $timeout): ?array
 {
-    $out = ['checked' => 0, 'removed' => 0, 'failed' => 0];
-    $now ??= time();
-    $started = microtime(true);
-    ap_bsky_posts_migrate();
-    ap_bsky_post_gone_migrate();
-    $since = gmdate('c', $now - AP_BSKY_GONE_SWEEP_WINDOW - 86400);
-    try {
-        $st = ap_db()->prepare(
-            "SELECT p.bsky_uri, COALESCE(p.published_at, p.indexed_at, ''), c.checked_at
-             FROM bsky_posts p
-             LEFT JOIN bsky_post_gone_checks c ON c.bsky_uri = p.bsky_uri
-             WHERE p.seen_at >= ?
-               AND NOT EXISTS (SELECT 1 FROM bsky_sessions s WHERE s.did = p.author_did)
-               AND NOT EXISTS (
-                 SELECT 1 FROM bsky_graph_sync g
-                 WHERE g.kind = 'follow' AND g.target_did = p.author_did
-               )
-             ORDER BY p.seen_at DESC
-             LIMIT 3000"
-        );
-        $st->execute([$since]);
-        $rows = $st->fetchAll(PDO::FETCH_NUM) ?: [];
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] gone sweep select: ' . $e->getMessage());
-        return $out;
+    $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', [
+        'uris' => $chunk,
+    ], null, null, $timeout);
+    if (empty($got['ok']) || ($got['status'] ?? 0) !== 200) return null;
+    // Associative JSON decoding collapses an empty object into an empty list.
+    $body = json_decode($got['body'] ?? '');
+    if (!is_array($body->posts ?? null) || isset($body->error)) return null;
+    $found = [];
+    foreach ($body->posts as $post) {
+        $uri = $post->uri ?? null;
+        if (!is_string($uri) || !in_array($uri, $chunk, true) || isset($found[$uri])) return null;
+        $found[$uri] = true;
     }
-    $due = [];
-    foreach ($rows as $row) {
-        $uri = (string) ($row[0] ?? '');
-        if (!str_starts_with($uri, 'at://') || !str_contains($uri, '/app.bsky.feed.post/')) {
-            continue;
-        }
-        $published = strtotime((string) ($row[1] ?? ''));
-        if ($published === false) {
-            continue;
-        }
-        $checked = isset($row[2]) && $row[2] !== null ? strtotime((string) $row[2]) : null;
-        if (ap_bsky_gone_check_due($published, $checked === false ? null : $checked, $now)) {
-            $due[] = $uri;
-            if (count($due) >= max(1, $batch)) {
-                break;
-            }
-        }
-    }
-    if ($due === []) {
-        return $out;
-    }
-    $stamp = gmdate('c', $now);
-    foreach (array_chunk($due, 25) as $chunk) {
-        if (microtime(true) - $started > $budgetSec) {
-            break;
-        }
-        $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', [
-            'uris' => implode(',', $chunk),
-        ], null, null, 6);
-        if (empty($got['ok']) || !is_array($got['json']['posts'] ?? null)) {
-            $out['failed'] += count($chunk);
-            continue;
-        }
-        $found = [];
-        foreach ($got['json']['posts'] as $post) {
-            $u = is_array($post) ? trim((string) ($post['uri'] ?? '')) : '';
-            if ($u !== '') {
-                $found[$u] = true;
-            }
-        }
-        foreach ($chunk as $uri) {
-            $out['checked']++;
-            if (isset($found[$uri])) {
-                try {
-                    ap_db()->prepare(
-                        'INSERT INTO bsky_post_gone_checks (bsky_uri, checked_at) VALUES (?, ?)
-                         ON CONFLICT (bsky_uri) DO UPDATE SET checked_at = excluded.checked_at'
-                    )->execute([$uri, $stamp]);
-                } catch (Throwable $e) {
-                    // The next sweep asks again.
-                }
-                continue;
-            }
-            if (ap_bsky_tombstone_uri($uri)) {
-                $out['removed']++;
-            }
-            try {
-                ap_db()->prepare('DELETE FROM bsky_post_gone_checks WHERE bsky_uri = ?')->execute([$uri]);
-            } catch (Throwable $e) {
-                // Pruned with the post cache.
-            }
-        }
-    }
-    return $out;
+    return $found;
 }
 
 /**
@@ -7773,24 +7572,8 @@ function ap_bsky_purge_missing_uris(array $uris, ?int $ownerUserId = null): int
     }
     $tombstoned = 0;
     foreach (array_chunk($list, 25) as $chunk) {
-        $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', [
-            'uris' => implode(',', $chunk),
-        ], null, null, 10);
-        $found = [];
-        if (!empty($got['ok']) && is_array($got['json']['posts'] ?? null)) {
-            foreach ($got['json']['posts'] as $post) {
-                if (!is_array($post)) {
-                    continue;
-                }
-                $u = trim((string) ($post['uri'] ?? ''));
-                if (str_starts_with($u, 'at://')) {
-                    $found[$u] = true;
-                }
-            }
-        } elseif (empty($got['ok'])) {
-            // Network/API failure — do not mass-tombstone on a bad response.
-            continue;
-        }
+        $found = ap_bsky_confirm_post_batch($chunk, 10);
+        if ($found === null) continue;
         foreach ($chunk as $uri) {
             if (isset($found[$uri])) {
                 continue;
@@ -7951,107 +7734,6 @@ function ap_bsky_reconcile_timeline_cache_deletes(int $ownerUserId, array $feed)
         return 0;
     }
     return ap_bsky_purge_missing_uris(array_slice($candidates, 0, 25), $ownerUserId);
-}
-
-function ap_bsky_posts_prune(string $cutoffIso, bool $dryRun = false): array
-{
-    ap_bsky_posts_migrate();
-    ap_bsky_post_links_migrate();
-    $posts = 0;
-    $links = 0;
-    try {
-        $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_posts WHERE seen_at < ?');
-        $st->execute([$cutoffIso]);
-        $posts = (int) $st->fetchColumn();
-        if ($posts > 0 && !$dryRun) {
-            $del = ap_db()->prepare('DELETE FROM bsky_posts WHERE seen_at < ?');
-            $del->execute([$cutoffIso]);
-            $posts = $del->rowCount();
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] posts_prune: ' . $e->getMessage());
-        $posts = 0;
-    }
-    // Orphan link rows: not in posts and not a local crosspost map.
-    try {
-        $sql = 'SELECT COUNT(*) FROM bsky_post_links l
-                WHERE NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = l.bsky_uri)
-                  AND NOT EXISTS (SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri = l.bsky_uri)
-                  AND l.seen_at < ?';
-        $st = ap_db()->prepare($sql);
-        $st->execute([$cutoffIso]);
-        $links = (int) $st->fetchColumn();
-        if ($links > 0 && !$dryRun) {
-            $del = ap_db()->prepare(
-                'DELETE FROM bsky_post_links
-                 WHERE bsky_uri IN (
-                   SELECT l.bsky_uri FROM bsky_post_links l
-                   WHERE NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = l.bsky_uri)
-                     AND NOT EXISTS (SELECT 1 FROM bsky_crossposts c WHERE c.bsky_uri = l.bsky_uri)
-                     AND l.seen_at < ?
-                 )'
-            );
-            // Fallback simpler delete for SQLite
-            try {
-                $del->execute([$cutoffIso]);
-                $links = $del->rowCount();
-            } catch (Throwable $e) {
-                $del2 = ap_db()->prepare(
-                    'DELETE FROM bsky_post_links WHERE seen_at < ?
-                     AND bsky_uri NOT IN (SELECT bsky_uri FROM bsky_posts)
-                     AND bsky_uri NOT IN (SELECT bsky_uri FROM bsky_crossposts WHERE bsky_uri IS NOT NULL)'
-                );
-                $del2->execute([$cutoffIso]);
-                $links = $del2->rowCount();
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post_links orphan prune: ' . $e->getMessage());
-        $links = 0;
-    }
-    // Orphan observation rows: every reader joins them to bsky_posts, so a row
-    // whose post is gone does nothing. Nothing else removed them, and they had
-    // grown to about 3x the post cache.
-    $observations = 0;
-    try {
-        ap_bsky_post_observations_migrate();
-        $orphanWhere = 'o.last_seen_at < ? AND NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = o.bsky_uri)';
-        if ($dryRun) {
-            $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_post_observations o WHERE ' . $orphanWhere);
-            $st->execute([$cutoffIso]);
-            $observations = (int) $st->fetchColumn();
-        } else {
-            $del = ap_db()->prepare('DELETE FROM bsky_post_observations AS o WHERE ' . $orphanWhere);
-            $del->execute([$cutoffIso]);
-            $observations = $del->rowCount();
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post_observations orphan prune: ' . $e->getMessage());
-        $observations = 0;
-    }
-    // Remembered deletes and sweep stamps age out with the post cache.
-    $gone = 0;
-    try {
-        ap_bsky_post_gone_migrate();
-        if ($dryRun) {
-            $st = ap_db()->prepare('SELECT COUNT(*) FROM bsky_post_gone WHERE deleted_at < ?');
-            $st->execute([$cutoffIso]);
-            $gone = (int) $st->fetchColumn();
-        } else {
-            $del = ap_db()->prepare('DELETE FROM bsky_post_gone WHERE deleted_at < ?');
-            $del->execute([$cutoffIso]);
-            $gone = $del->rowCount();
-            ap_db()->prepare(
-                'DELETE FROM bsky_post_gone_checks AS c
-                 WHERE c.checked_at < ?
-                    OR NOT EXISTS (SELECT 1 FROM bsky_posts p WHERE p.bsky_uri = c.bsky_uri)'
-            )->execute([gmdate('c', time() - AP_BSKY_GONE_SWEEP_WINDOW - 86400)]);
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] post gone prune: ' . $e->getMessage());
-        $gone = 0;
-    }
-    return ['posts' => $posts, 'links' => $links, 'observations' => $observations, 'gone' => $gone];
 }
 
 /**
@@ -11501,34 +11183,6 @@ function ap_bsky_owner_follows_ref(int $ownerUserId, string $ref): bool
     return false;
 }
 
-/**
- * Rebuild the cache-only handle → DID map used by relationship checks.
- * This intentionally reads only durable graph/profile caches; it never calls
- * the Bluesky network from a maintenance run.
- */
-function ap_bsky_followed_handle_map_warm(int $ownerUserId): int
-{
-    if ($ownerUserId < 1 || !function_exists('ap_bsky_graph_sync_list')) {
-        return 0;
-    }
-    $map = [];
-    foreach (ap_bsky_graph_sync_list($ownerUserId, 'follow') as $row) {
-        $did = trim((string) ($row['target_did'] ?? ''));
-        if (!str_starts_with($did, 'did:') || !function_exists('ap_bsky_actor_profile_cache_get')) {
-            continue;
-        }
-        $cached = ap_bsky_actor_profile_cache_get($did, $ownerUserId);
-        $handle = strtolower(trim((string) (($cached['profile']['handle'] ?? '') ?: '')));
-        if ($handle !== '' && !str_starts_with($handle, 'did:')) {
-            $map[$handle] = $did;
-        }
-    }
-    if (function_exists('ap_redis_json_set')) {
-        ap_redis_json_set('vaak:bsky:followed-handles:' . $ownerUserId, $map, 300);
-    }
-    return count($map);
-}
-
 function ap_bsky_graph_sync_delete(int $ownerUserId, string $kind, string $did): void
 {
     try {
@@ -12460,208 +12114,6 @@ function ap_bsky_actor_refresh_enqueue(int $ownerUserId, string $actorRef, bool 
     } catch (Throwable $e) {
         error_log('[ap-bsky] actor refresh enqueue failed');
     }
-}
-
-/** @return array{claimed:int,succeeded:int,retried:int,failed:int} */
-function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
-{
-    if (!ap_bsky_actor_refresh_migrate()) return ['claimed' => 0, 'succeeded' => 0, 'retried' => 0, 'failed' => 0];
-    $stats = ['claimed' => 0, 'succeeded' => 0, 'retried' => 0, 'failed' => 0, 'cpu_ms' => []];
-    // CPU (user+sys) per job kind, for the cron log line: this worker used
-    // about a quarter of a core on prod (2026-12-03) and the queue alone
-    // did not show which jobs cost it.
-    $cpuNow = static function (): float {
-        $u = getrusage();
-        return ($u['ru_utime.tv_sec'] + $u['ru_stime.tv_sec']) * 1000.0
-            + ($u['ru_utime.tv_usec'] + $u['ru_stime.tv_usec']) / 1000.0;
-    };
-    $cpuMark = $cpuNow();
-    $db = ap_db();
-    $limit = max(1, min(15, $limit));
-    $pending = (int) $db->query("SELECT COUNT(*) FROM bsky_actor_refresh_queue WHERE status = 'pending'")->fetchColumn();
-    if (function_exists('ap_worker_backpressure_limit')) {
-        $limit = ap_worker_backpressure_limit('bsky-refresh', $limit, $pending);
-    }
-    $now = gmdate('c');
-    // Keep HTML-profile repost state canonical even when the user undoes a
-    // repost directly in Bluesky rather than through VAAK. The enqueue helper
-    // applies a five-minute cooldown and coalesces pending work.
-    try {
-        foreach ($db->query('SELECT owner_user_id FROM bsky_sessions')->fetchAll(PDO::FETCH_COLUMN) ?: [] as $sessionOwner) {
-            $uid = (int) $sessionOwner;
-            ap_bsky_background_sync_enqueue($uid, 'reposts');
-            // Lists deleted or unsubscribed in the Bluesky app must stop
-            // applying even when nobody opens Lists or Mod Lists in VAAK.
-            ap_bsky_background_sync_enqueue($uid, 'lists', false, 900);
-            // Wafrn-style: keep local Bluesky follow/follower graph warm for HTML profiles.
-            if (function_exists('ap_bsky_follow_sync_enqueue')) {
-                ap_bsky_follow_sync_enqueue($uid, $db);
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] repost reconciliation enqueue failed: ' . $e->getMessage());
-    }
-    $stale = gmdate('c', time() - 600);
-    $staleJobs = $db->prepare("SELECT owner_user_id, actor_ref, attempts FROM bsky_actor_refresh_queue WHERE status = 'processing' AND locked_at < ?");
-    $staleJobs->execute([$stale]);
-    foreach ($staleJobs->fetchAll() ?: [] as $staleJob) {
-        $owner = (int) $staleJob['owner_user_id'];
-        $actorRef = (string) $staleJob['actor_ref'];
-        $attempt = (int) $staleJob['attempts'] + 1;
-        $dead = $attempt >= 8;
-        $delay = min(3600, 30 * (2 ** min(7, max(0, $attempt - 1))));
-        $db->prepare("UPDATE bsky_actor_refresh_queue SET status = ?, attempts = ?, next_attempt_at = ?, locked_at = NULL, last_error = 'Worker lease expired' WHERE owner_user_id = ? AND actor_ref = ? AND status = 'processing'")
-            ->execute([$dead ? 'failed' : 'pending', $attempt, gmdate('c', time() + $delay), $owner, $actorRef]);
-    }
-    $st = $db->prepare("SELECT owner_user_id, actor_ref FROM bsky_actor_refresh_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY CASE WHEN actor_ref LIKE '!_!_vaak!_sync!_!_:%' ESCAPE '!' THEN 0 ELSE 1 END, queued_at LIMIT ?");
-    $st->bindValue(1, $now);
-    $st->bindValue(2, $limit, PDO::PARAM_INT);
-    $st->execute();
-    // Hard wall clock so one stuck Bluesky sync cannot burn a CPU core for
-    // 15+ minutes and starve interactive VAAK PHP-FPM workers.
-    $refreshDeadline = microtime(true) + 45.0;
-    $stats['cpu_ms']['setup'] = (int) round($cpuNow() - $cpuMark);
-    foreach ($st->fetchAll() ?: [] as $job) {
-        if (microtime(true) >= $refreshDeadline) {
-            $stats['busy'] = 1;
-            break;
-        }
-        $owner = (int) ($job['owner_user_id'] ?? 0);
-        $actorRef = (string) ($job['actor_ref'] ?? '');
-        $claim = $db->prepare("UPDATE bsky_actor_refresh_queue SET status = 'processing', locked_at = ? WHERE owner_user_id = ? AND actor_ref = ? AND status = 'pending'");
-        $claim->execute([gmdate('c'), $owner, $actorRef]);
-        if ($claim->rowCount() !== 1) continue;
-        $stats['claimed']++;
-        $jobKind = str_starts_with($actorRef, '__vaak_')
-            ? preg_replace('/[^a-z_:]/', '', implode(':', array_slice(explode(':', $actorRef), 0, 2))) ?: 'vaak'
-            : 'actor';
-        $jobCpu = $cpuNow();
-        try {
-            if (str_starts_with($actorRef, '__vaak_profile_counts__:')) {
-                $handle = substr($actorRef, strlen('__vaak_profile_counts__:'));
-                $result = function_exists('ap_bsky_public_profile_counts')
-                    ? ap_bsky_public_profile_counts($handle, 120, true)
-                    : ['ok' => false, 'error' => 'Counts helper missing'];
-                if (empty($result['ok'])) {
-                    throw new RuntimeException((string) ($result['error'] ?? 'Bluesky profile counts refresh failed'));
-                }
-                $db->prepare("UPDATE bsky_actor_refresh_queue SET status = 'succeeded', attempts = 0, locked_at = NULL, last_error = NULL WHERE owner_user_id = ? AND actor_ref = ?")->execute([$owner, $actorRef]);
-                $stats['succeeded']++;
-                continue;
-            }
-            if (str_starts_with($actorRef, '__vaak_own_posts__:')) {
-                $parsed = ap_bsky_own_posts_backfill_parse($actorRef);
-                $did = $parsed['did'];
-                $cursor = $parsed['cursor'];
-                if ($did === '') {
-                    throw new RuntimeException('Invalid Bluesky author for post backfill');
-                }
-                // Keep migration work deliberately incremental: one small page
-                // per queue lease, with a short pause before the continuation.
-                $result = ap_bsky_get_author_feed($owner, 25, $cursor);
-                if (empty($result['ok'])) {
-                    throw new RuntimeException((string) ($result['error'] ?? 'Bluesky author feed backfill failed'));
-                }
-                $feed = is_array($result['feed'] ?? null) ? $result['feed'] : [];
-                // getAuthorFeed indexes the durable cache; this import creates
-                // local Your Posts entries only for posts owned by this user.
-                ap_bsky_import_own_feed_as_local($owner, $feed);
-                $nextCursor = trim((string) ($result['cursor'] ?? ''));
-                if ($nextCursor !== '') {
-                    ap_bsky_own_posts_backfill_enqueue($owner, $did, $nextCursor, 10);
-                }
-                $db->prepare("UPDATE bsky_actor_refresh_queue SET status = 'succeeded', attempts = 0, locked_at = NULL, last_error = NULL WHERE owner_user_id = ? AND actor_ref = ?")
-                    ->execute([$owner, $actorRef]);
-                $stats['succeeded']++;
-                continue;
-            }
-            if (str_starts_with($actorRef, '__vaak_sync__:')) {
-                $kind = substr($actorRef, strlen('__vaak_sync__:'));
-                $result = ['ok' => false, 'error' => 'Unknown collection sync'];
-                if ($kind === 'lists') {
-                    require_once __DIR__ . '/ap-lists.php';
-                    $result = function_exists('ap_lists_sync_bsky')
-                        ? ap_lists_sync_bsky($owner, true)
-                        : ['ok' => false, 'error' => 'List sync unavailable'];
-                } elseif ($kind === 'starter_packs') {
-                    $result = ap_bsky_starter_packs_refresh_worker($owner);
-                } elseif ($kind === 'favourites' && function_exists('ap_bsky_get_favourites')) {
-                    $result = ap_bsky_get_favourites($owner, 200, true);
-                } elseif ($kind === 'favourites') {
-                    $result = ['ok' => false, 'error' => 'Favourites sync unavailable'];
-                } elseif ($kind === 'bookmarks' && function_exists('ap_bsky_get_bookmarks')) {
-                    $result = ap_bsky_get_bookmarks($owner, 200, true);
-                } elseif ($kind === 'bookmarks') {
-                    $result = ['ok' => true, 'skipped' => true];
-                } elseif ($kind === 'timeline') {
-                    // Refresh only the durable head. Page requests consume the
-                    // previous head and never wait on this network call.
-                    $result = ap_bsky_get_timeline($owner, 40, null);
-                    if (!empty($result['ok']) && is_array($result['feed'] ?? null)) {
-                        $feed = ap_bsky_filter_hidden_authors($owner, $result['feed']);
-                        ap_bsky_index_feed_items($feed, $owner, 15);
-                        ap_bsky_tl_cache_put(
-                            ap_bsky_tl_cache_key($owner, 'following', null, false),
-                            $feed,
-                            isset($result['cursor']) && is_string($result['cursor']) ? $result['cursor'] : null,
-                            (string) ($result['source'] ?? 'home')
-                        );
-                        if (function_exists('ap_bsky_reconcile_deleted_crossposts')) {
-                            ap_bsky_reconcile_deleted_crossposts($owner, 12);
-                        }
-                        if ($feed !== [] && function_exists('ap_bsky_reconcile_timeline_cache_deletes')) {
-                            ap_bsky_reconcile_timeline_cache_deletes($owner, $feed);
-                        }
-                    }
-                } elseif ($kind === 'follows') {
-                    $result = function_exists('ap_bsky_follow_sync_worker')
-                        ? ap_bsky_follow_sync_worker($owner)
-                        : ['ok' => true, 'skipped' => true];
-                } elseif ($kind === 'reposts') {
-                    $result = ap_bsky_reconcile_own_reposts($owner);
-                }
-                if (empty($result['ok'])) {
-                    throw new RuntimeException((string) ($result['error'] ?? ($kind . ' synchronization failed')));
-                }
-                $db->prepare("UPDATE bsky_actor_refresh_queue SET status = 'succeeded', attempts = 0, locked_at = NULL, last_error = NULL WHERE owner_user_id = ? AND actor_ref = ?")->execute([$owner, $actorRef]);
-                $stats['succeeded']++;
-                continue;
-            }
-            $result = ap_bsky_get_profile($owner, $actorRef);
-            if (empty($result['ok']) || !is_array($result['profile'] ?? null)) {
-                throw new RuntimeException((string) ($result['error'] ?? 'Profile fetch failed'));
-            }
-            ap_bsky_actor_profile_cache_upsert($actorRef, $owner, $result['profile']);
-            // Refresh recent posts + tombstone deletes in that window.
-            $feedActor = trim((string) ($result['profile']['did'] ?? $actorRef));
-            if ($feedActor === '') {
-                $feedActor = $actorRef;
-            }
-            // Bank the profile half so the log tells profile and feed CPU apart.
-            $stats['cpu_ms']['actor'] = (int) (($stats['cpu_ms']['actor'] ?? 0) + round($cpuNow() - $jobCpu));
-            $jobCpu = $cpuNow();
-            $jobKind = 'actor_feed';
-            $feedRes = ap_bsky_get_author_feed($owner, 40, null, $feedActor);
-            if (empty($feedRes['ok'])) {
-                // Profile succeeded; feed refresh is best-effort (private/blocked authors).
-                error_log('[ap-bsky] author feed refresh soft-fail owner=' . $owner . ' actor=' . $feedActor . ' err=' . (string) ($feedRes['error'] ?? 'fail'));
-            }
-            $db->prepare("UPDATE bsky_actor_refresh_queue SET status = 'succeeded', attempts = 0, locked_at = NULL, last_error = NULL WHERE owner_user_id = ? AND actor_ref = ?")->execute([$owner, $actorRef]);
-            $stats['succeeded']++;
-        } catch (Throwable $e) {
-            $cur = $db->prepare('SELECT attempts FROM bsky_actor_refresh_queue WHERE owner_user_id = ? AND actor_ref = ?');
-            $cur->execute([$owner, $actorRef]);
-            $attempt = (int) $cur->fetchColumn() + 1;
-            $failed = $attempt >= 8;
-            $delay = min(3600, 30 * (2 ** min(7, max(0, $attempt - 1))));
-            $db->prepare('UPDATE bsky_actor_refresh_queue SET status = ?, attempts = ?, next_attempt_at = ?, locked_at = NULL, last_error = ? WHERE owner_user_id = ? AND actor_ref = ?')
-                ->execute([$failed ? 'failed' : 'pending', $attempt, gmdate('c', time() + $delay), substr($e->getMessage(), 0, 300), $owner, $actorRef]);
-            $stats[$failed ? 'failed' : 'retried']++;
-        } finally {
-            $stats['cpu_ms'][$jobKind] = (int) (($stats['cpu_ms'][$jobKind] ?? 0) + round($cpuNow() - $jobCpu));
-        }
-    }
-    return $stats;
 }
 
 /**
@@ -18014,13 +17466,13 @@ function ap_bsky_notification_subjects_warm(int $ownerUserId, array $notifs): in
     $fetched = 0;
     foreach (array_slice(array_chunk($missing, 25), 0, 2) as $chunk) {
         $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', [
-            'uris' => implode(',', $chunk),
+            'uris' => $chunk,
         ], null, null, 8);
         if (empty($got['ok']) || !is_array($got['json']['posts'] ?? null)) {
             continue;
         }
         foreach ($got['json']['posts'] as $post) {
-            if (!is_array($post) || trim((string) ($post['uri'] ?? '')) === '') {
+            if (!is_array($post) || !in_array($post['uri'] ?? null, $chunk, true)) {
                 continue;
             }
             try {
@@ -18038,201 +17490,6 @@ function ap_bsky_notification_subjects_warm(int $ownerUserId, array $notifs): in
         }
     }
     return $fetched;
-}
-
-/**
- * Repair Bluesky like / repost notifications stored before subjects were
- * warmed at ingest. The poller only re-reads the newest page, so an older row
- * whose subject never reached bsky_posts keeps painting "Bluesky post" (or
- * nothing). Opt-in only: api/bin/bsky-notif-subject-backfill.php.
- *
- * @return array{rows:int,subjects:int,cached_before:int,fetched:int,text_updated:int,still_missing:list<int>,dry_run:bool}
- */
-function ap_bsky_notification_subjects_backfill(int $ownerUserId, int $days, int $limit, bool $dryRun): array
-{
-    $out = ['rows' => 0, 'subjects' => 0, 'cached_before' => 0, 'fetched' => 0,
-        'text_updated' => 0, 'non_post' => 0, 'still_missing' => [], 'dry_run' => $dryRun];
-    if ($ownerUserId < 1) {
-        return $out;
-    }
-    ap_bsky_posts_migrate();
-    $st = ap_db()->prepare(
-        "SELECT id, object_id, activity_id, activity_type, content FROM mentions
-         WHERE owner_user_id = ? AND deleted_at IS NULL AND created_at >= ?
-           AND activity_type IN ('Like', 'Announce') AND object_id LIKE 'https://bsky.app/profile/%'
-         ORDER BY id DESC LIMIT ?"
-    );
-    $st->bindValue(1, $ownerUserId, PDO::PARAM_INT);
-    $st->bindValue(2, gmdate('Y-m-d\TH:i:s', time() - max(1, $days) * 86400));
-    $st->bindValue(3, max(1, $limit), PDO::PARAM_INT);
-    $st->execute();
-    $rows = [];
-    $want = [];
-    foreach ($st->fetchAll() ?: [] as $row) {
-        $url = preg_replace('~#(like|reblog)-[a-z0-9]+$~i', '', (string) ($row['object_id'] ?? ''));
-        $at = ap_bsky_at_uri_from_any_url((string) $url);
-        if (!is_string($at) || !str_starts_with($at, 'at://')) {
-            // A like / repost of a custom feed (or list, starter pack) was
-            // stored with a bare profile link before ingest knew those.
-            if (ap_bsky_notification_non_post_backfill_row($ownerUserId, $row, $dryRun)) {
-                $out['non_post']++;
-            } else {
-                $out['still_missing'][] = (int) $row['id'];
-            }
-            continue;
-        }
-        $rows[] = ['id' => (int) $row['id'], 'at' => $at, 'content' => (string) ($row['content'] ?? '')];
-        $want[$at] = (string) ($row['activity_type'] ?? '') === 'Announce' ? 'repost' : 'like';
-    }
-    $out['rows'] = count($rows) + count($out['still_missing']) + $out['non_post'];
-    $out['subjects'] = count($want);
-    if ($want === []) {
-        if ($out['non_post'] > 0 && !$dryRun) {
-            ap_notification_projection_invalidate_owner($ownerUserId);
-        }
-        return $out;
-    }
-    $uris = array_keys($want);
-    $ph = implode(',', array_fill(0, count($uris), '?'));
-    $cached = ap_db()->prepare("SELECT bsky_uri FROM bsky_posts WHERE bsky_uri IN ($ph)");
-    $cached->execute($uris);
-    $out['cached_before'] = count($cached->fetchAll(PDO::FETCH_COLUMN) ?: []);
-    if ($dryRun) {
-        return $out;
-    }
-    // The warm helper fetches at most 50 subjects per call; feed it in pages.
-    foreach (array_chunk($uris, 50) as $chunk) {
-        $notifs = [];
-        foreach ($chunk as $at) {
-            $notifs[] = ['reason' => $want[$at], 'reasonSubject' => $at];
-        }
-        $out['fetched'] += ap_bsky_notification_subjects_warm($ownerUserId, $notifs);
-    }
-    $upd = ap_db()->prepare('UPDATE mentions SET content = ? WHERE id = ? AND owner_user_id = ?');
-    foreach ($rows as $row) {
-        $preview = ap_bsky_subject_post_preview_text($row['at'], $ownerUserId);
-        if ($preview === '') {
-            $out['still_missing'][] = $row['id'];
-            continue;
-        }
-        if (in_array($row['content'], ['liked your Bluesky post', 'boosted your Bluesky post', ''], true)) {
-            $upd->execute([$preview, $row['id'], $ownerUserId]);
-            $out['text_updated']++;
-        }
-    }
-    // Cached notification pages still hold the empty paint.
-    ap_notification_projection_invalidate_owner($ownerUserId);
-    sort($out['still_missing']);
-    return $out;
-}
-
-/**
- * One stored like / repost row whose object_id is a bare profile link: read
- * the like / repost record from the liker's PDS to learn its subject. When
- * that subject is a feed, list, starter pack or labeler, point the row at
- * its bsky.app page and give it a label body. False for anything else.
- *
- * @param array<string,mixed> $row id, object_id, activity_id, content
- */
-function ap_bsky_notification_non_post_backfill_row(int $ownerUserId, array $row, bool $dryRun): bool
-{
-    $objectId = (string) ($row['object_id'] ?? '');
-    if (!preg_match('~^https://bsky\.app/profile/[^/#?]+(#(?:like|reblog)-[a-z0-9]+)?$~i', $objectId, $om)) {
-        return false;
-    }
-    $activity = trim((string) ($row['activity_id'] ?? ''));
-    if (!preg_match('~^at://did:[^/]+/app\.bsky\.feed\.(like|repost)/[^/\s]+$~', $activity)) {
-        return false;
-    }
-    $rec = ap_bsky_get_record_direct($activity);
-    $subject = trim((string) ($rec['value']['subject']['uri'] ?? ''));
-    $label = $subject !== '' ? ap_bsky_notification_non_post_subject_label($subject) : '';
-    if (empty($rec['ok']) || $label === '') {
-        return false;
-    }
-    if ($dryRun) {
-        return true;
-    }
-    $newObject = ap_bsky_https_url_from_at_uri($subject, null) . ($om[1] ?? '');
-    $content = (string) ($row['content'] ?? '');
-    $newContent = in_array($content, ['liked your Bluesky post', 'boosted your Bluesky post', ''], true) ? $label : $content;
-    ap_db()->prepare('UPDATE mentions SET object_id = ?, content = ? WHERE id = ? AND owner_user_id = ?')
-        ->execute([$newObject, $newContent, (int) $row['id'], $ownerUserId]);
-    return true;
-}
-
-/**
- * Repair Bluesky reply / mention notifications stored before ingest kept the
- * post they quote. Re-reads those posts from the public AppView, appends the
- * "↪ QT <url>" line and caches the quoted post so the card paints it.
- * Opt-in only: api/bin/bsky-notif-quote-backfill.php.
- *
- * @return array{rows:int,fetched:int,quoting:int,updated:int,dry_run:bool,ids:list<int>}
- */
-function ap_bsky_notification_quotes_backfill(int $ownerUserId, int $days, int $limit, bool $dryRun): array
-{
-    $out = ['rows' => 0, 'fetched' => 0, 'quoting' => 0, 'updated' => 0, 'dry_run' => $dryRun, 'ids' => []];
-    if ($ownerUserId < 1) {
-        return $out;
-    }
-    $st = ap_db()->prepare(
-        "SELECT id, activity_id, content FROM mentions
-         WHERE owner_user_id = ? AND deleted_at IS NULL AND created_at >= ?
-           AND activity_type = 'Create' AND activity_id LIKE 'at://%/app.bsky.feed.post/%'
-           AND content NOT LIKE '%↪ QT%'
-         ORDER BY id DESC LIMIT ?"
-    );
-    $st->bindValue(1, $ownerUserId, PDO::PARAM_INT);
-    $st->bindValue(2, gmdate('Y-m-d\TH:i:s', time() - max(1, $days) * 86400));
-    $st->bindValue(3, max(1, $limit), PDO::PARAM_INT);
-    $st->execute();
-    $rows = [];
-    foreach ($st->fetchAll() ?: [] as $row) {
-        $at = trim((string) ($row['activity_id'] ?? ''));
-        if (preg_match('~^at://did:[^/\s]+/app\.bsky\.feed\.post/[A-Za-z0-9._:\~-]+$~D', $at)) {
-            $rows[$at][] = ['id' => (int) $row['id'], 'content' => (string) ($row['content'] ?? '')];
-        }
-    }
-    $out['rows'] = array_sum(array_map('count', $rows));
-    $notifs = [];
-    $upd = ap_db()->prepare('UPDATE mentions SET content = ? WHERE id = ? AND owner_user_id = ?');
-    foreach (array_chunk(array_keys($rows), 25) as $chunk) {
-        $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET', ['uris' => implode(',', $chunk)], null, null, 8);
-        if (empty($got['ok']) || !is_array($got['json']['posts'] ?? null)) {
-            continue;
-        }
-        foreach ($got['json']['posts'] as $post) {
-            $uri = is_array($post) ? (string) ($post['uri'] ?? '') : '';
-            if (!isset($rows[$uri]) || !is_array($post['record'] ?? null)) {
-                continue;
-            }
-            $out['fetched']++;
-            $quoted = ap_bsky_record_quoted_post_uri($post['record']);
-            if ($quoted === null) {
-                continue;
-            }
-            $out['quoting']++;
-            $notifs[] = ['reason' => 'reply', 'record' => $post['record']];
-            $line = '↪ QT ' . ap_bsky_https_url_from_at_uri($quoted, null);
-            foreach ($rows[$uri] as $row) {
-                $out['ids'][] = $row['id'];
-                if ($dryRun) {
-                    continue;
-                }
-                $text = trim($row['content']);
-                $upd->execute([$text !== '' ? ($text . "\n\n" . $line) : $line, $row['id'], $ownerUserId]);
-                $out['updated']++;
-            }
-        }
-    }
-    if (!$dryRun && $notifs !== []) {
-        foreach (array_chunk($notifs, 50) as $chunk) {
-            ap_bsky_notification_subjects_warm($ownerUserId, $chunk);
-        }
-        ap_notification_projection_invalidate_owner($ownerUserId);
-    }
-    sort($out['ids']);
-    return $out;
 }
 
 /**
@@ -18817,50 +18074,5 @@ function ap_bsky_home_filter_items(array $items, int $ownerUserId): array
     $session=ap_db()->prepare('SELECT did FROM bsky_sessions WHERE owner_user_id=? LIMIT 1');$session->execute([$ownerUserId]);$own=(string)($session->fetchColumn()?:'');
     $flags=ap_bsky_home_mirror_segment_flags($uris);$out=[];
     foreach($items as $i=>$item){$uri=$keys[$i]??'';if($uri!==''&&(($own!==''&&str_starts_with($uri,'at://'.$own.'/'))||!empty($flags[$uri]['mirror'])||!empty($flags[$uri]['canonical_note_id'])))continue;$out[]=$item;}
-    return $out;
-}
-
-/**
- * Give Jetstream rows stored before blob-built embeds their media URLs.
- * Those rows have no embed_json, so Home painted the text alone (or a
- * "Bluesky post" link card when the post was media only). Opt-in only:
- * api/bin/bsky-jetstream-media-backfill.php.
- *
- * @return array{scanned:int,repaired:int,no_media:int,dry_run:bool,sample:list<string>}
- */
-function ap_bsky_jetstream_media_backfill(int $days, int $limit, bool $dryRun): array
-{
-    $out = ['scanned' => 0, 'repaired' => 0, 'no_media' => 0, 'dry_run' => $dryRun, 'sample' => []];
-    ap_bsky_posts_migrate();
-    $st = ap_db()->prepare(
-        "SELECT bsky_uri, author_did, raw_json FROM bsky_posts
-         WHERE embed_json IS NULL AND indexed_at >= ? AND raw_json LIKE '%\"embed\":{%'
-         ORDER BY indexed_at DESC LIMIT ?"
-    );
-    $st->bindValue(1, gmdate('Y-m-d\TH:i:s', time() - max(1, $days) * 86400));
-    $st->bindValue(2, max(1, $limit), PDO::PARAM_INT);
-    $st->execute();
-    $upd = ap_db()->prepare('UPDATE bsky_posts SET embed_json = ?, raw_json = ? WHERE bsky_uri = ? AND embed_json IS NULL');
-    foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-        $out['scanned']++;
-        $raw = json_decode((string) ($row['raw_json'] ?? ''), true);
-        $synth = is_array($raw)
-            ? ap_bsky_record_embed_synth_compact($raw['record']['embed'] ?? null, (string) ($row['author_did'] ?? ''))
-            : null;
-        if ($synth === null) {
-            $out['no_media']++;
-            continue;
-        }
-        $out['repaired']++;
-        if (count($out['sample']) < 10) {
-            $out['sample'][] = (string) $row['bsky_uri'];
-        }
-        if ($dryRun) {
-            continue;
-        }
-        $raw['embed'] = $synth;
-        $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
-        $upd->execute([json_encode($synth, $flags), json_encode($raw, $flags), (string) $row['bsky_uri']]);
-    }
     return $out;
 }

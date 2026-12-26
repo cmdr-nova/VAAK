@@ -162,6 +162,7 @@ $GLOBALS['users'] = $users;
 $GLOBALS['logs'] = [];
 $GLOBALS['bsky_mirrors'] = [];
 
+reference_load(__DIR__ . '/bsky-thread-local-notify-backfill.php', ['ap_bsky_thread_local_notify_backfill']);
 reference_load($api . '/ap-masto-entities.php', [
     'ap_masto_content_with_mentions',
     'ap_masto_repair_at_hash_tags',
@@ -181,7 +182,6 @@ reference_load($api . '/ap-inbox.php', [
     'ap_publish_local_actor_from_note',
     'ap_publish_local_reply_recipient_actors',
     'ap_publish_notify_local_reply_participants',
-    'ap_bsky_thread_local_notify_backfill',
     'ap_publish_status_text',
 ]);
 

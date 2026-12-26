@@ -1,0 +1,83 @@
+{
+    "export": {
+        "players": [
+            {
+                "avatar_uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "avatar_name": "  Ada\n <i>Gridborn</i> ",
+                "parent_uuid": "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+                "strain": "Grid Tide",
+                "generation": 99,
+                "imprinted_at": "2026-10-18T10:00:00Z"
+            },
+            {
+                "avatar_uuid": "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+                "avatar_name": "Bex Root",
+                "parent_uuid": "bad",
+                "strain": "Grid Tide",
+                "generation": 0,
+                "imprinted_at": "2026-10-18 12:00:00",
+                "world": " SL "
+            },
+            {
+                "avatar_uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "avatar_name": "Duplicate"
+            },
+            {
+                "avatar_uuid": "bad"
+            },
+            "junk",
+            {
+                "avatar_uuid": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "parent_uuid": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "avatar_name": "♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥ @grid.test",
+                "strain": "βββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββ",
+                "imprinted_at": "2026-10-18T12:00:00.101+02:00",
+                "generation": "4"
+            },
+            {
+                "avatar_uuid": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+                "avatar_name": "X\u0001\t Y",
+                "world": "both",
+                "strain": " <b>Bit</b>\n  Test "
+            }
+        ]
+    },
+    "expected": [
+        {
+            "avatar_uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "avatar_name": "Ada Gridborn",
+            "parent_uuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "strain": "Grid Tide",
+            "generation": 10,
+            "imprinted_at": "2026-10-18T10:00:00Z",
+            "world": "opensim"
+        },
+        {
+            "avatar_uuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "avatar_name": "Bex Root",
+            "parent_uuid": null,
+            "strain": "Grid Tide",
+            "generation": 1,
+            "imprinted_at": null,
+            "world": "sl"
+        },
+        {
+            "avatar_uuid": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+            "avatar_name": "♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥",
+            "parent_uuid": null,
+            "strain": "ββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββ",
+            "generation": 4,
+            "imprinted_at": "2026-10-18T12:00:00.101+02:00",
+            "world": "hypergrid"
+        },
+        {
+            "avatar_uuid": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+            "avatar_name": "X Y",
+            "parent_uuid": null,
+            "strain": "Bit  Test",
+            "generation": 1,
+            "imprinted_at": null,
+            "world": "both"
+        }
+    ]
+}

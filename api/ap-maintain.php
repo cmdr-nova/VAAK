@@ -7,6 +7,8 @@
  *                                        # expired oauth rows, tmp caches, stale remote
  *                                        # emoji/actors/link-previews; ANALYZE
  *   php ap-maintain.php --dry-run
+ *   php ap-maintain.php --search-gaps-only --dry-run  # preview one historical window
+ *   php ap-maintain.php --search-gaps-only            # repair one window
  *   php ap-maintain.php --events-days=30
  *   php ap-maintain.php --vacuum         # also VACUUM (weekly; locks DB briefly)
  *   php ap-maintain.php --vacuum-only    # VACUUM + ANALYZE only
@@ -31,6 +33,8 @@ require_once __DIR__ . '/ap-db.php';
 if (defined('AP_MAINTAIN_LIB_ONLY')) {
     return;
 }
+
+require_once __DIR__ . '/ap-maintain-cache.php';
 
 $dryRun = false;
 $vacuum = false;
@@ -270,7 +274,26 @@ function ap_maintain_archive_expired(PDO $db, string $table, string $timeColumn,
     return $count;
 }
 
+function ap_maintain_search_gaps(PDO $db, bool $dryRun, callable $log): bool
+{
+    $result = ap_search_fts_gaps($db, $dryRun);
+    if ($result === null) {
+        $log('search gaps skipped (disabled or unavailable)');
+        return false;
+    }
+    $log(sprintf('search gaps scanned=%d missing=%d repaired=%d complete=%d',
+        $result['scanned'], $result['missing'], $result['repaired'], $result['complete']));
+    return true;
+}
+
 try {
+    if (in_array('--search-gaps-only', $argv, true)) {
+        // Avoid the general application schema bootstrap in standalone previews.
+        $dsn = ap_db_postgres_dsn() ?? throw new RuntimeException('Search repair needs PostgreSQL');
+        $db = ap_db_postgres_connect($dsn, getenv('AP_DB_USER') ?: null, getenv('AP_DB_PASSWORD') ?: null, false);
+        $db->exec("SET statement_timeout='3s'; SET default_transaction_read_only=on");
+        exit(ap_maintain_search_gaps($db, $dryRun, $log) ? 0 : 1);
+    }
     $db = ap_db();
     $isPostgres = ap_db_driver() === 'pgsql';
 
@@ -288,10 +311,8 @@ try {
                 $bskyLib = __DIR__ . '/ap-bsky.php';
                 if (is_file($bskyLib)) {
                     require_once $bskyLib;
-                    if (function_exists('ap_bsky_followed_handle_map_warm')) {
-                        ap_bsky_followed_handle_map_warm($warmOwner);
-                        $stats['relationship_sets_warmed']++;
-                    }
+                    ap_bsky_followed_handle_map_warm($warmOwner);
+                    $stats['relationship_sets_warmed']++;
                 }
             } catch (Throwable $e) {
                 error_log('[ap-maintain] relationship set warm: ' . $e->getMessage());
@@ -524,8 +545,6 @@ try {
         try {
             if (is_file(__DIR__ . '/ap-bsky.php')) {
                 require_once __DIR__ . '/ap-bsky.php';
-            }
-            if (function_exists('ap_bsky_posts_prune')) {
                 $bskyPrune = ap_bsky_posts_prune($eventsCutoff, $dryRun);
                 $stats['bsky_posts_deleted'] = (int) ($bskyPrune['posts'] ?? 0);
                 $stats['bsky_post_links_deleted'] = (int) ($bskyPrune['links'] ?? 0);
@@ -550,14 +569,21 @@ try {
 
         if (!$dryRun) {
             try {
-                if (!function_exists('ap_search_fts_forget_missing')) {
-                    require_once __DIR__ . '/ap-search-fts.php';
-                }
-                $dropped = function_exists('ap_search_fts_forget_missing') ? ap_search_fts_forget_missing() : 0;
-                $caught = function_exists('ap_search_fts_catch_up_events') ? ap_search_fts_catch_up_events(1500, 40) : 0;
+                require_once __DIR__ . '/ap-search-fts.php';
+                $dropped = ap_search_fts_forget_missing();
+                $caught = ap_search_fts_catch_up_events(1500, 40);
                 $log('search index dropped_missing=' . $dropped . ' indexed_events=' . $caught);
             } catch (Throwable $e) {
                 $log('search index maintain error: ' . $e->getMessage());
+            }
+        }
+
+        if ($isPostgres && getenv('VAAK_RUST_SEARCH_GAPS') !== '0') {
+            try {
+                ap_maintain_search_gaps($db, $dryRun, $log);
+            } catch (Throwable $e) {
+                $stats['errors']++;
+                $log('search gap pass failed: ' . get_class($e));
             }
         }
 

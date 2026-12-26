@@ -367,60 +367,6 @@ function ap_redis_generation_token(string $raw): string
     return preg_match('/^\d+$/', $raw) ? $raw : 'x';
 }
 
-/**
- * True at most once per pattern per minute, and at most once globally per 5s.
- * A hot loop cannot put SCAN back on the CPU the way 2026-11-18 did.
- */
-function ap_redis_pattern_scan_allowed(string $pattern, ?float $now = null): bool
-{
-    static $last = [];
-    static $global = 0.0;
-    if ($pattern === '') {
-        return false;
-    }
-    $now = $now ?? microtime(true);
-    if (($now - $global) < 5.0) {
-        return false;
-    }
-    $prev = $last[$pattern] ?? 0.0;
-    if (($now - $prev) < 60.0) {
-        return false;
-    }
-    $last[$pattern] = $now;
-    $global = $now;
-    return true;
-}
-
-/**
- * SCAN fallback for a pattern that is not a per-user generation or an exact
- * key. Hot invalidation does not call this. It is rate-limited so a stray
- * caller cannot sweep the keyspace on every notification.
- */
-function ap_redis_delete_pattern(string $pattern): void
-{
-    $redis = ap_redis_client('cache');
-    if (!$redis || $pattern === '') {
-        return;
-    }
-    if (!ap_redis_pattern_scan_allowed($pattern)) {
-        error_log('[ap-redis] pattern delete skipped (rate limit): ' . $pattern);
-        return;
-    }
-    try {
-        $iterator = null;
-        while (($keys = $redis->scan($iterator, $pattern, 100)) !== false) {
-            if ($keys !== []) {
-                $redis->del($keys);
-            }
-            if ($iterator === 0) {
-                break;
-            }
-        }
-    } catch (Throwable $e) {
-        ap_redis_fail('cache', $e, 'pattern delete');
-    }
-}
-
 function ap_redis_set_add(string $setKey, string $member, int $ttlSeconds): void
 {
     $redis = ap_redis_client('cache');

@@ -2,11 +2,12 @@
 declare(strict_types=1);
 /** Jetstream Bluesky posts keep their media: blob refs become CDN embeds. */
 require __DIR__ . '/migration-reference-functions.php';
+reference_load(__DIR__ . '/bsky-jetstream-media-backfill.php', ['ap_bsky_jetstream_media_backfill']);
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_blob_cid', 'ap_bsky_record_embed_view', 'ap_bsky_record_embed_synth_compact', 'ap_bsky_synth_quote_missing',
     'ap_bsky_post_embed_compact', 'ap_bsky_embed_video_view', 'ap_bsky_compact_label_list',
     'ap_bsky_compact_facets', 'ap_bsky_post_upsert_from_feed_item', 'ap_bsky_post_embed_media_thin',
-    'ap_bsky_jetstream_media_backfill', 'ap_bsky_cached_quote_view',
+    'ap_bsky_cached_quote_view',
     'ap_bsky_sensitive_label_vals', 'ap_bsky_post_label_vals', 'ap_bsky_post_is_sensitive', 'ap_bsky_post_labels_stale',
 ]);
 if (!defined('AP_BSKY_POST_TEXT_MAX')) define('AP_BSKY_POST_TEXT_MAX', 5000);

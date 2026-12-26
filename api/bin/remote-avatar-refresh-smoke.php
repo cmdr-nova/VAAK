@@ -81,10 +81,11 @@ function vaak_eval_functions(string $path, array $names): void
  * cached avatar/header") even though remote_actors already had icon_source_url.
  */
 $root = dirname(__DIR__);
+require_once $root . '/ap-media-warm-effects.php';
 define('AP_MEDIA_WARM_FORCE_KIND', 'avatar_header_force');
 vaak_eval_functions($root . '/ap-r2.php', [
     'ap_remote_media_known_source', 'ap_remote_media_ensure', 'ap_media_warm_enqueue_actor',
-    'ap_remote_media_warm_async', 'ap_media_warm_worker_run',
+    'ap_remote_media_warm_async',
 ]);
 $r2 = (string) file_get_contents($root . '/ap-r2.php');
 

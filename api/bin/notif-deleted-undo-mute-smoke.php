@@ -90,7 +90,6 @@ reference_load($api . '/ap-db.php', [
     'ap_notification_unread_invalidate_owners',
     'ap_mention_active_owner_ids',
     'ap_notification_missing_local_notes',
-    'ap_notification_event_deleted_objects',
     'ap_notification_status_texts_for_notes',
     'ap_muted_words_normalize_haystack',
     'ap_muted_words_match',
@@ -107,6 +106,9 @@ reference_load($api . '/ap-db.php', [
     'ap_mention_interaction_object_id',
     'ap_mention_soft_delete_interaction',
     'ap_mention_soft_delete_at_uri',
+]);
+reference_load(__DIR__ . '/notif-deleted-target-cleanup.php', [
+    'ap_notification_event_deleted_objects',
     'ap_notification_stale_mention_ids',
 ]);
 reference_load($api . '/ap-masto-entities.php', [
@@ -114,6 +116,7 @@ reference_load($api . '/ap-masto-entities.php', [
     'ap_masto_mention_target_object_id',
 ]);
 reference_load($api . '/ap-mastodon.php', [
+    'ap_masto_is_filters_path',
     'ap_masto_filter_contexts',
     'ap_masto_filter_keyword',
     'ap_masto_filter_v2',
@@ -226,6 +229,13 @@ $check($ids === ['a', 'b', 'c', 'd', 'e'], 'no phrases leaves every notification
 $db->exec("INSERT INTO mentions (id, owner_user_id, object_id, actor_id, activity_id, content, deleted_at) VALUES (11, 8, 'https://remote.test/notes/gone', 'https://remote.test/users/bob', 'act-del', 'gone', NULL)");
 $db->exec("INSERT INTO events (id, type, actor_id, object_id, target_actor, action_taken) VALUES (12, 'Delete', 'https://remote.test/users/bob', 'https://remote.test/notes/gone', NULL, 'log')");
 $db->exec("INSERT INTO mentions (id, owner_user_id, object_id, actor_id, activity_id, content, deleted_at) VALUES (13, 8, '{$note}#like-aaaaaaaaaaaa', 'https://remote.test/users/cam', 'act-like', '', NULL)");
+$db->exec("INSERT INTO events (id, type, object_id, action_taken) VALUES
+    (14, 'Tombstone', 'https://remote.test/notes/tomb/', 'log'),
+    (15, 'Announce', 'https://remote.test/notes/undo', 'deleted')");
+$deleted = ap_notification_event_deleted_objects([
+    'https://remote.test/notes/tomb', 'https://remote.test/notes/tomb/', 'https://remote.test/notes/undo',
+]);
+$check($deleted === ['https://remote.test/notes/tomb' => true], 'cleanup deduplicates Tombstones and ignores undone boosts');
 $stale = ap_notification_stale_mention_ids();
 $staleIds = [];
 foreach ($stale as $row) {
@@ -247,7 +257,7 @@ $entities = (string) file_get_contents($api . '/ap-masto-entities.php');
 $check(substr_count($entities, '$presentNotifications(') >= 5, 'list, cache, grouped source, and marker reads share the filter');
 $mastodon = (string) file_get_contents($api . '/ap-mastodon.php');
 $check(str_contains($mastodon, 'ap_masto_filter_v2'), 'apps receive v2 filters built from muted words');
-$check(str_contains($mastodon, "path === '/api/v2/filters'"), 'GET /api/v2/filters is the collection apps refresh');
+$check(ap_masto_is_filters_path('/api/v2/filters'), 'GET /api/v2/filters is the collection apps refresh');
 $check(str_contains($mastodon, 'ap_muted_words_list'), 'that collection is the owner muted-word list');
 $rust = (string) file_get_contents(dirname($api) . '/rust/vaak-worker/src/notif/mod.rs');
 $check(str_contains($rust, 'fn deleted_local_target_and_muted_words_match_php'), 'rust shares the notification mute cases');

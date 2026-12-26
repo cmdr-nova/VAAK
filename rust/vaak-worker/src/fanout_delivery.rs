@@ -16,6 +16,8 @@
 //! Hosts are worked in parallel, one row at a time per host, so a slow inbox
 //! holds up only its own host and the circuit sees failures in order.
 
+mod lease;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -872,11 +874,6 @@ fn report(state: &State, inbox: &str, kind: &str, status: u16, body: Option<&str
 struct Row {
     id: i64,
     inbox_url: String,
-    activity_json: String,
-    key_id: String,
-    priv_path: String,
-    attempts: i64,
-    last_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -889,14 +886,9 @@ struct Tally {
 
 /// One row, exactly as the PHP loop body.
 async fn process(state: &State, row: Row, tally: &Mutex<Tally>) -> Result<()> {
-    let now = iso(now_unix());
-    let claimed = state
-        .db
-        .execute("UPDATE ap_fanout_delivery_queue SET status='processing', claimed_at=$1, updated_at=$1 WHERE id=$2::bigint AND status='pending'", &[&now, &row.id])
-        .await?;
-    if claimed != 1 {
+    let Some(row) = lease::claim(&state.db, row.id, &row.inbox_url).await? else {
         return Ok(());
-    }
+    };
     bump(tally, |t| t.claimed += 1);
     let activity: Option<Value> = serde_json::from_str::<Value>(&row.activity_json).ok().filter(Value::is_object);
     let mut host = host_normalize(&row.inbox_url);
@@ -906,14 +898,9 @@ async fn process(state: &State, row: Row, tally: &Mutex<Tally>) -> Result<()> {
     let probe = row.last_error.as_deref().unwrap_or_default().starts_with("host-probe");
     let bluesky_activity = activity.as_ref().is_some_and(activity_is_bluesky);
     if bluesky_activity && !is_bluesky_host(&host) {
-        state
-            .db
-            .execute(
-                "UPDATE ap_fanout_delivery_queue SET status='failed', attempts=attempts+1, claimed_at=NULL, last_error=$1, updated_at=$2 WHERE id=$3::bigint",
-                &[&"Bluesky activity is not delivered", &iso(now_unix()), &row.id],
-            )
-            .await?;
-        bump(tally, |t| t.failed += 1);
+        if row.finish(&state.db, "failed", None, Some("Bluesky activity is not delivered")).await? {
+            bump(tally, |t| t.failed += 1);
+        }
         return Ok(());
     }
     let cache = state.host_cache().await;
@@ -932,21 +919,17 @@ async fn process(state: &State, row: Row, tally: &Mutex<Tally>) -> Result<()> {
             }
             None => ok = false,
         }
-        state.circuit_note(&host, ok || host_answered(&delivery_error));
-        if ok {
-            state.note_success(&host).await;
-        }
     }
     let mut outcome = worker_outcome(suspended, probe, circuit_open, ok, row.attempts);
     if plan.try_http && !ok && inbox_gone(&delivery_error) {
         outcome = Outcome { try_http: true, status: "failed", terminal: true, record_terminal: true };
     }
     if outcome.status == "succeeded" {
-        state
-            .db
-            .execute("UPDATE ap_fanout_delivery_queue SET status='succeeded', claimed_at=NULL, last_error=NULL, updated_at=$1 WHERE id=$2::bigint", &[&iso(now_unix()), &row.id])
-            .await?;
-        bump(tally, |t| t.succeeded += 1);
+        if row.finish(&state.db, "succeeded", None, None).await? {
+            state.circuit_note(&host, true);
+            state.note_success(&host).await;
+            bump(tally, |t| t.succeeded += 1);
+        }
         return Ok(());
     }
     let attempts = row.attempts + 1;
@@ -961,17 +944,16 @@ async fn process(state: &State, row: Row, tally: &Mutex<Tally>) -> Result<()> {
     } else {
         "Remote inbox delivery failed".to_string()
     };
+    let status = if outcome.terminal { "failed" } else { "pending" };
+    if !row.finish(&state.db, status, Some(iso(now + delay)), Some(&cut_bytes(&detail, 500))).await? {
+        return Ok(());
+    }
+    if plan.try_http {
+        state.circuit_note(&host, host_answered(&delivery_error));
+    }
     if outcome.terminal && outcome.record_terminal {
         state.note_terminal(&host, &detail).await;
     }
-    let status = if outcome.terminal { "failed" } else { "pending" };
-        state
-        .db
-        .execute(
-            "UPDATE ap_fanout_delivery_queue SET status=$1, attempts=$2::bigint, next_attempt_at=$3, claimed_at=NULL, last_error=$4, updated_at=$5 WHERE id=$6::bigint",
-            &[&status, &attempts, &iso(now + delay), &cut_bytes(&detail, 500), &iso(now), &row.id],
-        )
-        .await?;
     bump(tally, |t| if outcome.terminal { t.failed += 1 } else { t.retried += 1 });
     Ok(())
 }
@@ -990,14 +972,14 @@ async fn pass(state: &Arc<State>) -> Result<i64> {
     state
         .db
         .execute(
-            "UPDATE ap_fanout_delivery_queue SET status='pending', claimed_at=NULL, attempts=attempts+1, last_error='Worker lease expired', updated_at=$1 WHERE status='processing' AND claimed_at < $2",
+            "UPDATE ap_fanout_delivery_queue SET status='pending', claimed_at=NULL, attempts=attempts+1, last_error='Worker lease expired', updated_at=$1 WHERE status='processing' AND (claimed_at IS NULL OR claimed_at < $2)",
             &[&iso(now), &stale],
         )
         .await?;
     let rows = state
         .db
         .query(
-            "SELECT id, inbox_url, activity_json, key_id, priv_path, attempts, last_error FROM ap_fanout_delivery_queue
+            "SELECT id, inbox_url FROM ap_fanout_delivery_queue
              WHERE status='pending' AND next_attempt_at <= $1 ORDER BY priority, next_attempt_at, id LIMIT $2::bigint",
             &[&iso(now), &BATCH],
         )
@@ -1008,11 +990,6 @@ async fn pass(state: &Arc<State>) -> Result<i64> {
         let row = Row {
             id: int_col(&r, 0).unwrap_or(0),
             inbox_url: r.get(1),
-            activity_json: r.get(2),
-            key_id: r.get(3),
-            priv_path: r.get(4),
-            attempts: int_col(&r, 5).unwrap_or(0),
-            last_error: r.get(6),
         };
         let host = crate::inbox_accept::host_of(&row.inbox_url).unwrap_or_default();
         // Rows past the cap stay pending (they are claimed in process()) and

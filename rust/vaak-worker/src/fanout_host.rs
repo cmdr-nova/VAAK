@@ -35,48 +35,9 @@ fn env_int(name: &str, default: i64, min: i64, max: i64) -> i64 {
     }
 }
 
-pub fn live_rejection_status(error: &str) -> Option<u16> {
-    let bytes = error.as_bytes();
-    let mut i = 0;
-    while i + 8 <= bytes.len() {
-        if bytes[i..].starts_with(b"HTTP ") {
-            let rest = &error[i + 5..];
-            for code in [401u16, 403, 500] {
-                let text = code.to_string();
-                if let Some(tail) = rest.strip_prefix(&text) {
-                    let boundary = tail.chars().next().map(|c| !c.is_ascii_alphanumeric()).unwrap_or(true);
-                    if boundary {
-                        return Some(code);
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-pub fn counts_as_dead_failure(error: &str) -> bool {
-    if live_rejection_status(error).is_some() {
-        return false;
-    }
-    let lower = error.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    const SKIP: [&str; 9] = [
-        "circuit is open",
-        "suspended remote host",
-        "lease expired",
-        "signing key",
-        "activity signature",
-        "activity json",
-        "curl is required",
-        "invalid https inbox",
-        "bluesky activity",
-    ];
-    !SKIP.iter().any(|needle| lower.contains(needle))
-}
+// Keep the health projection and delivery consumer on one classification
+// rule, including HTTP 429 as evidence that the remote host is alive.
+use crate::fanout_delivery::{counts_as_dead_failure, live_rejection_status};
 
 pub fn suspended(
     last_success: Option<i64>,
@@ -216,7 +177,7 @@ mod tests {
         let now = 1_700_000_000;
         let old = now - 8 * 86_400;
         let mut row = state(0, None, None, None);
-        for error in ["HTTP 401 Unauthorized", "HTTP 403", "HTTP 500 boom", "Remote host circuit is open"] {
+        for error in ["HTTP 401 Unauthorized", "HTTP 403", "HTTP 429 Too Many Requests", "HTTP 500 boom", "Remote host circuit is open"] {
             row = after_terminal(row, error, old, 7, 20);
             assert_eq!(row.consecutive, 0, "{error}");
             assert!(!row.suspended);

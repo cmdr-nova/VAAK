@@ -161,3 +161,57 @@ if ($failed) {
     exit(1);
 }
 echo "timeline-older-explain ok\n";
+
+/**
+ * Production SQL for EXPLAIN. Placeholders are `?`.
+ *
+ * @return list<array{name:string,sql:string,params:list<int|string>}>
+ */
+function vaak_tl_older_explain_queries(string $actor, string $did, string $at, int $eventId): array
+{
+    $bound = ['op' => 'lt_id', 'at' => $at, 'id' => (string) $eventId];
+    $bskyBound = ['op' => 'lt_id', 'at' => $at, 'id' => 'at://did:plc:example/app.bsky.feed.post/older'];
+    $outboxBound = ['op' => 'lt_id', 'at' => $at, 'id' => 'https://mkultra.monster/users/alice/notes/1'];
+    return [
+        [
+            'name' => 'events_federated_create',
+            'sql' => vaak_tl_sql_events_where("type = 'Create' AND action_taken IN ('log', 'local_observe')", $bound['op']),
+            'params' => array_merge(vaak_tl_sql_older_params($bound, true), [40]),
+        ],
+        [
+            'name' => 'events_federated_quote',
+            'sql' => vaak_tl_sql_events_where("type = 'Quote' AND action_taken = 'log'", $bound['op']),
+            'params' => array_merge(vaak_tl_sql_older_params($bound, true), [40]),
+        ],
+        [
+            'name' => 'events_home_actor',
+            'sql' => vaak_tl_sql_events_lateral("type IN ('Create', 'Announce') AND action_taken IN ('log', 'local_observe')", 1, $bound['op']),
+            'params' => array_merge([$actor], vaak_tl_sql_older_params($bound, true), [40]),
+        ],
+        [
+            'name' => 'events_home_quote',
+            'sql' => vaak_tl_sql_events_lateral("type = 'Quote' AND action_taken = 'log'", 1, $bound['op']),
+            'params' => array_merge([$actor], vaak_tl_sql_older_params($bound, true), [40]),
+        ],
+        [
+            'name' => 'bsky_author',
+            'sql' => vaak_tl_sql_bsky_lateral(1, $bskyBound['op']),
+            'params' => array_merge([$did], vaak_tl_sql_older_params($bskyBound, false), [40]),
+        ],
+        [
+            'name' => 'outbox_published',
+            'sql' => vaak_tl_sql_outbox($outboxBound['op']),
+            'params' => array_merge(vaak_tl_sql_older_params($outboxBound, false), [40]),
+        ],
+        [
+            'name' => 'reblogs_owner',
+            'sql' => vaak_tl_sql_reblogs_owner($bound['op']),
+            'params' => array_merge([1], vaak_tl_sql_older_params($bound, true), [40]),
+        ],
+        [
+            'name' => 'reblogs_local_users',
+            'sql' => vaak_tl_sql_reblogs_local($bound['op']),
+            'params' => array_merge(vaak_tl_sql_older_params($bound, true), [40]),
+        ],
+    ];
+}

@@ -12,6 +12,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/ap-listenbrainz.php';
+require_once dirname(__DIR__) . '/ap-listenbrainz-poll.php';
 
 $failures = [];
 $checks = 0;

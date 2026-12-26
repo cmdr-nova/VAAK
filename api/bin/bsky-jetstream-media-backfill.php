@@ -58,3 +58,48 @@ fwrite(STDOUT, sprintf(
 foreach ($r['sample'] as $uri) {
     fwrite(STDOUT, "  {$uri}\n");
 }
+
+/**
+ * Give Jetstream rows stored before blob-built embeds their media URLs.
+ * Those rows have no embed_json, so Home painted the text alone (or a
+ * "Bluesky post" link card when the post was media only). Opt-in only:
+ * api/bin/bsky-jetstream-media-backfill.php.
+ *
+ * @return array{scanned:int,repaired:int,no_media:int,dry_run:bool,sample:list<string>}
+ */
+function ap_bsky_jetstream_media_backfill(int $days, int $limit, bool $dryRun): array
+{
+    $out = ['scanned' => 0, 'repaired' => 0, 'no_media' => 0, 'dry_run' => $dryRun, 'sample' => []];
+    ap_bsky_posts_migrate();
+    $st = ap_db()->prepare(
+        "SELECT bsky_uri, author_did, raw_json FROM bsky_posts
+         WHERE embed_json IS NULL AND indexed_at >= ? AND raw_json LIKE '%\"embed\":{%'
+         ORDER BY indexed_at DESC LIMIT ?"
+    );
+    $st->bindValue(1, gmdate('Y-m-d\TH:i:s', time() - max(1, $days) * 86400));
+    $st->bindValue(2, max(1, $limit), PDO::PARAM_INT);
+    $st->execute();
+    $upd = ap_db()->prepare('UPDATE bsky_posts SET embed_json = ?, raw_json = ? WHERE bsky_uri = ? AND embed_json IS NULL');
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+        $out['scanned']++;
+        $raw = json_decode((string) ($row['raw_json'] ?? ''), true);
+        $synth = is_array($raw)
+            ? ap_bsky_record_embed_synth_compact($raw['record']['embed'] ?? null, (string) ($row['author_did'] ?? ''))
+            : null;
+        if ($synth === null) {
+            $out['no_media']++;
+            continue;
+        }
+        $out['repaired']++;
+        if (count($out['sample']) < 10) {
+            $out['sample'][] = (string) $row['bsky_uri'];
+        }
+        if ($dryRun) {
+            continue;
+        }
+        $raw['embed'] = $synth;
+        $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+        $upd->execute([json_encode($synth, $flags), json_encode($raw, $flags), (string) $row['bsky_uri']]);
+    }
+    return $out;
+}

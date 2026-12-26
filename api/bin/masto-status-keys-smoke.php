@@ -7,7 +7,7 @@ require dirname(__DIR__, 2) . '/deploy/remote/migrate.php';
 stream_wrapper_unregister('http');
 stream_wrapper_unregister('https');
 reference_load(dirname(__DIR__).'/ap-mastodon.php', [
-    'ap_masto_api', 'ap_masto_input', 'ap_masto_account_refresh_route', 'ap_masto_is_filters_path',
+    'ap_masto_api', 'ap_masto_input', 'ap_masto_is_filters_path',
 ]);
 reference_load(dirname(__DIR__).'/ap-inbox.php', ['ap_dm_send', 'ap_dm_build_activity']);
 reference_load(dirname(__DIR__).'/ap-db.php', [

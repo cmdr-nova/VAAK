@@ -23,6 +23,10 @@ $paperclip = 'https://mkultra.monster/system/accounts/avatars/111/939/142/189/79
 $remotePaperclip = 'https://mastodon.social/system/accounts/avatars/111/939/142/189/797/780/original/3b513d04526c9dac.png';
 $relative = '/system/accounts/avatars/111/939/142/189/797/780/original/3b513d04526c9dac.png';
 
+reference_load(__DIR__ . '/repair-remote-avatar-urls.php', [
+    'ap_account_media_repair_decision',
+    'ap_account_media_cache_repair_decision',
+]);
 reference_load($api . '/ap-db.php', [
     'ap_profile_sanitize_https_url',
     'ap_vaak_own_media_host',
@@ -30,8 +34,6 @@ reference_load($api . '/ap-db.php', [
     'ap_account_media_is_broken_local',
     'ap_account_media_resolve',
     'ap_remote_actor_as2_media_url',
-    'ap_account_media_repair_decision',
-    'ap_account_media_cache_repair_decision',
     'ap_oauth_scopes_allow',
 ]);
 reference_load($api . '/ap-masto-entities.php', [
@@ -45,23 +47,50 @@ reference_load($api . '/ap-mastodon.php', [
     'ap_masto_bounded_int',
     'ap_masto_filter_contexts',
     'ap_masto_is_filters_path',
-    'ap_masto_is_lists_path',
-    'ap_masto_account_refresh_route',
+    'ap_masto_api',
+    'ap_masto_filters_dispatch',
     'ap_masto_filter_phrase_from_input',
     'ap_masto_filter_keyword',
     'ap_masto_filter_v1',
     'ap_masto_filter_v2',
 ]);
 
-check(ap_masto_account_refresh_route('GET', '/api/v2/filters') === 'filters', 'v2 filter collection is an account-refresh route');
-check(ap_masto_account_refresh_route('GET', '/api/v1/filters') === 'filters', 'v1 filter collection is an account-refresh route');
-check(ap_masto_account_refresh_route('GET', '/api/v1/lists') === 'lists', 'list collection is an account-refresh route');
 check(ap_masto_is_filters_path('/api/v2/filters'), 'v2 filters path');
 check(ap_masto_is_filters_path('/api/v1/filters/4'), 'v1 filter id path');
 check(ap_masto_is_filters_path('/api/v2/filters/4/keywords'), 'v2 keyword path');
-check(ap_masto_is_lists_path('/api/v1/lists'), 'lists collection path');
-check(ap_masto_is_lists_path('/api/v1/lists/3/accounts'), 'list accounts path');
-check(ap_masto_is_lists_path('/api/v1/accounts/9/lists'), 'account lists path');
+// Stop at the real dispatcher's authorization boundary before any list or filter I/O.
+final class RefreshScopeRequested extends RuntimeException {}
+function ap_masto_require_token(string $scope): never
+{
+    throw new RefreshScopeRequested($scope);
+}
+foreach ([
+    ['GET', '/api/v1/filters', 'read:filters'],
+    ['GET', '/api/v2/filters', 'read:filters'],
+    ['HEAD', '/api/v2/filters/4', 'read:filters'],
+    ['GET', '/api/v2/filters/4/keywords', 'read:filters'],
+    ['POST', '/api/v1/filters', 'write:filters'],
+    ['PUT', '/api/v2/filters/4', 'write:filters'],
+    ['DELETE', '/api/v2/filters/4/statuses/5', 'write:filters'],
+    ['GET', '/api/v1/lists', 'read:lists'],
+    ['GET', '/api/v1/lists/3', 'read:lists'],
+    ['GET', '/api/v1/lists/3/accounts', 'read:lists'],
+    ['GET', '/api/v1/accounts/9/lists', 'read:lists'],
+    ['GET', '/api/v1/timelines/list/3', 'read:lists'],
+    ['POST', '/api/v1/lists', 'write:lists'],
+    ['PUT', '/api/v1/lists/3', 'write:lists'],
+    ['DELETE', '/api/v1/lists/3', 'write:lists'],
+    ['POST', '/api/v1/lists/3/accounts', 'write:lists'],
+    ['DELETE', '/api/v1/lists/3/accounts', 'write:lists'],
+] as [$method, $path, $expectedScope]) {
+    $scope = null;
+    try {
+        ap_masto_api($method, $path);
+    } catch (RefreshScopeRequested $e) {
+        $scope = $e->getMessage();
+    }
+    check($scope === $expectedScope, "$method $path requires $expectedScope");
+}
 check(ap_oauth_scopes_allow('read write follow push', 'read:filters'), 'broad read token can read filters');
 check(ap_oauth_scopes_allow('read write follow push', 'read:lists'), 'broad read token can read lists');
 check(ap_oauth_scopes_allow('read:filters', 'read:filters'), 'exact filter scope');

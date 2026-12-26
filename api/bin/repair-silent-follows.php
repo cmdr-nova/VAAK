@@ -130,3 +130,52 @@ foreach ($users as $user) {
     }
 }
 echo $apply ? "sent=$sent failed=$failed\n" : "dry run: nothing sent (add --apply)\n";
+
+/**
+ * Follows to send again: no post from them reached VAAK for $quietSeconds,
+ * so their server most likely never counted the follow (rows carried over
+ * from before follow_state existed, lost Accepts, server moves). Rejected
+ * follows are left alone, and a Follow resent less than $retrySeconds ago is
+ * given time to be answered. Oldest attempt first.
+ *
+ * Each row: actor_id, follow_state, state_at (unix, 0 = never), last_post
+ * (unix of their newest stored post, 0 = none).
+ *
+ * @param list<array<string,mixed>> $rows
+ * @return list<array<string,mixed>>
+ */
+function ap_follow_repair_pick(array $rows, int $now, int $quietSeconds, int $retrySeconds, int $limit): array
+{
+    $picked = [];
+    foreach ($rows as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        $actor = rtrim(trim((string) ($row['actor_id'] ?? '')), '/');
+        $host = strtolower((string) (parse_url($actor, PHP_URL_HOST) ?: ''));
+        if (!str_starts_with($actor, 'https://') || $host === '' || $host === 'mkultra.monster'
+            || str_contains($actor, 'bsky.app/')) {
+            continue;
+        }
+        $state = ap_follow_state_normalize((string) ($row['follow_state'] ?? ''));
+        if ($state === 'rejected') {
+            continue;
+        }
+        $lastPost = (int) ($row['last_post'] ?? 0);
+        if ($lastPost > 0 && $now - $lastPost < $quietSeconds) {
+            continue;
+        }
+        $stateAt = (int) ($row['state_at'] ?? 0);
+        if ($state === 'pending' && $stateAt > 0 && $now - $stateAt < $retrySeconds) {
+            continue;
+        }
+        if ($state === 'accepted' && $stateAt > 0 && $now - $stateAt < $retrySeconds) {
+            continue;
+        }
+        $row['actor_id'] = $actor;
+        $row['state_at'] = $stateAt;
+        $picked[] = $row;
+    }
+    usort($picked, static fn (array $a, array $b): int => [$a['state_at'], $a['actor_id']] <=> [$b['state_at'], $b['actor_id']]);
+    return array_slice($picked, 0, max(0, $limit));
+}

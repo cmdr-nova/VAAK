@@ -551,36 +551,6 @@ function ap_search_fts_blend_networks(array $fedi, array $bsky, int $limit, bool
 }
 
 /**
- * True if any doc matches (cheap existence / tag-seen).
- */
-function ap_search_fts_exists(string $q, string $tagName = ''): bool
-{
-    if (!ap_search_fts_available()) {
-        return false;
-    }
-    $match = ap_search_fts_match_query($q, $tagName);
-    if ($match === null) {
-        return false;
-    }
-    try {
-        if (ap_search_fts_driver() === 'pgsql') {
-            $st = ap_db()->prepare(
-                "SELECT 1 FROM ap_search_docs
-                 WHERE body_tsv @@ to_tsquery('simple', ?)
-                 LIMIT 1"
-            );
-            $st->execute([ap_search_fts_postgres_query($match)]);
-            return (bool) $st->fetchColumn();
-        }
-        $st = ap_db()->prepare('SELECT 1 FROM ap_search_fts WHERE ap_search_fts MATCH ? LIMIT 1');
-        $st->execute([$match]);
-        return (bool) $st->fetchColumn();
-    } catch (Throwable $e) {
-        return false;
-    }
-}
-
-/**
  * Backfill a batch of rows. Safe to call repeatedly until done=true.
  *
  * @return array{done:bool,indexed:int,events:int,mentions:int,statuses:int}
@@ -736,97 +706,6 @@ function ap_search_fts_maybe_index_recent_events(): void
 }
 
 /**
- * Walk forward from the stored cursor. Maintenance uses this to catch posts
- * the search-time slice did not reach. Safe to call repeatedly.
- */
-function ap_search_fts_catch_up_events(int $batch = 1000, int $maxBatches = 20): int
-{
-    if (!ap_search_fts_available()) {
-        return 0;
-    }
-    $batch = max(100, min(5000, $batch));
-    $maxBatches = max(1, min(400, $maxBatches));
-    $cursor = (int) (ap_search_fts_meta_get('event_index_id') ?? '0');
-    $indexed = 0;
-    try {
-        $db = ap_db();
-        $st = $db->prepare(
-            "SELECT * FROM events
-             WHERE id > ?
-               AND type IN ('Create', 'Announce', 'Update', 'Quote', 'QuotePost')
-               AND action_taken IN ('log', 'local_observe', 'compose', 'local_fav_update')
-               AND summary IS NOT NULL AND summary <> ''
-             ORDER BY id ASC
-             LIMIT ?"
-        );
-        for ($i = 0; $i < $maxBatches; $i++) {
-            $st->execute([$cursor, $batch]);
-            $rows = $st->fetchAll() ?: [];
-            if ($rows === []) {
-                break;
-            }
-            foreach ($rows as $row) {
-                if (!is_array($row)) {
-                    continue;
-                }
-                ap_search_fts_index_event_row($row);
-                $id = (int) ($row['id'] ?? 0);
-                if ($id > $cursor) {
-                    $cursor = $id;
-                }
-                $indexed++;
-            }
-            ap_search_fts_meta_set('event_index_id', (string) $cursor);
-            if (count($rows) < $batch) {
-                break;
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-search-fts] catch up events: ' . $e->getMessage());
-    }
-    return $indexed;
-}
-
-/**
- * Drop index rows whose posts are gone. Retention deletes the post first.
- */
-function ap_search_fts_forget_missing(): int
-{
-    if (!ap_search_fts_available()) {
-        return 0;
-    }
-    $dropped = 0;
-    try {
-        $db = ap_db();
-        foreach ([
-            "DELETE FROM ap_search_docs d
-             WHERE d.source = 'event'
-               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = d.source_pk)",
-            "DELETE FROM ap_search_docs d
-             WHERE d.source = 'mention'
-               AND NOT EXISTS (
-                    SELECT 1 FROM mentions m
-                    WHERE m.id = d.source_pk AND m.deleted_at IS NULL
-               )",
-            "DELETE FROM ap_search_docs d
-             WHERE d.source = 'status'
-               AND NOT EXISTS (SELECT 1 FROM masto_statuses s WHERE s.local_id = d.source_pk)",
-            "DELETE FROM ap_search_docs d
-             WHERE d.source = 'bsky_post'
-               AND NOT EXISTS (SELECT 1 FROM bsky_posts b WHERE b.bsky_uri = d.object_id)",
-        ] as $sql) {
-            $n = $db->exec($sql);
-            if (is_int($n) && $n > 0) {
-                $dropped += $n;
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-search-fts] forget missing: ' . $e->getMessage());
-    }
-    return $dropped;
-}
-
-/**
  * On-demand: if backfill incomplete, index one small slice (keeps first searches useful
  * without blocking a request on a full rebuild).
  */
@@ -846,39 +725,4 @@ function ap_search_fts_maybe_backfill_slice(): void
     }
     $last = $now;
     ap_search_fts_backfill(800);
-}
-
-/**
- * Rebuild from scratch (admin/maintenance).
- *
- * @return array{done:bool,indexed:int}
- */
-function ap_search_fts_rebuild(): array
-{
-    if (!ap_search_fts_available()) {
-        return ['done' => true, 'indexed' => 0];
-    }
-    $db = ap_db();
-    $db->exec('DELETE FROM ap_search_docs');
-    if (ap_search_fts_driver($db) !== 'pgsql') {
-        // Rebuild FTS from empty content table
-        try {
-            $db->exec("INSERT INTO ap_search_fts(ap_search_fts) VALUES('rebuild')");
-        } catch (Throwable $e) {
-            // ignore — triggers will repopulate on insert
-        }
-    }
-    ap_search_fts_meta_set('backfill_phase', 'events');
-    ap_search_fts_meta_set('backfill_event_id', '0');
-    ap_search_fts_meta_set('backfill_mention_id', '0');
-    ap_search_fts_meta_set('backfill_status_id', '0');
-    $total = 0;
-    for ($i = 0; $i < 200; $i++) {
-        $s = ap_search_fts_backfill(3000);
-        $total += (int) $s['indexed'];
-        if (!empty($s['done'])) {
-            return ['done' => true, 'indexed' => $total];
-        }
-    }
-    return ['done' => false, 'indexed' => $total];
 }

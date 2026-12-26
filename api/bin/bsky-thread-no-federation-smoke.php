@@ -93,7 +93,7 @@ thread_check(!ap_reply_parent_is_bluesky_side('https://bsky.brid.gy/r/https://bs
 
 $inbox = (string) file_get_contents($api . '/ap-inbox.php');
 thread_check(str_contains($inbox, "'skip_fedi' => \$bskySide"), 'compose queues skip_fedi for Bluesky threads');
-$worker = (string) file_get_contents($api . '/ap-publish-delivery.php');
+$worker = (string) file_get_contents($api . '/ap-publish-delivery-effects.php');
 thread_check(str_contains($worker, "(\$visibility === 'local' || \$skipFedi)"), 'delivery worker skips ActivityPub fanout for Bluesky threads');
 
 echo "bsky-thread-no-federation-smoke: {$checks} checks passed\n";

@@ -1,9 +1,5 @@
-//! Read-only Phyrian parity projection.
-//!
-//! PHP remains the write owner for Phyrian in 10.6.  This module deliberately
-//! exposes only a stable read model so the Axum implementation can be compared
-//! with `ap_phyrian_dossier()` and `ap_phyrian_local_directory()` before any
-//! mutation or OpenSim bridge ownership moves.
+//! Phyrian projections and token-gated bridge operations.
+pub mod lineage;
 
 use anyhow::{Context, Result};
 use reqwest::Client;

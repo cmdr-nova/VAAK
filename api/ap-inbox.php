@@ -8219,110 +8219,6 @@ function ap_publish_notify_local_reply_participants(array $create, string $actor
 }
 
 /**
- * Replies since $since whose Bluesky-side parent never produced a local
- * mentions row. Dry-run listing for api/bin/bsky-thread-local-notify-backfill.php.
- *
- * @return array{since:string,scanned:int,missing:list<array{note_id:string,actor:string,in_reply_to:string,recipients:list<string>}>,applied:int}
- */
-function ap_bsky_thread_local_notify_backfill(bool $apply = false, string $since = '2026-10-18T00:00:00Z', int $limit = 500): array
-{
-    $since = trim($since) !== '' ? trim($since) : '2026-10-18T00:00:00Z';
-    $limit = max(1, min(2000, $limit));
-    $missing = [];
-    $scanned = 0;
-    $applied = 0;
-    try {
-        $st = ap_db()->prepare(
-            'SELECT id, in_reply_to, raw_create_json, published FROM outbox_notes
-             WHERE in_reply_to IS NOT NULL AND in_reply_to != \'\'
-               AND published >= ?
-             ORDER BY published ASC
-             LIMIT ?'
-        );
-        $st->execute([$since, $limit]);
-        $rows = $st->fetchAll() ?: [];
-    } catch (Throwable $e) {
-        return ['since' => $since, 'scanned' => 0, 'missing' => [], 'applied' => 0];
-    }
-    foreach ($rows as $row) {
-        if (!is_array($row)) {
-            continue;
-        }
-        $scanned++;
-        $noteId = rtrim((string) ($row['id'] ?? ''), '/');
-        $inReplyTo = trim((string) ($row['in_reply_to'] ?? ''));
-        if ($noteId === '' || $inReplyTo === '' || !ap_reply_parent_is_bluesky_side($inReplyTo)) {
-            continue;
-        }
-        $create = json_decode((string) ($row['raw_create_json'] ?? ''), true);
-        if (!is_array($create)) {
-            $create = [];
-        }
-        $object = is_array($create['object'] ?? null) ? $create['object'] : [];
-        $actor = rtrim((string) ($create['actor'] ?? ''), '/');
-        if ($actor === '' && preg_match('#^(https://mkultra\.monster/users/[A-Za-z0-9_]+)/notes/#', $noteId, $am)) {
-            $actor = $am[1];
-        }
-        $tags = [];
-        foreach ((array) ($object['tag'] ?? []) as $tag) {
-            if (is_array($tag) && strcasecmp((string) ($tag['type'] ?? ''), 'Mention') === 0) {
-                $tags[] = $tag;
-            }
-        }
-        $content = (string) ($object['content'] ?? '');
-        if ($content !== '' && preg_match_all('#https://mkultra\.monster/users/([A-Za-z0-9_]+)(?!/notes/)#', $content, $found)) {
-            foreach ($found[1] as $key) {
-                $href = 'https://mkultra.monster/users/' . $key;
-                $tags[] = ['type' => 'Mention', 'href' => $href, 'name' => '@' . $key];
-            }
-        }
-        $recipients = ap_publish_local_reply_recipient_actors($actor, $inReplyTo, $tags);
-        $need = [];
-        foreach ($recipients as $recipient) {
-            $user = function_exists('ap_local_user_by_actor_id') ? ap_local_user_by_actor_id($recipient) : null;
-            $uid = is_array($user) ? (int) ($user['id'] ?? 0) : 0;
-            if ($uid < 1) {
-                continue;
-            }
-            try {
-                $have = ap_db()->prepare(
-                    'SELECT 1 FROM mentions WHERE owner_user_id = ? AND (object_id = ? OR object_id = ?) AND deleted_at IS NULL LIMIT 1'
-                );
-                $have->execute([$uid, $noteId, $noteId . '/']);
-                if ($have->fetchColumn()) {
-                    continue;
-                }
-            } catch (Throwable $e) {
-                continue;
-            }
-            $need[] = $recipient;
-        }
-        if ($need === []) {
-            continue;
-        }
-        $missing[] = [
-            'note_id' => $noteId,
-            'actor' => $actor,
-            'in_reply_to' => $inReplyTo,
-            'recipients' => $need,
-        ];
-        if ($apply && $create !== []) {
-            $only = [];
-            foreach ($tags as $tag) {
-                $href = rtrim((string) ($tag['href'] ?? ''), '/');
-                if (in_array($href, $need, true) || ap_publish_local_actor_from_note($inReplyTo) === $href) {
-                    $only[] = $tag;
-                }
-            }
-            // Parent author is resolved from inReplyTo, not from tags.
-            ap_publish_notify_local_reply_participants($create, $actor, $inReplyTo, $only);
-            $applied++;
-        }
-    }
-    return ['since' => $since, 'scanned' => $scanned, 'missing' => $missing, 'applied' => $applied];
-}
-
-/**
  * Publish a Note as @cmdr_nova (admin compose + queue + Mastodon API).
  * Visibility: public | unlisted (silent public) | private (followers-only) | local.
  *
@@ -9564,10 +9460,9 @@ function ap_masto_poll_vote(int $pollLocalId, string $voterActorId, array $choic
 const AP_POLL_TALLY_GAP_SECS = 180;
 
 /**
- * After a vote on a local poll, send the new counts to remote servers as
- * Update(Question), at most once per AP_POLL_TALLY_GAP_SECS; later votes in
- * that window are marked dirty and sent by ap_poll_tally_flush(). Without
- * Redis every vote sends one.
+ * The vote is already committed. Keep remote lookups off the client request
+ * when Redis is available. The score is the earliest permitted send time
+ * minus the gap, compatible with the existing timer and pending entries.
  */
 function ap_poll_tally_after_vote(int $pollLocalId): void
 {
@@ -9577,76 +9472,19 @@ function ap_poll_tally_after_vote(int $pollLocalId): void
     $redis = function_exists('ap_redis_client') ? ap_redis_client('cache') : null;
     if ($redis instanceof Redis) {
         try {
-            if (!$redis->set('vaak:poll_tally:recent:' . $pollLocalId, '1', ['nx', 'ex' => AP_POLL_TALLY_GAP_SECS])) {
-                $redis->zAdd('vaak:poll_tally:dirty', time(), (string) $pollLocalId);
-                return;
-            }
+            // NX coalesces votes without moving a busy poll's deadline.
+            // Replacing a flush token keeps a vote that arrived mid-send dirty.
+            $queued = $redis->eval("local ttl=math.max(0,redis.call('TTL',KEYS[2]))
+                if ttl>0 then redis.call('SET',KEYS[2],'1','KEEPTTL') end
+                return redis.call('ZADD',KEYS[1],'NX',tonumber(ARGV[1])+ttl,ARGV[2])",
+                ['vaak:poll_tally:dirty', 'vaak:poll_tally:recent:' . $pollLocalId,
+                 (string) (time() - AP_POLL_TALLY_GAP_SECS), (string) $pollLocalId], 2);
+            if ($queued !== false) return;
         } catch (Throwable $e) {
             // fall through and send now
         }
     }
     ap_poll_tally_publish($pollLocalId, 'vote');
-}
-
-/**
- * Cron step: send held-back tallies whose window has passed, and one final
- * Update for polls that closed in the last 6 hours (once each, via Redis).
- *
- * @return array{dirty:int,closed:int}
- */
-function ap_poll_tally_flush(int $limit = 10): array
-{
-    $out = ['dirty' => 0, 'closed' => 0];
-    if (getenv('VAAK_POLL_TALLY_UPDATES') === '0') {
-        return $out;
-    }
-    $redis = function_exists('ap_redis_client') ? ap_redis_client('cache') : null;
-    if (!$redis instanceof Redis) {
-        return $out;
-    }
-    $now = time();
-    try {
-        $due = $redis->zRangeByScore('vaak:poll_tally:dirty', '-inf', (string) ($now - AP_POLL_TALLY_GAP_SECS), ['limit' => [0, $limit]]);
-    } catch (Throwable $e) {
-        $due = [];
-    }
-    foreach (is_array($due) ? $due : [] as $member) {
-        $id = (int) $member;
-        $redis->zRem('vaak:poll_tally:dirty', (string) $member);
-        if ($id > 0) {
-            $redis->set('vaak:poll_tally:recent:' . $id, '1', ['ex' => AP_POLL_TALLY_GAP_SECS]);
-            if (ap_poll_tally_publish($id, 'held')) {
-                $out['dirty']++;
-            }
-        }
-    }
-    try {
-        $rows = ap_db()->query('SELECT local_id, expires_at, votes_count FROM masto_polls ORDER BY local_id DESC LIMIT 200')->fetchAll();
-    } catch (Throwable $e) {
-        $rows = [];
-    }
-    foreach ($rows as $row) {
-        if ($out['closed'] >= $limit) {
-            break;
-        }
-        try {
-            $end = (new DateTimeImmutable((string) ($row['expires_at'] ?? '')))->getTimestamp();
-        } catch (Throwable $e) {
-            continue;
-        }
-        if ($end > $now || $end < $now - 6 * 3600) {
-            continue;
-        }
-        $id = (int) ($row['local_id'] ?? 0);
-        if ($id <= 0 || !$redis->set('vaak:poll_tally:closed:' . $id, '1', ['nx', 'ex' => 7 * 86400])) {
-            continue;
-        }
-        $redis->zRem('vaak:poll_tally:dirty', (string) $id);
-        if (ap_poll_tally_publish($id, 'closed')) {
-            $out['closed']++;
-        }
-    }
-    return $out;
 }
 
 /**
@@ -9656,23 +9494,36 @@ function ap_poll_tally_flush(int $limit = 10): array
  */
 function ap_poll_tally_update_activity(int $pollLocalId): ?array
 {
-    $st = ap_db()->prepare('SELECT note_id FROM masto_polls WHERE local_id = ?');
+    // Local-only and followers-only Questions use the same AS2 audience.
+    // Require the canonical status and original addressing to agree.
+    $st = ap_db()->prepare("SELECT p.note_id, s.visibility, o.raw_create_json
+        FROM masto_polls p
+        JOIN masto_statuses s ON s.local_id=p.status_local_id AND s.note_id=p.note_id
+        JOIN outbox_notes o ON o.id=p.note_id
+        WHERE p.local_id=? AND s.visibility IN ('public','unlisted','private')");
     $st->execute([$pollLocalId]);
-    $noteId = rtrim((string) ($st->fetchColumn() ?: ''), '/');
-    if ($noteId === '') {
-        return null;
-    }
-    $ob = ap_db()->prepare('SELECT raw_create_json FROM outbox_notes WHERE id = ? OR id = ?');
-    $ob->execute([$noteId, $noteId . '/']);
-    $create = json_decode((string) ($ob->fetchColumn() ?: ''), true);
-    $note = is_array($create) ? ($create['object'] ?? null) : null;
-    if (!is_array($note) || (string) ($note['type'] ?? '') !== 'Question') {
-        return null;
-    }
-    $actor = rtrim((string) ($note['attributedTo'] ?? $create['actor'] ?? ''), '/');
-    if ($actor === '') {
-        return null;
-    }
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if (!$row) return null;
+    $create = json_decode($row['raw_create_json'], true);
+    $note = $create['object'] ?? null;
+    if (!is_array($note) || ($note['type'] ?? null) !== 'Question'
+        || ($note['id'] ?? null) !== $row['note_id']) return null;
+    $actor = $note['attributedTo'] ?? $create['actor'] ?? null;
+    if (!is_string($actor) || ($create['actor'] ?? null) !== $actor
+        || !preg_match('#^https://mkultra\.monster/users/[A-Za-z0-9_]+$#D', $actor)
+        || !str_starts_with($row['note_id'], $actor . '/notes/')) return null;
+    $to = $note['to'] ?? null;
+    $cc = $note['cc'] ?? [];
+    if (!is_array($to) || !is_array($cc)) return null;
+    $followers = in_array($actor . '/followers', $to, true);
+    $publicTo = ap_note_addressed_public(['to' => $to]);
+    $allowed = match ($row['visibility']) {
+        'public' => $publicTo,
+        'unlisted' => !$publicTo && $followers && ap_note_addressed_public(['cc' => $cc]),
+        'private' => $followers && !ap_note_addressed_public($note),
+        default => false,
+    };
+    if (!$allowed) return null;
     unset($note['@context']);
     $note = ap_note_with_poll_tally($note);
     return ap_as2_ensure_top_context([
@@ -9680,8 +9531,8 @@ function ap_poll_tally_update_activity(int $pollLocalId): ?array
         'type' => 'Update',
         'actor' => $actor,
         'published' => gmdate('Y-m-d\TH:i:s\Z'),
-        'to' => $note['to'] ?? ['https://www.w3.org/ns/activitystreams#Public'],
-        'cc' => $note['cc'] ?? [],
+        'to' => $to,
+        'cc' => $cc,
         'object' => $note,
     ]);
 }
@@ -9696,6 +9547,11 @@ function ap_poll_tally_publish(int $pollLocalId, string $why): bool
     $noteId = (string) ($update['object']['id'] ?? '');
     if (function_exists('ap_public_doc_invalidate_note')) {
         ap_public_doc_invalidate_note($noteId, '');
+    }
+    // No voter lookups or wider public fan-out on restricted audiences.
+    if (!ap_note_addressed_public(['to' => $update['to']])) {
+        ap_deliver_followers_activity($update);
+        return true;
     }
     $voterInboxes = [];
     try {

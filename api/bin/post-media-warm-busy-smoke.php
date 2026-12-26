@@ -80,7 +80,8 @@ function vaak_eval_functions(string $path, array $names): void
  * image was never queued again (Home hotlinked the original forever).
  */
 $root = dirname(__DIR__);
-vaak_eval_functions($root . '/ap-r2.php', ['ap_remote_post_media_ensure', 'ap_media_warm_worker_run']);
+require_once $root . '/ap-media-warm-effects.php';
+vaak_eval_functions($root . '/ap-r2.php', ['ap_remote_post_media_ensure']);
 
 $db = new PDO('sqlite::memory:');
 $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);

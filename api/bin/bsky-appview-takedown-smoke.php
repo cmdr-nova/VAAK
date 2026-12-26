@@ -95,12 +95,12 @@ function ap_bsky_xrpc(string $base, string $nsid, string $method = 'GET', ?array
         }
         if ($nsid === 'app.bsky.feed.getPosts') {
             $out = [];
-            foreach (explode(',', (string) ($q['uris'] ?? '')) as $u) {
+            foreach ((array) ($q['uris'] ?? []) as $u) {
                 if (isset($GLOBALS['records'][$u]) && !str_contains($u, SELF_DID)) {
                     $out[] = ['uri' => $u, 'cid' => $GLOBALS['records'][$u]['cid']];
                 }
             }
-            return ['ok' => true, 'status' => 200, 'json' => ['posts' => $out]];
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['posts' => $out]), 'json' => ['posts' => $out]];
         }
         return ['ok' => false, 'status' => 503, 'error' => 'AppView unavailable'];
     }
@@ -127,7 +127,7 @@ reference_load($api . '/ap-bsky.php', [
     'ap_bsky_did_pds_endpoint', 'ap_bsky_get_record_direct', 'ap_bsky_session_dids',
     'ap_bsky_uri_is_session_repo', 'ap_bsky_resolve_handle_direct', 'ap_bsky_cid_for_uri',
     'ap_bsky_resolve_strong_ref', 'ap_bsky_reply_ref_for_parent',
-    'ap_bsky_reconcile_deleted_crossposts', 'ap_bsky_purge_missing_uris',
+    'ap_bsky_reconcile_deleted_crossposts', 'ap_bsky_confirm_post_batch', 'ap_bsky_purge_missing_uris',
     'ap_bsky_crosspost_should_retry',
 ]);
 

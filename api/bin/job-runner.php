@@ -20,7 +20,7 @@ if (!defined('AP_INBOX_LIB_ONLY')) {
 }
 $api = dirname(__DIR__);
 require_once $api . '/ap-redis.php';
-require_once $api . '/ap-jobs.php';
+require_once $api . '/ap-job-runner.php';
 if (is_file($api . '/ap-db.php')) {
     // ap_php_cli_binary() and the same environment the old spawns had.
     require_once $api . '/ap-db.php';
