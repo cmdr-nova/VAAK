@@ -80,3 +80,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_lower_username
 -- a text_pattern_ops index can answer that.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_username_prefix
     ON remote_actors (lower(username) text_pattern_ops);
+
+-- Scheduled remote emoji cleanup. Build only from the deploy migration.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_custom_emojis_updated_at ON remote_custom_emojis (updated_at);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_emoji_host_meta_fetched_at ON remote_emoji_host_meta (fetched_at);

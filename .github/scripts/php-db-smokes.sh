@@ -100,6 +100,22 @@ psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_bsky_prune_fixtu
 AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
   BSKY_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_bsky_prune_fixture" \
   "$runner" api/bin/bsky-cache-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_observations_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  BSKY_OBSERVATIONS_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_observations_fixture" \
+  "$runner" api/bin/bsky-observations-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_sweep_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  BSKY_SWEEP_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_sweep_fixture" \
+  "$runner" api/bin/bsky-gone-plan-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_preview_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  PREVIEW_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_preview_fixture" \
+  "$runner" api/bin/preview-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_emoji_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  EMOJI_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_emoji_fixture" \
+  "$runner" api/bin/emoji-prune-rust-smoke.php
 MAINTENANCE_TEST_PG_DSN="$AP_DB_DSN" "$runner" api/bin/maintenance-cache-smoke.php
 VAAK_WORKER_BIN="$worker_bin" FOLLOW_FALLBACK_TEST_DSN="$AP_DB_DSN" "$runner" api/bin/follow-fallback-smoke.php
 php .github/scripts/pg-ci-schema.php

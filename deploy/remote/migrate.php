@@ -783,6 +783,16 @@ function vaak_migrate_recommendation_indexes(PDO $db, ?string $apiRoot = null): 
 function vaak_migrate_cpu_index_specs(): array
 {
     return [
+        'idx_remote_custom_emojis_updated_at' => [
+            'table' => 'remote_custom_emojis',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_custom_emojis_updated_at ON remote_custom_emojis (updated_at)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_custom_emojis_updated_at',
+        ],
+        'idx_remote_emoji_host_meta_fetched_at' => [
+            'table' => 'remote_emoji_host_meta',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_emoji_host_meta_fetched_at ON remote_emoji_host_meta (fetched_at)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_emoji_host_meta_fetched_at',
+        ],
         'idx_bsky_posts_lower_author_did' => [
             'table' => 'bsky_posts',
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_bsky_posts_lower_author_did ON bsky_posts (lower(author_did))',

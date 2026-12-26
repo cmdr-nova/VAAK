@@ -210,4 +210,25 @@ maintenance_check(ap_bsky_followed_handle_map_warm(2) === 0 && $maps === $before
 $db->reads = 0;
 maintenance_check(!ap_bsky_owner_follows_ref(3,'failure.example') && !ap_bsky_owner_follows_ref(3,'retry.example')
     && $db->reads === 2 && $maps === $before, 'read failure held only for this request');
+putenv('VAAK_RUST_PREVIEW_PRUNE=0');
+$db->exec("CREATE TEMP TABLE link_preview_cards (url text PRIMARY KEY, expires_at text NOT NULL)");
+$at = 1704067200;
+$insert = $db->prepare("INSERT INTO link_preview_cards VALUES (?,?)");
+for ($i = 0; $i < 501; $i++) $insert->execute(["old-$i", gmdate('c',$at-1)]);
+$insert->execute(['exact', gmdate('c',$at)]);
+maintenance_check(ap_maintain_preview_prune($db,$at,true) === 501, 'preview dry count');
+maintenance_check(ap_maintain_preview_prune($db,$at,false) === 501, 'preview rollback pages');
+maintenance_check($db->query("SELECT url FROM link_preview_cards")->fetchAll(PDO::FETCH_COLUMN) === ['exact'], 'strict preview expiry');
+putenv('VAAK_RUST_EMOJI_PRUNE=0');
+$db->exec("CREATE TEMP TABLE remote_custom_emojis (host text, shortcode text, updated_at text, PRIMARY KEY(host,shortcode));
+    CREATE TEMP TABLE remote_emoji_host_meta (host text PRIMARY KEY, fetched_at text);
+    INSERT INTO remote_custom_emojis VALUES ('one.test','wave','2023-12-31T23:59:59+00:00'),
+        ('one.test','keep','2024-01-01T00:00:00+00:00'), ('did:plc:two','wave','2024-01-01T00:00:01+00:00');
+    INSERT INTO remote_emoji_host_meta VALUES ('one.test','2024-01-01T00:00:00+00:00'),
+        ('did:plc:two','2023-12-31T23:59:59+00:00')");
+maintenance_check(ap_maintain_emoji_prune($db,$at+7*86400,7,true) === [1,1], 'emoji dry run');
+maintenance_check(ap_maintain_emoji_prune($db,$at+7*86400,7,false) === [1,1], 'emoji rollback');
+maintenance_check(ap_maintain_emoji_prune($db,$at+7*86400,7,false) === [0,0], 'emoji idempotent');
+maintenance_check($db->query("SELECT host FROM remote_custom_emojis WHERE shortcode='wave'")->fetchColumn() === 'did:plc:two'
+    && $db->query("SELECT host FROM remote_emoji_host_meta")->fetchColumn() === 'one.test', 'independent host clocks');
 echo "maintenance-cache-smoke: PASS ($checks checks)\n";

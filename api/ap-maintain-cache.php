@@ -366,3 +366,119 @@ function ap_search_fts_forget_missing(): int
     }
     return $dropped;
 }
+
+// Claude: the timer owns a single UTC cutoff. Only a pre-dispatch failure
+// permits fallback. Never replay committed pages after a worker interruption.
+function ap_maintain_preview_prune_native(PDO $db, int $now): ?int
+{
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
+        || !str_starts_with((string) getenv('AP_DB_DSN'), 'pgsql:')
+        || getenv('VAAK_RUST_PREVIEW_PRUNE') === '0') return null;
+    require_once __DIR__ . '/ap-rust-worker-bridge.php';
+    $id = $db->query("SELECT pg_backend_pid(), 'link_preview_cards'::regclass::oid")->fetch(PDO::FETCH_NUM);
+    $result = ap_rust_worker_exchange('preview-prune', [
+        '--backend', (string) $id[0], '--table', (string) $id[1], '--now', (string) $now,
+    ], static fn () => throw new RuntimeException('Unexpected preview operation'));
+    if ($result === null) return null;
+    $deleted = $result['deleted'] ?? null;
+    if (!is_int($deleted) || $deleted < 0 || $deleted > 10000) {
+        throw new RuntimeException('Invalid preview prune count');
+    }
+    return $deleted;
+}
+
+function ap_maintain_preview_prune(PDO $db, int $now, bool $dryRun): int
+{
+    if ($now <= 0 || $now > time()) throw new InvalidArgumentException('Invalid preview cutoff');
+    $stamp = gmdate('c', $now);
+    if ($dryRun) {
+        $st = $db->prepare('SELECT COUNT(*) FROM link_preview_cards WHERE expires_at < ?');
+        $st->execute([$stamp]);
+        return (int) $st->fetchColumn();
+    }
+    $native = ap_maintain_preview_prune_native($db, $now);
+    if ($native !== null) return $native;
+
+    // Same 500 x 20 limit for rollback and SQLite diagnostics.
+    $sql = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql'
+        ? 'WITH expired AS MATERIALIZED (
+               SELECT url FROM link_preview_cards WHERE expires_at < ?
+               ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED
+           )
+           DELETE FROM link_preview_cards c USING expired e WHERE c.url=e.url AND c.expires_at < ?'
+        : 'DELETE FROM link_preview_cards WHERE expires_at < ? AND url IN (
+               SELECT url FROM link_preview_cards WHERE expires_at < ? ORDER BY expires_at LIMIT 500)';
+    $st = $db->prepare($sql);
+    $deleted = 0;
+    for ($pass = 0; $pass < 20; $pass++) {
+        $st->execute([$stamp, $stamp]);
+        $deleted += $st->rowCount();
+        if ($st->rowCount() < 500) break;
+    }
+    return $deleted;
+}
+
+// Claude: cron only. Both connections must see the same emoji and host tables.
+// Once acknowledged, a worker failure must not replay earlier committed pages.
+function ap_maintain_emoji_prune_native(PDO $db, int $now, int $days): ?array
+{
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
+        || !str_starts_with((string) getenv('AP_DB_DSN'), 'pgsql:')
+        || getenv('VAAK_RUST_EMOJI_PRUNE') === '0') return null;
+    require_once __DIR__ . '/ap-rust-worker-bridge.php';
+    $id = $db->query("SELECT pg_backend_pid(), 'remote_custom_emojis'::regclass::oid,
+        'remote_emoji_host_meta'::regclass::oid")->fetch(PDO::FETCH_NUM);
+    $result = ap_rust_worker_exchange('emoji-prune', [
+        '--backend', (string) $id[0], '--table', (string) $id[1], '--meta', (string) $id[2],
+        '--now', (string) $now, '--days', (string) $days,
+    ], static fn () => throw new RuntimeException('Unexpected emoji operation'));
+    if ($result === null) return null;
+    foreach (['emoji','meta'] as $key) {
+        if (!is_int($result[$key] ?? null) || $result[$key] < 0 || $result[$key] > 10000) {
+            throw new RuntimeException('Invalid emoji prune count');
+        }
+    }
+    return [$result['emoji'], $result['meta']];
+}
+
+/** @return array{int,int} Emoji rows and host metadata rows, respectively. */
+function ap_maintain_emoji_prune(PDO $db, int $now, int $days, bool $dryRun): array
+{
+    if ($now <= 0 || $now > time() || $days < 7 || $days > 180) {
+        throw new InvalidArgumentException('Invalid emoji retention');
+    }
+    if (!$dryRun) {
+        $native = ap_maintain_emoji_prune_native($db, $now, $days);
+        if ($native !== null) return $native;
+    }
+
+    // Full dry counts and bounded fallback. Identifiers are fixed here.
+    $stamp = gmdate('c', $now - $days * 86400);
+    $pg = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+    $counts = [];
+    foreach ([
+        ['remote_custom_emojis', 'updated_at', 'host, shortcode'],
+        ['remote_emoji_host_meta', 'fetched_at', 'host'],
+    ] as [$table, $clock, $keys]) {
+        if ($dryRun) {
+            $st = $db->prepare("SELECT COUNT(*) FROM $table WHERE $clock < ?");
+            $st->execute([$stamp]);
+            $counts[] = (int) $st->fetchColumn();
+            continue;
+        }
+        $select = "SELECT $keys FROM $table WHERE $clock < ? ORDER BY $clock LIMIT 500";
+        $sql = $pg
+            ? "WITH stale AS MATERIALIZED ($select FOR UPDATE SKIP LOCKED)
+               DELETE FROM $table WHERE $clock < ? AND ($keys) IN (SELECT $keys FROM stale)"
+            : "DELETE FROM $table WHERE $clock < ? AND ($keys) IN ($select)";
+        $st = $db->prepare($sql);
+        $deleted = 0;
+        for ($pass = 0; $pass < 20; $pass++) {
+            $st->execute([$stamp, $stamp]);
+            $deleted += $st->rowCount();
+            if ($st->rowCount() < 500) break;
+        }
+        $counts[] = $deleted;
+    }
+    return $counts;
+}

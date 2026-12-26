@@ -102,6 +102,8 @@ mod search_index;
 mod search_gaps;
 mod bsky_gone;
 mod bsky_observations;
+mod preview_prune;
+mod emoji_prune;
 mod bsky_post_identity;
 mod thin_media;
 mod thin_media_warm;
@@ -201,6 +203,29 @@ enum Command {
         #[arg(long)] limit: i64,
         #[arg(long)] enabled: bool,
     },
+    /// Maintenance-only expiry of remote emoji and host metadata.
+    EmojiPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] meta: i64,
+        #[arg(long)] now: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(7..=180))] days: u32,
+    },
+    /// Maintenance-only expiry of cached link cards.
+    PreviewPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Maintenance-only refresh of recent owner/post observations.
+    BskyObservationRefresh {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] posts: i64,
+        #[arg(long)] now: i64,
+        #[arg(long, value_parser=clap::value_parser!(i64).range(1..=500))] batch: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=20))] passes: u32,
+    },
     /// Scheduled Bluesky cache retention. Count only unless --apply.
     BskyCachePrune {
         #[arg(long)] backend: i32,
@@ -266,8 +291,9 @@ enum Command {
         #[arg(long)] limit: usize,
         #[arg(long)] budget: u64,
     },
-    /// Read-only PostgreSQL plan for the scheduled Jetstream delete sweep.
+    /// Read-only by default. The scheduled PHP adapter supplies sweep sources for live checks.
     BskyGonePlan {
+        #[arg(long)] sweep_sources: Option<String>,
         #[arg(long)] backend: i32,
         #[arg(long)] table: i64,
         #[arg(long)] now: i64,
@@ -539,6 +565,18 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(scheduled_posts::run(*backend, *table, *limit, *enabled));
         }
+        Command::EmojiPrune {backend, table, meta, now, days} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(emoji_prune::run(*backend, *table, *meta, *now, *days));
+        }
+        Command::PreviewPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(preview_prune::run(*backend, *table, *now));
+        }
+        Command::BskyObservationRefresh {backend, table, posts, now, batch, passes} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(bsky_observations::run(*backend, *table, *posts, *now, *batch, *passes));
+        }
         Command::BskyCachePrune {backend, table, sources, cutoff, sweep, batch, passes, apply} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(bsky_cache_prune::run(*backend, *table, sources, cutoff, sweep, *apply, (*batch, *passes)));
@@ -575,9 +613,9 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(media_warm_queue::run(*backend, *table, *limit, *budget));
         }
-        Command::BskyGonePlan {backend, table, now, limit} => {
+        Command::BskyGonePlan {backend, table, now, limit, sweep_sources} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                .block_on(bsky_workers::gone_plan(*backend, *table, *now, *limit));
+                .block_on(bsky_workers::gone_plan(*backend, *table, *now, *limit, sweep_sources.as_deref()));
         }
         Command::WafrnFriendRefresh { check_stdin } => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
@@ -636,7 +674,7 @@ async fn worker_main(cli: Cli) -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,
