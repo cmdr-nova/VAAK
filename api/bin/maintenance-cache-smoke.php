@@ -30,6 +30,30 @@ function maintenance_check(bool $ok, string $label): void
     $GLOBALS['checks']++;
 }
 
+$db->exec('CREATE TEMP TABLE ap_cold_archive (id INTEGER PRIMARY KEY, archived_at TEXT)');
+$db->exec("INSERT INTO ap_cold_archive VALUES (1,'2023-12-31T23:59:59+00:00'),(2,'2024-01-01T00:00:00+00:00')");
+foreach ([null, 29, 1826] as $invalidDays) {
+    try {
+        ap_maintain_cache_prune($db, 1711843200, false, 'cold-archive-prune', $invalidDays);
+        throw new RuntimeException('invalid archive window accepted');
+    } catch (InvalidArgumentException $e) {
+        maintenance_check($e->getMessage() === 'Invalid archive retention', 'invalid archive window rejected');
+    }
+}
+$db->beginTransaction();
+maintenance_check(ap_maintain_cache_prune($db, 1711843200, true, 'cold-archive-prune', 90) === 1, 'archive dry run');
+maintenance_check(ap_maintain_cache_prune($db, 1711843200, false, 'cold-archive-prune', 90) === 1, 'archive fallback');
+maintenance_check($db->query('SELECT id FROM ap_cold_archive')->fetchAll(PDO::FETCH_COLUMN) === [2], 'exact archive cutoff');
+$db->rollBack();
+
+$db->exec('CREATE TEMP TABLE ap_asks (id INTEGER PRIMARY KEY, answered INTEGER, created_at TEXT)');
+$db->exec("INSERT INTO ap_asks VALUES (1,0,'2023-12-31T23:59:59+00:00'),(2,0,'2024-01-01T00:00:00+00:00'),(3,1,'2023-01-01')");
+$db->beginTransaction();
+maintenance_check(ap_maintain_cache_prune($db, 1704240000, true, 'ask-prune') === 1, 'dry run counts only expired unanswered Asks');
+maintenance_check(ap_maintain_cache_prune($db, 1704240000, false, 'ask-prune') === 1, 'Ask fallback deletes only expired rows');
+maintenance_check($db->query('SELECT id FROM ap_asks ORDER BY id')->fetchAll(PDO::FETCH_COLUMN) === [2,3], 'exact cutoff and answered Asks retained');
+$db->rollBack();
+
 $db->exec('CREATE TEMP TABLE ap_search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
 $db->exec('CREATE TEMP TABLE ap_search_docs (source TEXT, source_pk INTEGER, object_id TEXT,
     created_at TEXT, body TEXT, UNIQUE(source, source_pk))');

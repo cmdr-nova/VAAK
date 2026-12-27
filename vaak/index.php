@@ -804,7 +804,7 @@ ASCII;
         <label for="invite"><?= ap_registration_approvals_enabled() ? 'Supporter code (optional)' : 'Invite code' ?></label>
         <input id="invite" name="invite" <?= ap_registration_approvals_enabled() ? '' : 'required' ?> autocomplete="off" placeholder="ABCD-EF12"
                value="<?= htmlspecialchars((string) ($_POST['invite'] ?? $_GET['invite'] ?? ''), ENT_QUOTES, 'UTF-8') ?>">
-        <?php if (ap_registration_approvals_enabled()): ?><p class="hint">Every application needs administrator approval. Paid Clearance supporters may enter a reward code for a Supporter badge, using the email they paid with. A code is not required.</p><?php endif; ?>
+        <?php if (ap_registration_approvals_enabled()): ?><p class="hint">Every application needs administrator approval. While your application is pending, admins can see your IP address and a possible VPN match from a local list. We remove both from the application when it is approved or rejected. Paid Clearance supporters may enter a reward code for a Supporter badge, using the email they paid with. A code is not required.</p><?php endif; ?>
         <button type="submit"><?= ap_registration_approvals_enabled() ? 'Apply for an account' : 'Create account' ?></button>
         </fieldset>
       </form>

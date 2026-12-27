@@ -395,6 +395,26 @@ $bdmFresh();
 bdm_check(str_contains((string) file_get_contents($root . '/api/ap-admin.php'), '&& !ap_bsky_chat_peer_blocked('), 'the profile menu hides DM on Bluesky for blocked accounts');
 
 ap_bsky_chat_upsert_convo(1,$convoNew,$me);
+// A cached DID verdict must also work with an ordinary stale handle.
+$row = ap_bsky_chat_convo(1, 'c-new');
+foreach (['suspended','deleted','deactivated'] as $state) {
+    $GLOBALS['vaak_dm_repo'][$row['peer_did']] = $state;
+    $before = bdm_calls('chat.bsky.convo.sendMessage');
+    bdm_check(str_contains(admin_bsky_dm_conversation_row($row, '', $me)['html'], 'Account '.$state), 'cached status '.$state);
+    bdm_check(!ap_bsky_chat_send(1, 'c-new', '', 'blocked')['ok']
+        && bdm_calls('chat.bsky.convo.sendMessage') === $before, 'cached read-only '.$state);
+}
+$missing = $convoNew;
+$missing['members'] = [$meMember, ['did'=>$ada]];
+ap_bsky_chat_upsert_convo(1, $missing, $me);
+$missing['members'] = [$meMember];
+ap_bsky_chat_upsert_convo(1, $missing, $me);
+$withoutLink = ap_bsky_chat_convo(1, 'c-new');
+$GLOBALS['vaak_dm_repo'][$ada] = 'deleted';
+bdm_check($withoutLink['peer_handle'] === '' && $withoutLink['peer_did'] === $ada
+    && str_contains(admin_bsky_dm_conversation_row($withoutLink, '', $me)['html'], 'Account deleted'),
+    'a missing profile link and later incomplete refresh retain the DID for status');
+unset($GLOBALS['vaak_dm_repo'][$row['peer_did']]);
 foreach (['deactivated.invalid'=>'Account deactivated','suspended.invalid'=>'Account suspended','deleted.invalid'=>'Account deleted'] as $handle=>$label) {
     $db->prepare("UPDATE bsky_chat_convos SET peer_handle=? WHERE convo_id='c-new'")->execute([$handle]);
     $row=ap_bsky_chat_convo(1,'c-new');

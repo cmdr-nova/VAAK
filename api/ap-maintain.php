@@ -29,6 +29,7 @@ if (PHP_SAPI !== 'cli' && !defined('AP_MAINTAIN_LIB_ONLY')) {
 }
 
 require_once __DIR__ . '/ap-db.php';
+if (PHP_SAPI === 'cli') require_once __DIR__ . '/ap-maintain-archive.php';
 
 if (defined('AP_MAINTAIN_LIB_ONLY')) {
     return;
@@ -110,6 +111,7 @@ $stats = [
     'bsky_post_links_deleted' => 0,
     'queue_rows_deleted' => 0,
     'cold_archive_deleted' => 0,
+    'archive_conflicts' => 0,
     'signal_rows_deleted' => 0,
     'downrank_suppression_deleted' => 0,
     'asks_deleted' => 0,
@@ -231,52 +233,6 @@ function ap_maintain_prune_sessions(string $dir, int $now, int $ttl, int $guestM
     return $out;
 }
 
-/** @param list<string> $states */
-function ap_maintain_archive_expired(PDO $db, string $table, string $timeColumn, array $states, string $cutoff, bool $isPostgres, string $keepSql = ''): int
-{
-    $allowed = [
-        'ap_publish_delivery_queue', 'ap_fanout_delivery_queue',
-        'ap_media_warm_queue', 'bsky_actor_refresh_queue', 'events',
-    ];
-    if (!in_array($table, $allowed, true)) return 0;
-    // Bind status first, then the age cutoff. The same order is used by the
-    // DELETE that follows, so the cold archive cannot keep a different set.
-    $params = [$cutoff];
-    $where = "{$timeColumn} < ?";
-    if ($states !== []) {
-        $where = 'status IN (' . implode(',', array_fill(0, count($states), '?')) . ') AND ' . $where;
-        $params = array_merge($states, [$cutoff]);
-    }
-    // Static SQL only (no binds): rows the caller's DELETE also keeps.
-    if ($keepSql !== '') {
-        $where .= ' AND ' . $keepSql;
-    }
-    $rows = $db->prepare("SELECT * FROM {$table} WHERE {$where}");
-    $rows->execute($params);
-    $insert = $db->prepare(
-        'INSERT INTO ap_cold_archive (source_table, source_id, occurred_at, payload_json, archived_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (source_table, source_id) DO NOTHING'
-    );
-    $count = 0;
-    foreach ($rows->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-        $id = (string) ($row['id'] ?? '');
-        if ($id === '') {
-            $owner = (string) ($row['owner_user_id'] ?? '');
-            $actor = (string) ($row['actor_ref'] ?? '');
-            if ($owner !== '' && $actor !== '') {
-                $id = $owner . ':' . $actor;
-            }
-        }
-        if ($id === '') continue;
-        $payload = json_encode($row, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if (!is_string($payload)) continue;
-        $insert->execute([$table, $id, (string) ($row[$timeColumn] ?? $cutoff), $payload, gmdate('c')]);
-        $count++;
-    }
-    return $count;
-}
-
 function ap_maintain_search_gaps(PDO $db, bool $dryRun, callable $log): bool
 {
     $result = ap_search_fts_gaps($db, $dryRun);
@@ -333,16 +289,12 @@ try {
         // requests, not permanent posts, and expire 48 hours after receipt.
         try {
             $askCutoff = $nowUtc->modify('-48 hours')->format('c');
-            $st = $db->prepare('SELECT COUNT(*) FROM ap_asks WHERE answered = 0 AND created_at < ?');
-            $st->execute([$askCutoff]);
-            $n = (int) $st->fetchColumn();
+            $n = ap_maintain_cache_prune($db, $nowUtc->getTimestamp(), $dryRun, 'ask-prune');
             if ($dryRun) {
                 $log("would_delete expired unanswered Asks count={$n} older_than={$askCutoff}");
             } elseif ($n > 0) {
-                $del = $db->prepare('DELETE FROM ap_asks WHERE answered = 0 AND created_at < ?');
-                $del->execute([$askCutoff]);
-                $stats['asks_deleted'] = $del->rowCount();
-                $log("deleted expired unanswered Asks count={$stats['asks_deleted']} older_than={$askCutoff}");
+                $stats['asks_deleted'] = $n;
+                $log("deleted expired unanswered Asks count={$n} older_than={$askCutoff}");
             } else {
                 $log("unanswered Ask cleanup: nothing older than {$askCutoff}");
             }
@@ -353,16 +305,9 @@ try {
 
         try {
             ap_maintain_ensure_cold_archive($db, $isPostgres);
-            $archiveCutoff = $nowUtc->modify('-' . $archiveDays . ' days')->format('c');
-            if ($dryRun) {
-                $st = $db->prepare('SELECT COUNT(*) FROM ap_cold_archive WHERE archived_at < ?');
-                $st->execute([$archiveCutoff]);
-                $stats['cold_archive_deleted'] = (int) $st->fetchColumn();
-            } else {
-                $st = $db->prepare('DELETE FROM ap_cold_archive WHERE archived_at < ?');
-                $st->execute([$archiveCutoff]);
-                $stats['cold_archive_deleted'] = $st->rowCount();
-            }
+            $stats['cold_archive_deleted'] = ap_maintain_cache_prune(
+                $db, $nowUtc->getTimestamp(), $dryRun, 'cold-archive-prune', $archiveDays
+            );
         } catch (Throwable $e) {
             $log('cold archive unavailable: ' . $e->getMessage());
         }
@@ -372,38 +317,18 @@ try {
         // due-job scans remain fast. User action rows are retained longer for
         // troubleshooting and are deliberately handled separately below.
         $queueCutoff = $nowUtc->modify('-' . $queueDays . ' days')->format('c');
-        $queuePrunes = ap_maintain_queue_retention_plan();
-        foreach ($queuePrunes as $queuePrune) {
+        foreach (ap_maintain_queue_retention_plan() as $queuePrune) {
+            $table = $queuePrune['table'];
             try {
-                $stateSql = implode(',', array_fill(0, count($queuePrune['states']), '?'));
-                $sql = "DELETE FROM {$queuePrune['table']} WHERE status IN ({$stateSql}) AND {$queuePrune['time']} < ?";
-                $params = array_merge($queuePrune['states'], [$queueCutoff]);
-                if ($dryRun) {
-                    $countSt = $db->prepare("SELECT COUNT(*) AS c FROM {$queuePrune['table']} WHERE status IN ({$stateSql}) AND {$queuePrune['time']} < ?");
-                    $countSt->execute($params);
-                    $n = (int) (($countSt->fetch()['c'] ?? 0));
-                    $stats['queue_rows_deleted'] += $n;
-                    $log("would_delete queue_rows table={$queuePrune['table']} count={$n} older_than={$queueCutoff}");
-                    continue;
-                }
-                try {
-                    ap_maintain_archive_expired(
-                        $db,
-                        $queuePrune['table'],
-                        $queuePrune['time'],
-                        $queuePrune['archive'],
-                        $queueCutoff,
-                        $isPostgres
-                    );
-                } catch (Throwable $e) {
-                    $log('queue cold archive skipped table=' . $queuePrune['table'] . ': ' . $e->getMessage());
-                }
-                $st = $db->prepare($sql);
-                $st->execute($params);
-                $stats['queue_rows_deleted'] += $st->rowCount();
+                if ($isPostgres && !$db->query("SELECT to_regclass('$table')")->fetchColumn()) continue;
+                $result = ap_maintain_move_archive($db, $table, $nowUtc->getTimestamp(), $queueDays, $dryRun);
+                $stats['queue_rows_deleted'] += $result['deleted'];
+                $stats['archive_conflicts'] += $result['conflicts'];
+                if ($dryRun) $log("would_delete queue_rows table={$table} count={$result['deleted']} older_than={$queueCutoff}");
+                if ($result['conflicts']) $log("archive conflicts retained table={$table} count={$result['conflicts']}");
             } catch (Throwable $e) {
-                // Older installations may not have every optional queue yet.
-                $log('queue retention skipped table=' . $queuePrune['table'] . ': ' . $e->getMessage());
+                $stats['errors']++;
+                $log("queue retention stopped table={$table} code=" . $e->getCode());
             }
         }
 
@@ -509,26 +434,15 @@ try {
         // Remote content only. Rows written by local accounts (their boosts,
         // likes, follows) are their own history: the profile Boosts tab and
         // other surfaces read them long after the remote cache expires.
-        $eventsKeepLocal = "COALESCE(actor_id, '') NOT LIKE 'https://mkultra.monster/users/%'";
-        $st = $db->prepare('SELECT COUNT(*) FROM events WHERE created_at < ? AND ' . $eventsKeepLocal);
-        $st->execute([$eventsCutoff]);
-        $n = (int) $st->fetchColumn();
-        if ($n > 0) {
-            if ($dryRun) {
-                $log("would_delete events older_than=$eventsCutoff count=$n");
-            } else {
-                try {
-                    ap_maintain_archive_expired($db, 'events', 'created_at', [], $eventsCutoff, $isPostgres, $eventsKeepLocal);
-                } catch (Throwable $e) {
-                    $log('events cold archive skipped: ' . $e->getMessage());
-                }
-                $del = $db->prepare('DELETE FROM events WHERE created_at < ? AND ' . $eventsKeepLocal);
-                $del->execute([$eventsCutoff]);
-                $stats['events_deleted'] = $del->rowCount();
-                $log("deleted events older_than=$eventsCutoff count={$stats['events_deleted']}");
-            }
-        } else {
-            $log("events prune: nothing older than $eventsCutoff");
+        try {
+            $result = ap_maintain_move_archive($db, 'events', $nowUtc->getTimestamp(), $eventsDays, $dryRun);
+            $stats['archive_conflicts'] += $result['conflicts'];
+            if (!$dryRun) $stats['events_deleted'] = $result['deleted'];
+            $log(($dryRun ? 'would_delete' : 'deleted') . " events older_than=$eventsCutoff count={$result['deleted']}");
+            if ($result['conflicts']) $log("archive conflicts retained table=events count={$result['conflicts']}");
+        } catch (Throwable $e) {
+            $stats['errors']++;
+            $log('events retention stopped code=' . $e->getCode());
         }
 
         // --- Bluesky durable post cache (same retention window as events) ---

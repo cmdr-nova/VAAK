@@ -304,6 +304,7 @@ if (session_status() === PHP_SESSION_ACTIVE && !empty($_SESSION['vaak_flash_err'
 $twoFaSetup = null;
 $twoFaRecoveryCodes = [];
 $view = preg_replace('/[^a-z_]/', '', (string) ($_GET['view'] ?? 'home')) ?: 'home';
+if ($view === 'approvals') header('Cache-Control: private, no-store');
 if (!empty($GLOBALS['vaak_guest_profile'])) {
     // Guests may only see public local profiles and shared post links,
     // never the rest of the app.
@@ -32797,7 +32798,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
               </div>
             </form>
             <?php else: ?>
-              <div class="empty" role="status"><strong><?= h($dmBskyStatus) ?>.</strong> This conversation is read-only.</div>
+              <div class="empty" data-dm-readonly="1" role="status"><strong><?= h($dmBskyStatus) ?>.</strong> This conversation is read-only.</div>
             <?php endif; ?>
         <?php elseif ($dmPeer === ''): ?>
             <div class="dm-pane-header">
@@ -33811,7 +33812,6 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
       <?php elseif ($view === 'approvals'): ?>
         <?php if (!ap_registration_current_admin(ap_db())): ?>
           <div class="empty">Admin only.</div>
-        <?php /* Retain PHP Approvals until native body includes registration controls. */ ?>
         <?php else: ?>
           <?php $registrationAccepting = ap_registration_accepting(); ?>
           <p class="meta" role="status"><?= $registrationAccepting ? 'Registration open.' : 'Registration closed.' ?> <?= ap_registration_approvals_enabled() ? 'Applications require approval before an account is created.' : 'Public applications are disabled; invites are required when registration is open.' ?> Pending applications remain reviewable.</p>
@@ -33819,27 +33819,38 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
             <button class="btn" name="action" value="<?= $registrationAccepting ? 'registration_close' : 'registration_open' ?>"><?= $registrationAccepting ? 'Close registration' : 'Reopen registration' ?></button>
           </form>
-          <?php $applicationOffset = max(0, (int) ($_GET['approval_offset'] ?? 0)); $applicationRows = ap_registration_applications_list($applicationOffset); ?>
-          <?php if ($applicationRows === []): ?><div class="empty">No applications.</div><?php endif; ?>
-          <?php foreach ($applicationRows as $application): ?>
-            <article class="card">
-              <strong><?= h((string) $application['username']) ?></strong>
-              <p><?= h((string) ($application['email'] ?? '')) ?></p>
-              <p class="meta"><?= h((string) $application['created_at']) ?> · <?= h((string) $application['status']) ?></p>
-              <?php if ($application['status'] === 'pending' && ap_registration_approvals_enabled()): ?>
-                <form method="post" action="?view=approvals">
-                  <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
-                  <input type="hidden" name="application_id" value="<?= (int) $application['id'] ?>">
-                  <button class="btn" name="action" value="registration_approve">Approve</button>
-                  <button class="btn" name="action" value="registration_reject">Reject</button>
-                </form>
-              <?php endif; ?>
-            </article>
-          <?php endforeach; ?>
-          <nav aria-label="Application pages">
-            <?php if ($applicationOffset > 0): ?><a class="btn" href="?view=approvals&amp;approval_offset=<?= max(0, $applicationOffset - 100) ?>">Previous</a><?php endif; ?>
-            <?php if (count($applicationRows) === 100): ?><a class="btn" href="?view=approvals&amp;approval_offset=<?= $applicationOffset + 100 ?>">Next</a><?php endif; ?>
-          </nav>
+          <?php $applicationOffset = max(0, (int) ($_GET['approval_offset'] ?? 0)); ?>
+          <?php /* Claude: PHP owns the registration switch in both paths. Rust renders only the cards and pager. */ ?>
+          <?php if (($approvalCards = ap_admin_native_read_body('approvals', $applicationOffset)) !== null): ?>
+            <?= $approvalCards ?>
+          <?php else: ?>
+            <?php $applicationRows = ap_registration_applications_list($applicationOffset); ?>
+            <?php if ($applicationRows === []): ?><div class="empty">No applications.</div><?php endif; ?>
+            <?php foreach ($applicationRows as $application): ?>
+              <article class="card">
+                <strong><?= h((string) $application['username']) ?></strong>
+                <p><?= h((string) ($application['email'] ?? '')) ?></p>
+                <p class="meta"><?= h((string) $application['created_at']) ?> · <?= h((string) $application['status']) ?></p>
+                <?php if ($application['status'] === 'pending'): ?>
+                  <p class="meta">Application IP · <?= h($application['application_ip'] ?? 'Unknown') ?> · VPN · <?= match ($application['vpn_hint']) {
+                      'match' => 'Possible VPN (listed range)', 'miss' => 'No known match', default => 'Unknown'
+                  } ?></p>
+                <?php endif; ?>
+                <?php if ($application['status'] === 'pending' && ap_registration_approvals_enabled()): ?>
+                  <form method="post" action="?view=approvals">
+                    <input type="hidden" name="csrf" value="<?= h(ap_auth_csrf_token()) ?>">
+                    <input type="hidden" name="application_id" value="<?= (int) $application['id'] ?>">
+                    <button class="btn" name="action" value="registration_approve">Approve</button>
+                    <button class="btn" name="action" value="registration_reject">Reject</button>
+                  </form>
+                <?php endif; ?>
+              </article>
+            <?php endforeach; ?>
+            <nav aria-label="Application pages">
+              <?php if ($applicationOffset > 0): ?><a class="btn" href="?view=approvals&amp;approval_offset=<?= max(0, $applicationOffset - 100) ?>">Previous</a><?php endif; ?>
+              <?php if (count($applicationRows) === 100): ?><a class="btn" href="?view=approvals&amp;approval_offset=<?= $applicationOffset + 100 ?>">Next</a><?php endif; ?>
+            </nav>
+          <?php endif; ?>
         <?php endif; ?>
 
       <?php elseif ($view === 'invites'): ?>

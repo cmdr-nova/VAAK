@@ -90,3 +90,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_notif_projection_updated ON ap_no
 
 -- Global signal retention cannot use the owner-first scoring indexes.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_user_signals_created ON ap_user_signals (created_at);
+
+-- Optional Asks inbox. Keep answered posts out of the maintenance index.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_asks_unanswered_created ON ap_asks (created_at) WHERE answered = 0;
+
+-- Retention starts at archival, independent of the original event time.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_cold_archive_archived ON ap_cold_archive (archived_at);

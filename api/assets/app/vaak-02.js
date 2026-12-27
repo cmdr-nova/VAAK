@@ -315,19 +315,24 @@
             // A status can arrive after the pane opened. Keep the draft
             // in memory, but remove send controls while read-only.
             const reply = workspace.querySelector('form.dm-reply-form');
-            if (reply && label) {
+            if (bskyConvo) {
+              closeReactPop();
+              const accept = workspace.querySelector('.dm-bsky-request input[value="accept"]');
+              if (accept && accept.form) accept.form.hidden = true;
+            }
+            if (reply) {
               reply.hidden = true;
               reply.querySelectorAll('button,textarea,input').forEach(el => { el.disabled = true; });
-              let notice = workspace.querySelector('[data-dm-readonly]');
-              if (!notice) {
-                notice = document.createElement('div');
-                notice.className = 'empty';
-                notice.dataset.dmReadonly = '1';
-                notice.setAttribute('role','status');
-                reply.before(notice);
-              }
-              notice.textContent = label + '. This conversation is read-only.';
             }
+            let notice = workspace.querySelector('[data-dm-readonly]');
+            if (!notice && reply) {
+              notice = document.createElement('div');
+              notice.className = 'empty';
+              notice.dataset.dmReadonly = '1';
+              notice.setAttribute('role','status');
+              reply.before(notice);
+            }
+            if (notice) notice.textContent = label + '. This conversation is read-only.';
           }
           function refreshList() {
             const list = document.getElementById('dm-conversation-list');
@@ -368,13 +373,16 @@
             fetchNew().then(refreshList);
           }, on);
           let pollTimer = 0;
+          // Give the background DID lookup time to finish before the first poll.
+          let firstThreadPoll = true;
           function schedulePoll() {
             if (pollTimer) window.clearTimeout(pollTimer);
             pollTimer = 0;
             if (!alive || (!peer && !bskyConvo) || document.visibilityState !== 'visible') return;
             pollTimer = window.setTimeout(function () {
               fetchNew().then(schedulePoll);
-            }, 15000);
+            }, bskyConvo && firstThreadPoll ? 4500 : 15000);
+            firstThreadPoll = false;
           }
           // Bluesky has no push into VAAK, so while this screen is visible the
           // list asks every 30 s (the server refreshes from Bluesky at most every 4 s).
@@ -435,6 +443,7 @@
           }
           if (thread && bskyConvo) {
             thread.addEventListener('click', function (event) {
+              if (workspace.classList.contains('dm-read-only')) return;
               const opener = event.target.closest('[data-dm-react-open]');
               if (opener) {
                 event.preventDefault();

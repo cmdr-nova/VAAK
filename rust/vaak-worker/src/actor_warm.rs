@@ -246,10 +246,11 @@ fn dm_repo_status(did: &str, body: &Value) -> Option<&'static str> {
 }
 
 fn refresh_dm_status(cfg: &Config, did: &str) {
-    // Dropping excess, best-effort cache fills keeps the ordinary warm queue
-    // moving even during outages. PHP coalesces identical jobs for 5 minutes.
+    // One full actor batch can wait without blocking profile warming. Keep
+    // both the waiting tasks and concurrent outbound lookups bounded.
+    static PENDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GET_PROFILES_BATCH);
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let Ok(slot) = SLOTS.try_acquire() else {
+    let Ok(pending) = PENDING.try_acquire() else {
         return;
     };
     if !did.starts_with("did:") || did.len() > 512 || did.chars().any(char::is_whitespace) {
@@ -258,7 +259,8 @@ fn refresh_dm_status(cfg: &Config, did: &str) {
     let did = did.to_owned();
     let redis_url = cfg.redis_url.clone();
     tokio::spawn(async move {
-        let _slot = slot;
+        let _pending = pending;
+        let Ok(_slot) = SLOTS.acquire().await else { return };
         let lookup = async {
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -279,7 +281,7 @@ fn refresh_dm_status(cfg: &Config, did: &str) {
             if let Some(state) = dm_repo_status(&did, &serde_json::from_slice(&bytes)?) {
                 let mut cache = redis_util::connect(&redis_url).await?;
                 let key = format!("vaak:dm-repo:v1:{}", sha256_hex(&did));
-                redis_util::json_set(&mut cache, &key, &json!({"did":did,"status":state}), 900)
+                redis_util::json_set(&mut cache, &key, &json!({"did":did,"status":state,"checked_at":chrono::Utc::now().timestamp()}), 900)
                     .await?;
             }
             Ok(())

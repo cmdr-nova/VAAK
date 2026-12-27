@@ -376,6 +376,8 @@ function ap_maintain_cache_prune_spec(string $command): array
     return match ($command) {
         'masto-status-key-prune' => ['masto_status_keys', 'expires_at',
             'owner_user_id, key_hash', 0, 'VAAK_RUST_MASTO_STATUS_KEY_PRUNE'],
+        'cold-archive-prune' => ['ap_cold_archive', 'archived_at', 'id', null, 'VAAK_RUST_COLD_ARCHIVE_PRUNE'],
+        'ask-prune' => ['ap_asks', 'created_at', 'id', 2, 'VAAK_RUST_ASK_PRUNE'],
         'signal-prune' => ['ap_user_signals', 'created_at', 'id', 90, 'VAAK_RUST_SIGNAL_PRUNE'],
         'preview-prune' => ['link_preview_cards', 'expires_at', 'url', 0, 'VAAK_RUST_PREVIEW_PRUNE'],
         'notification-projection-prune' => ['ap_notification_projection', 'updated_at',
@@ -384,7 +386,19 @@ function ap_maintain_cache_prune_spec(string $command): array
     };
 }
 
-function ap_maintain_cache_prune_native(PDO $db, int $now, string $command): ?int
+// Only ID-based history drains through the starting high-water mark.
+function ap_maintain_prune_history(string $command): bool
+{
+    return in_array($command, ['signal-prune', 'ask-prune', 'cold-archive-prune'], true);
+}
+
+function ap_maintain_archive_days(?int $days): int
+{
+    if ($days === null || $days < 30 || $days > 1825) throw new InvalidArgumentException('Invalid archive retention');
+    return $days;
+}
+
+function ap_maintain_cache_prune_native(PDO $db, int $now, string $command, ?int $archiveDays = null): ?int
 {
     [$table, , , , $flag] = ap_maintain_cache_prune_spec($command);
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
@@ -392,23 +406,29 @@ function ap_maintain_cache_prune_native(PDO $db, int $now, string $command): ?in
         || getenv($flag) === '0') return null;
     require_once __DIR__ . '/ap-rust-worker-bridge.php';
     $id = $db->query("SELECT pg_backend_pid(), '$table'::regclass::oid")->fetch(PDO::FETCH_NUM);
-    $result = ap_rust_worker_exchange($command, [
+    $args = [
         '--backend', (string) $id[0], '--table', (string) $id[1], '--now', (string) $now,
-    ], static fn () => throw new RuntimeException('Unexpected cache operation'));
+    ];
+    if ($command === 'cold-archive-prune') {
+        $args[] = '--days';
+        $args[] = (string) ap_maintain_archive_days($archiveDays);
+    }
+    $result = ap_rust_worker_exchange($command, $args, static fn () => throw new RuntimeException('Unexpected cache operation'));
     if ($result === null) return null;
     $deleted = $result['deleted'] ?? null;
-    if (!is_int($deleted) || $deleted < 0 || ($command !== 'signal-prune' && $deleted > 10000)) {
+    if (!is_int($deleted) || $deleted < 0 || (!ap_maintain_prune_history($command) && $deleted > 10000)) {
         throw new RuntimeException('Invalid cache prune count');
     }
     return $deleted;
 }
 
-function ap_maintain_cache_prune(PDO $db, int $now, bool $dryRun, string $command): int
+function ap_maintain_cache_prune(PDO $db, int $now, bool $dryRun, string $command, ?int $archiveDays = null): int
 {
     if ($now <= 0 || $now > time()) throw new InvalidArgumentException('Invalid maintenance cutoff');
     [, , , $days] = ap_maintain_cache_prune_spec($command);
+    if ($command === 'cold-archive-prune') $days = ap_maintain_archive_days($archiveDays);
     if (!$dryRun) {
-        $native = ap_maintain_cache_prune_native($db, $now, $command);
+        $native = ap_maintain_cache_prune_native($db, $now, $command, $archiveDays);
         if ($native !== null) return $native;
     }
     // Status reservations use Unix seconds and expire at equality, exactly
@@ -425,17 +445,17 @@ function ap_maintain_cache_prune_pdo(PDO $db, string $target, string|int $stamp,
         default => ap_maintain_cache_prune_spec($target),
     };
     $expired = $target === 'masto-status-key-prune' ? "$clock <= ?" : "$clock < ?";
+    if ($target === 'ask-prune') $expired = "answered = 0 AND $expired";
     if ($dryRun) {
         $st = $db->prepare("SELECT COUNT(*) FROM $table WHERE $expired");
         $st->execute([$stamp]);
         return (int) $st->fetchColumn();
     }
-    // Claude: retain the full 90-day signal window, including equality. Drain
-    // older history in pages up to the initial maximum ID, as in cache_prune.rs.
-    $signals = $target === 'signal-prune';
+    // Drain retained history and expired private Asks through the initial maximum ID.
+    $drain = ap_maintain_prune_history($target);
     $bound = '';
-    if ($signals) {
-        $high = (int) $db->query('SELECT COALESCE(MAX(id),0) FROM ap_user_signals')->fetchColumn();
+    if ($drain) {
+        $high = (int) $db->query("SELECT COALESCE(MAX(id),0) FROM $table")->fetchColumn();
         $bound = " AND id <= $high";
     }
     $select = "SELECT $keys FROM $table WHERE $expired$bound ORDER BY $clock LIMIT 500";
@@ -445,7 +465,7 @@ function ap_maintain_cache_prune_pdo(PDO $db, string $target, string|int $stamp,
         : "DELETE FROM $table WHERE $expired AND ($keys) IN ($select)";
     $st = $db->prepare($sql);
     $deleted = 0;
-    for ($pass = 0; $signals || $pass < 20; $pass++) {
+    for ($pass = 0; $drain || $pass < 20; $pass++) {
         $st->execute([$stamp, $stamp]);
         $deleted += $st->rowCount();
         if ($st->rowCount() < 500) break;

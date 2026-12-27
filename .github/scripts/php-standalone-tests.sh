@@ -96,6 +96,7 @@ php_tests=(
   api/bin/bsky-list-delete-sync-smoke.php
   api/bin/bsky-reply-parent-pending-smoke.php
   api/bin/bsky-observations-prune-smoke.php
+  api/bin/cleanup-worker-rollback.php
   api/bin/maintenance-cache-smoke.php
   api/bin/session-prune-smoke.php
   api/bin/bsky-appview-takedown-smoke.php
@@ -193,6 +194,7 @@ php_tests=(
   api/bin/inbox-signature-smoke.php
   api/bin/inbox-ownership-smoke.php
   api/bin/inbox-flood-smoke.php
+  api/bin/approval-network-smoke.php
   api/bin/inbox-quote-notify-dedupe-smoke.php
   api/bin/webpush-local-reply-dedupe-smoke.php
   api/bin/library-deletion-smoke.php
@@ -331,6 +333,7 @@ node_tests=(
   api/bin/paste-media-regression.js
   api/bin/home-feed-chip-regression.js
   api/bin/compose-quote-reset-regression.js
+  api/bin/bsky-dm-status-regression.js
   api/bin/bsky-reply-no-mention-regression.js
   api/bin/search-refresh-leave-regression.js
 )
