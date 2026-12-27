@@ -69,6 +69,19 @@ verify_score(array_column(array_column($items, 'account'), 'uri') === array_map(
     static fn($name) => "https://test/$name", ['mixed','fresh','fatigue','read','liked','clicked']
 ), 'final ranking, hidden account and impression-only exclusion');
 verify_score($items[2]['sources'] === ['global'] && $items[0]['source'] === 'recent_interactions', 'source labels');
+
+require_once dirname(__DIR__) . '/ap-maintain-cache.php';
+$add('boundary', 'like', 1, 90);
+$before = ap_signal_suggestion_scores($db, 7, $now);
+verify_score(isset($before['https://test/boundary']), '90-day boundary contributes');
+verify_score(ap_maintain_cache_prune($db,$now,true,'signal-prune') === 1, 'count history beyond 90 days');
+verify_score(ap_maintain_cache_prune($db,$now,false,'signal-prune') === 1, 'remove only expired history');
+verify_score(ap_signal_suggestion_scores($db, 7, $now) === $before, 'retention preserves scoring and decay');
+$oldClick = $db->prepare("SELECT count(*) FROM ap_user_signals WHERE signal_type='click' AND created_at=?");
+$oldClick->execute([gmdate('c', $now - 15 * 86400)]);
+verify_score((int)$oldClick->fetchColumn() === 1,
+    '15-day click remains stored outside passive scoring window');
+
 // Real card order after mixing the three historical sources and live signals.
 $db->exec('DELETE FROM ap_user_signals; DELETE FROM events;
     CREATE TABLE masto_favourites(id INTEGER PRIMARY KEY, owner_user_id INTEGER, target_actor TEXT, created_at TEXT);

@@ -369,48 +369,83 @@ function ap_search_fts_forget_missing(): int
 
 // Claude: the timer owns a single UTC cutoff. Only a pre-dispatch failure
 // permits fallback. Never replay committed pages after a worker interruption.
-function ap_maintain_preview_prune_native(PDO $db, int $now): ?int
+// All identifiers below come from this fixed list. Projection ownership is
+// (owner_user_id, notification_id), even when two accounts see the same event.
+function ap_maintain_cache_prune_spec(string $command): array
 {
+    return match ($command) {
+        'masto-status-key-prune' => ['masto_status_keys', 'expires_at',
+            'owner_user_id, key_hash', 0, 'VAAK_RUST_MASTO_STATUS_KEY_PRUNE'],
+        'signal-prune' => ['ap_user_signals', 'created_at', 'id', 90, 'VAAK_RUST_SIGNAL_PRUNE'],
+        'preview-prune' => ['link_preview_cards', 'expires_at', 'url', 0, 'VAAK_RUST_PREVIEW_PRUNE'],
+        'notification-projection-prune' => ['ap_notification_projection', 'updated_at',
+            'owner_user_id, notification_id', 30, 'VAAK_RUST_NOTIFICATION_PROJECTION_PRUNE'],
+        default => throw new InvalidArgumentException('Unknown cache prune command'),
+    };
+}
+
+function ap_maintain_cache_prune_native(PDO $db, int $now, string $command): ?int
+{
+    [$table, , , , $flag] = ap_maintain_cache_prune_spec($command);
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
         || !str_starts_with((string) getenv('AP_DB_DSN'), 'pgsql:')
-        || getenv('VAAK_RUST_PREVIEW_PRUNE') === '0') return null;
+        || getenv($flag) === '0') return null;
     require_once __DIR__ . '/ap-rust-worker-bridge.php';
-    $id = $db->query("SELECT pg_backend_pid(), 'link_preview_cards'::regclass::oid")->fetch(PDO::FETCH_NUM);
-    $result = ap_rust_worker_exchange('preview-prune', [
+    $id = $db->query("SELECT pg_backend_pid(), '$table'::regclass::oid")->fetch(PDO::FETCH_NUM);
+    $result = ap_rust_worker_exchange($command, [
         '--backend', (string) $id[0], '--table', (string) $id[1], '--now', (string) $now,
-    ], static fn () => throw new RuntimeException('Unexpected preview operation'));
+    ], static fn () => throw new RuntimeException('Unexpected cache operation'));
     if ($result === null) return null;
     $deleted = $result['deleted'] ?? null;
-    if (!is_int($deleted) || $deleted < 0 || $deleted > 10000) {
-        throw new RuntimeException('Invalid preview prune count');
+    if (!is_int($deleted) || $deleted < 0 || ($command !== 'signal-prune' && $deleted > 10000)) {
+        throw new RuntimeException('Invalid cache prune count');
     }
     return $deleted;
 }
 
-function ap_maintain_preview_prune(PDO $db, int $now, bool $dryRun): int
+function ap_maintain_cache_prune(PDO $db, int $now, bool $dryRun, string $command): int
 {
-    if ($now <= 0 || $now > time()) throw new InvalidArgumentException('Invalid preview cutoff');
-    $stamp = gmdate('c', $now);
+    if ($now <= 0 || $now > time()) throw new InvalidArgumentException('Invalid maintenance cutoff');
+    [, , , $days] = ap_maintain_cache_prune_spec($command);
+    if (!$dryRun) {
+        $native = ap_maintain_cache_prune_native($db, $now, $command);
+        if ($native !== null) return $native;
+    }
+    // Status reservations use Unix seconds and expire at equality, exactly
+    // like the claim path. The other timers compare canonical UTC strings.
+    $stamp = $command === 'masto-status-key-prune' ? $now : gmdate('c', $now - $days * 86400);
+    return ap_maintain_cache_prune_pdo($db, $command, $stamp, $dryRun);
+}
+
+function ap_maintain_cache_prune_pdo(PDO $db, string $target, string|int $stamp, bool $dryRun): int
+{
+    [$table, $clock, $keys] = match ($target) {
+        'emoji' => ['remote_custom_emojis', 'updated_at', 'host, shortcode'],
+        'emoji-meta' => ['remote_emoji_host_meta', 'fetched_at', 'host'],
+        default => ap_maintain_cache_prune_spec($target),
+    };
+    $expired = $target === 'masto-status-key-prune' ? "$clock <= ?" : "$clock < ?";
     if ($dryRun) {
-        $st = $db->prepare('SELECT COUNT(*) FROM link_preview_cards WHERE expires_at < ?');
+        $st = $db->prepare("SELECT COUNT(*) FROM $table WHERE $expired");
         $st->execute([$stamp]);
         return (int) $st->fetchColumn();
     }
-    $native = ap_maintain_preview_prune_native($db, $now);
-    if ($native !== null) return $native;
-
-    // Same 500 x 20 limit for rollback and SQLite diagnostics.
+    // Claude: retain the full 90-day signal window, including equality. Drain
+    // older history in pages up to the initial maximum ID, as in cache_prune.rs.
+    $signals = $target === 'signal-prune';
+    $bound = '';
+    if ($signals) {
+        $high = (int) $db->query('SELECT COALESCE(MAX(id),0) FROM ap_user_signals')->fetchColumn();
+        $bound = " AND id <= $high";
+    }
+    $select = "SELECT $keys FROM $table WHERE $expired$bound ORDER BY $clock LIMIT 500";
     $sql = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql'
-        ? 'WITH expired AS MATERIALIZED (
-               SELECT url FROM link_preview_cards WHERE expires_at < ?
-               ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED
-           )
-           DELETE FROM link_preview_cards c USING expired e WHERE c.url=e.url AND c.expires_at < ?'
-        : 'DELETE FROM link_preview_cards WHERE expires_at < ? AND url IN (
-               SELECT url FROM link_preview_cards WHERE expires_at < ? ORDER BY expires_at LIMIT 500)';
+        ? "WITH expired AS MATERIALIZED ($select FOR UPDATE SKIP LOCKED)
+           DELETE FROM $table WHERE $expired AND ($keys) IN (SELECT $keys FROM expired)"
+        : "DELETE FROM $table WHERE $expired AND ($keys) IN ($select)";
     $st = $db->prepare($sql);
     $deleted = 0;
-    for ($pass = 0; $pass < 20; $pass++) {
+    for ($pass = 0; $signals || $pass < 20; $pass++) {
         $st->execute([$stamp, $stamp]);
         $deleted += $st->rowCount();
         if ($st->rowCount() < 500) break;
@@ -452,33 +487,9 @@ function ap_maintain_emoji_prune(PDO $db, int $now, int $days, bool $dryRun): ar
         if ($native !== null) return $native;
     }
 
-    // Full dry counts and bounded fallback. Identifiers are fixed here.
     $stamp = gmdate('c', $now - $days * 86400);
-    $pg = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
-    $counts = [];
-    foreach ([
-        ['remote_custom_emojis', 'updated_at', 'host, shortcode'],
-        ['remote_emoji_host_meta', 'fetched_at', 'host'],
-    ] as [$table, $clock, $keys]) {
-        if ($dryRun) {
-            $st = $db->prepare("SELECT COUNT(*) FROM $table WHERE $clock < ?");
-            $st->execute([$stamp]);
-            $counts[] = (int) $st->fetchColumn();
-            continue;
-        }
-        $select = "SELECT $keys FROM $table WHERE $clock < ? ORDER BY $clock LIMIT 500";
-        $sql = $pg
-            ? "WITH stale AS MATERIALIZED ($select FOR UPDATE SKIP LOCKED)
-               DELETE FROM $table WHERE $clock < ? AND ($keys) IN (SELECT $keys FROM stale)"
-            : "DELETE FROM $table WHERE $clock < ? AND ($keys) IN ($select)";
-        $st = $db->prepare($sql);
-        $deleted = 0;
-        for ($pass = 0; $pass < 20; $pass++) {
-            $st->execute([$stamp, $stamp]);
-            $deleted += $st->rowCount();
-            if ($st->rowCount() < 500) break;
-        }
-        $counts[] = $deleted;
-    }
-    return $counts;
+    return [
+        ap_maintain_cache_prune_pdo($db, 'emoji', $stamp, $dryRun),
+        ap_maintain_cache_prune_pdo($db, 'emoji-meta', $stamp, $dryRun),
+    ];
 }

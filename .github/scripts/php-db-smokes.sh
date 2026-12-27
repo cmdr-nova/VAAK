@@ -116,6 +116,19 @@ psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_emoji_fixture'
 AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
   EMOJI_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_emoji_fixture" \
   "$runner" api/bin/emoji-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_projection_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  PROJECTION_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_projection_fixture" \
+  "$runner" api/bin/notification-projection-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_key_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  STATUS_KEY_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_key_fixture" \
+  "$runner" api/bin/masto-status-key-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_signal_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  SIGNAL_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_signal_fixture" \
+  "$runner" api/bin/signal-prune-rust-smoke.php
+PROJECTION_WRITE_TEST_DSN="$AP_DB_DSN" "$runner" api/bin/notif-projection-batch-smoke.php
 MAINTENANCE_TEST_PG_DSN="$AP_DB_DSN" "$runner" api/bin/maintenance-cache-smoke.php
 VAAK_WORKER_BIN="$worker_bin" FOLLOW_FALLBACK_TEST_DSN="$AP_DB_DSN" "$runner" api/bin/follow-fallback-smoke.php
 php .github/scripts/pg-ci-schema.php

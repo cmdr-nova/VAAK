@@ -225,6 +225,7 @@ php_tests=(
   api/bin/notif-deleted-undo-mute-smoke.php
   api/bin/masto-local-acct-smoke.php
   api/bin/notif-list-epoch-smoke.php
+  api/bin/notif-projection-batch-smoke.php
   api/bin/notif-page-speed-smoke.php
   api/bin/notif-embed-audience-smoke.php
   api/bin/profile-instance-refresh-smoke.php

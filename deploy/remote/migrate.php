@@ -783,6 +783,16 @@ function vaak_migrate_recommendation_indexes(PDO $db, ?string $apiRoot = null): 
 function vaak_migrate_cpu_index_specs(): array
 {
     return [
+        'idx_ap_user_signals_created' => [
+            'table' => 'ap_user_signals',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_user_signals_created ON ap_user_signals (created_at)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_user_signals_created',
+        ],
+        'idx_ap_notif_projection_updated' => [
+            'table' => 'ap_notification_projection',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_notif_projection_updated ON ap_notification_projection (updated_at)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_notif_projection_updated',
+        ],
         'idx_remote_custom_emojis_updated_at' => [
             'table' => 'remote_custom_emojis',
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_custom_emojis_updated_at ON remote_custom_emojis (updated_at)',
@@ -1018,6 +1028,8 @@ function vaak_migrate_cpu_indexes(PDO $db): void
         }
         $action = vaak_migrate_notification_index_plan($tableExists, $valid);
         if ($action === 'missing-table') {
+            // The rebuildable projection is optional on older installations.
+            if ($spec['table'] === 'ap_notification_projection') continue;
             // bsky_posts is already required by the home Bluesky indexes.
             // Observations are created on first Bluesky use; skip until then.
             if ($spec['table'] === 'bsky_post_observations' || $spec['table'] === 'nostr_events' || $spec['table'] === 'bsky_actor_profiles') {

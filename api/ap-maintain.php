@@ -322,12 +322,11 @@ try {
     if (!$vacuumOnly) {
         // Key expiry is enforced on writes even when maintenance is delayed.
         try {
-            $sql = $dryRun ? 'SELECT COUNT(*) FROM masto_status_keys' : 'DELETE FROM masto_status_keys';
-            $st = $db->prepare($sql . ' WHERE expires_at <= ?');
-            $st->execute([time()]);
-            $stats['masto_status_keys_expired'] = $dryRun ? (int)$st->fetchColumn() : $st->rowCount();
+            $expired = ap_maintain_cache_prune($db, time(), $dryRun, 'masto-status-key-prune');
+            $stats['masto_status_keys_expired'] = $expired;
+            if (!$dryRun && $expired === 10000) $log('masto_status_keys cap_reached=1');
         } catch (Throwable $e) {
-            $log('Status key cleanup skipped: ' . $e->getMessage());
+            $log('Status key cleanup skipped: ' . $e->getCode());
         }
 
         // Unanswered Asks are intentionally temporary. They are private inbox
@@ -408,21 +407,13 @@ try {
             }
         }
 
-        // Signals are only useful for recent personalization. Keep this bounded
-        // so long-lived instances do not accumulate an unindexed event log.
+        // The scoring windows and decay stay independent of scheduled retention.
         try {
-            $signalCutoff = $nowUtc->modify('-90 days')->format('c');
-            if ($dryRun) {
-                $st = $db->prepare('SELECT COUNT(*) FROM ap_user_signals WHERE created_at < ?');
-                $st->execute([$signalCutoff]);
-                $stats['signal_rows_deleted'] += (int) $st->fetchColumn();
-            } else {
-                $st = $db->prepare('DELETE FROM ap_user_signals WHERE created_at < ?');
-                $st->execute([$signalCutoff]);
-                $stats['signal_rows_deleted'] += $st->rowCount();
-            }
+            $n = ap_maintain_cache_prune($db, $nowUtc->getTimestamp(), $dryRun, 'signal-prune');
+            $stats['signal_rows_deleted'] += $n;
+            $log(($dryRun ? 'would_delete' : 'deleted') . " ap_user_signals count=$n older_than_days=90");
         } catch (Throwable $e) {
-            $log('signal retention skipped: ' . $e->getMessage());
+            $log('signal retention skipped: ' . $e->getCode());
         }
 
         // --- Optional per-account local post retention ---
@@ -614,20 +605,14 @@ try {
         // mentions/events retention and privacy checks remain independent.
         try {
             $projectionCutoff = $nowUtc->modify('-30 days')->format('c');
-            $st = $db->prepare('SELECT COUNT(*) FROM ap_notification_projection WHERE updated_at < ?');
-            $st->execute([$projectionCutoff]);
-            $n = (int) $st->fetchColumn();
-            if ($n > 0) {
-                if ($dryRun) {
-                    $log("would_delete notification_projection older_than=$projectionCutoff count=$n");
-                } else {
-                    $del = $db->prepare('DELETE FROM ap_notification_projection WHERE updated_at < ?');
-                    $del->execute([$projectionCutoff]);
-                    $stats['notification_projection_deleted'] = $del->rowCount();
-                    $log("deleted notification_projection count={$stats['notification_projection_deleted']}");
-                }
+            $n = ap_maintain_cache_prune($db, $nowUtc->getTimestamp(), $dryRun, 'notification-projection-prune');
+            if (!$dryRun) $stats['notification_projection_deleted'] = $n;
+            if ($n === 0) {
+                $log('notification projection prune: no eligible rows');
+            } elseif ($dryRun) {
+                $log("would_delete notification_projection older_than=$projectionCutoff count=$n");
             } else {
-                $log('notification projection prune: nothing stale');
+                $log("deleted notification_projection count=$n" . ($n === 10000 ? ' cap_reached=1' : ''));
             }
         } catch (Throwable $e) {
             // Older installations may not have the optional projection yet.
@@ -816,7 +801,7 @@ try {
 
         // --- Expired link preview cards ---
         try {
-            $cards = ap_maintain_preview_prune($db, $nowUtc->getTimestamp(), $dryRun);
+            $cards = ap_maintain_cache_prune($db, $nowUtc->getTimestamp(), $dryRun, 'preview-prune');
             if ($dryRun) {
                 $log("would_delete link_preview_cards expired count=$cards");
             } else {

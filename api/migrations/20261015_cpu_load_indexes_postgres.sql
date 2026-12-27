@@ -84,3 +84,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_username_prefix
 -- Scheduled remote emoji cleanup. Build only from the deploy migration.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_custom_emojis_updated_at ON remote_custom_emojis (updated_at);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_emoji_host_meta_fetched_at ON remote_emoji_host_meta (fetched_at);
+
+-- Scheduled notification cache retention, when the projection is installed.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_notif_projection_updated ON ap_notification_projection (updated_at);
+
+-- Global signal retention cannot use the owner-first scoring indexes.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_user_signals_created ON ap_user_signals (created_at);
