@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.178.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.178.0) - 2026-12-27
+
+### ✨ Features
+* Move daily retention to Rust and preserve remote identities and active sessions by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/653
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.177.0...v0.178.0
+
 ## [0.177.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.177.0) - 2026-12-27
 
 ### ✨ Features
