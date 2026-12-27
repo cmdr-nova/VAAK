@@ -1958,6 +1958,77 @@ function ap_signed_get(string $url): ?string
     return is_string($r['body'] ?? null) ? $r['body'] : null;
 }
 
+// Claude: tmp_prune.rs and ap_tmp_cache_rollback lock the existing inode
+// through unlink. An open descriptor can already be detached when flock wins.
+// Reopen on replacement. Never hold the lock across a fetch or Redis call.
+/** @return resource|null */
+function ap_inbox_key_cache_lock(string $path)
+{
+    // Bound contention on the inbox path. Never overwrite an unlocked entry.
+    $deadline = hrtime(true) + 20_000_000;
+    do {
+        clearstatcache(true, $path);
+        $before = @lstat($path);
+        if (!$before || ($before['mode'] & 0170000) !== 0100000 || $before['nlink'] !== 1) return null;
+        $file = @fopen($path, 'rb');
+        if (!$file) return null;
+        if (!@flock($file, LOCK_EX | LOCK_NB, $busy)) {
+            fclose($file);
+            if (!$busy) return null;
+            usleep(500);
+            continue;
+        }
+        clearstatcache(true, $path);
+        $current = @lstat($path);
+        $held = fstat($file);
+        if ($held && $current && ($current['mode'] & 0170000) === 0100000 && $held['nlink'] === 1
+            && $current['dev'] === $held['dev'] && $current['ino'] === $held['ino']) {
+            return $file;
+        }
+        fclose($file);
+    } while (hrtime(true) < $deadline);
+    return null;
+}
+
+// Stage in the cache directory so unlocked readers only see complete values.
+// Only publication and invalidation need the per-file lock.
+function ap_inbox_key_cache_publish(string $path, string $value): bool
+{
+    $dir = dirname($path);
+    if (is_link($dir) || !is_dir($dir)) return false;
+    $tmp = @tempnam($dir, '.vaak-key-refresh-');
+    if ($tmp === false) return false;
+    try {
+        if (dirname($tmp) !== realpath($dir) || @file_put_contents($tmp, $value) !== strlen($value)) return false;
+        $file = ap_inbox_key_cache_lock($path);
+        // Atomic create only. If cleanup won, publish the complete value.
+        // If another writer won or still holds the lock, leave its file alone.
+        if (!$file) return @link($tmp, $path);
+        try {
+            if (!@rename($tmp, $path)) return false;
+            $tmp = null;
+            clearstatcache(true, $path);
+            return true;
+        } finally {
+            fclose($file);
+        }
+    } finally {
+        if ($tmp !== null) @unlink($tmp);
+    }
+}
+
+function ap_inbox_key_cache_remove(string $path, ?int $expiredAt = null): void
+{
+    $file = ap_inbox_key_cache_lock($path);
+    if (!$file) return;
+    try {
+        $stat = fstat($file);
+        if ($stat && ($expiredAt === null || $stat['mtime'] <= $expiredAt)) @unlink($path);
+    } finally {
+        fclose($file);
+    }
+}
+
 function ap_key_neg_cache_path(string $keyId): string
 {
     return AP_INBOX_KEY_CACHE_DIR . '/' . hash('sha256', $keyId) . '.neg';
@@ -1972,9 +2043,11 @@ function ap_key_neg_cache_get(string $keyId): ?array
     if (!is_file($path)) {
         return ap_key_neg_cache_shared_get($keyId);
     }
-    if ((time() - filemtime($path)) >= AP_INBOX_KEY_NEG_CACHE_TTL) {
-        @unlink($path);
-        return null;
+    $cutoff = time() - AP_INBOX_KEY_NEG_CACHE_TTL;
+    if (@filemtime($path) <= $cutoff) {
+        ap_inbox_key_cache_remove($path, $cutoff);
+        clearstatcache(true, $path);
+        if (@filemtime($path) <= $cutoff) return null;
     }
     $raw = @file_get_contents($path);
     if (!is_string($raw) || $raw === '') {
@@ -2003,7 +2076,7 @@ function ap_key_neg_cache_set(string $keyId, string $reason, int $httpStatus = 0
         'keyId' => $keyId,
     ], JSON_UNESCAPED_SLASHES);
     if (is_string($payload)) {
-        @file_put_contents(ap_key_neg_cache_path($keyId), $payload);
+        ap_inbox_key_cache_publish(ap_key_neg_cache_path($keyId), $payload);
         ap_key_neg_cache_shared('set', $keyId, $payload);
     }
 }
@@ -2062,9 +2135,7 @@ function ap_inbox_forget_actor_pubkey(string $keyId): void
         return;
     }
     $cacheFile = AP_INBOX_KEY_CACHE_DIR . '/' . hash('sha256', $keyId) . '.pem';
-    if (is_file($cacheFile)) {
-        @unlink($cacheFile);
-    }
+    ap_inbox_key_cache_remove($cacheFile);
     if (ap_inbox_rust_accept_enabled() && function_exists('ap_redis_delete')) {
         ap_redis_delete(ap_inbox_rust_key_mirror_key($keyId));
     }
@@ -2345,18 +2416,15 @@ function ap_fetch_actor_pubkey(string $keyId, bool $bypassCache = false): ?strin
             continue;
         }
 
-        @file_put_contents($cacheFile, $pem);
+        ap_inbox_key_cache_publish($cacheFile, $pem);
         $owner = ap_extract_pubkey_owner($data);
         if ($owner !== null) {
-            @file_put_contents(ap_key_owner_cache_path($keyId), $owner);
+            ap_inbox_key_cache_publish(ap_key_owner_cache_path($keyId), $owner);
         } else {
-            @unlink(ap_key_owner_cache_path($keyId));
+            ap_inbox_key_cache_remove(ap_key_owner_cache_path($keyId));
         }
         // Clear any stale negative cache on success
-        $negPath = ap_key_neg_cache_path($keyId);
-        if (is_file($negPath)) {
-            @unlink($negPath);
-        }
+        ap_inbox_key_cache_remove(ap_key_neg_cache_path($keyId));
         ap_key_neg_cache_shared('del', $keyId);
         ap_log('key_fetch_ok keyId=' . ap_short($keyId) . ' via=' . ap_short($fetchUrl, 80) . ' http=' . $status);
         return $pem;

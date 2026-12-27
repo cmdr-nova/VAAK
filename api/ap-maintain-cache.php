@@ -376,7 +376,15 @@ function ap_maintain_cache_prune_spec(string $command): array
     return match ($command) {
         'masto-status-key-prune' => ['masto_status_keys', 'expires_at',
             'owner_user_id, key_hash', 0, 'VAAK_RUST_MASTO_STATUS_KEY_PRUNE'],
+        'oauth-revoked-prune' => ['oauth_tokens', 'revoked_at', 'id', null, 'VAAK_RUST_OAUTH_PRUNE'],
+        'oauth-expired-prune' => ['oauth_tokens', 'expires_at', 'id', 0, 'VAAK_RUST_OAUTH_PRUNE'],
+        'deleted-mentions-prune' => ['mentions', 'deleted_at', 'id', null, 'VAAK_RUST_SOFT_DELETE_PRUNE'],
+        'deleted-dms-prune' => ['direct_messages', 'deleted_at', 'id', null, 'VAAK_RUST_SOFT_DELETE_PRUNE'],
         'cold-archive-prune' => ['ap_cold_archive', 'archived_at', 'id', null, 'VAAK_RUST_COLD_ARCHIVE_PRUNE'],
+        'home-exempt-prune' => ['ap_home_suppression', 'owner_user_id, actor_id',
+            'owner_user_id, actor_id', 0, 'VAAK_RUST_HOME_SUPPRESSION_PRUNE'],
+        'home-suppression-prune' => ['ap_home_suppression', 'suppressed_until',
+            'owner_user_id, actor_id', 0, 'VAAK_RUST_HOME_SUPPRESSION_PRUNE'],
         'ask-prune' => ['ap_asks', 'created_at', 'id', 2, 'VAAK_RUST_ASK_PRUNE'],
         'signal-prune' => ['ap_user_signals', 'created_at', 'id', 90, 'VAAK_RUST_SIGNAL_PRUNE'],
         'preview-prune' => ['link_preview_cards', 'expires_at', 'url', 0, 'VAAK_RUST_PREVIEW_PRUNE'],
@@ -389,18 +397,28 @@ function ap_maintain_cache_prune_spec(string $command): array
 // Only ID-based history drains through the starting high-water mark.
 function ap_maintain_prune_history(string $command): bool
 {
-    return in_array($command, ['signal-prune', 'ask-prune', 'cold-archive-prune'], true);
+    return in_array($command, ['signal-prune', 'ask-prune', 'cold-archive-prune',
+        'deleted-mentions-prune', 'deleted-dms-prune', 'oauth-revoked-prune', 'oauth-expired-prune'], true);
 }
 
-function ap_maintain_archive_days(?int $days): int
+function ap_maintain_retention_days(string $command, ?int $days): int
 {
-    if ($days === null || $days < 30 || $days > 1825) throw new InvalidArgumentException('Invalid archive retention');
+    [$min, $max] = match ($command) {
+        'cold-archive-prune' => [30, 1825],
+        'deleted-mentions-prune', 'deleted-dms-prune', 'oauth-revoked-prune' => [7, 180],
+        default => throw new InvalidArgumentException('Unexpected retention command'),
+    };
+    if ($days === null || $days < $min || $days > $max) {
+        if ($command === 'oauth-revoked-prune') throw new InvalidArgumentException('Invalid OAuth retention');
+        throw new InvalidArgumentException($command === 'cold-archive-prune'
+            ? 'Invalid archive retention' : 'Invalid soft-delete retention');
+    }
     return $days;
 }
 
-function ap_maintain_cache_prune_native(PDO $db, int $now, string $command, ?int $archiveDays = null): ?int
+function ap_maintain_cache_prune_native(PDO $db, int $now, string $command, ?int $retentionDays = null): ?int
 {
-    [$table, , , , $flag] = ap_maintain_cache_prune_spec($command);
+    [$table, , , $days, $flag] = ap_maintain_cache_prune_spec($command);
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
         || !str_starts_with((string) getenv('AP_DB_DSN'), 'pgsql:')
         || getenv($flag) === '0') return null;
@@ -409,9 +427,9 @@ function ap_maintain_cache_prune_native(PDO $db, int $now, string $command, ?int
     $args = [
         '--backend', (string) $id[0], '--table', (string) $id[1], '--now', (string) $now,
     ];
-    if ($command === 'cold-archive-prune') {
+    if ($days === null) {
         $args[] = '--days';
-        $args[] = (string) ap_maintain_archive_days($archiveDays);
+        $args[] = (string) ap_maintain_retention_days($command, $retentionDays);
     }
     $result = ap_rust_worker_exchange($command, $args, static fn () => throw new RuntimeException('Unexpected cache operation'));
     if ($result === null) return null;
@@ -422,13 +440,13 @@ function ap_maintain_cache_prune_native(PDO $db, int $now, string $command, ?int
     return $deleted;
 }
 
-function ap_maintain_cache_prune(PDO $db, int $now, bool $dryRun, string $command, ?int $archiveDays = null): int
+function ap_maintain_cache_prune(PDO $db, int $now, bool $dryRun, string $command, ?int $retentionDays = null): int
 {
     if ($now <= 0 || $now > time()) throw new InvalidArgumentException('Invalid maintenance cutoff');
     [, , , $days] = ap_maintain_cache_prune_spec($command);
-    if ($command === 'cold-archive-prune') $days = ap_maintain_archive_days($archiveDays);
+    if ($days === null) $days = ap_maintain_retention_days($command, $retentionDays);
     if (!$dryRun) {
-        $native = ap_maintain_cache_prune_native($db, $now, $command, $archiveDays);
+        $native = ap_maintain_cache_prune_native($db, $now, $command, $retentionDays);
         if ($native !== null) return $native;
     }
     // Status reservations use Unix seconds and expire at equality, exactly
@@ -439,6 +457,10 @@ function ap_maintain_cache_prune(PDO $db, int $now, bool $dryRun, string $comman
 
 function ap_maintain_cache_prune_pdo(PDO $db, string $target, string|int $stamp, bool $dryRun): int
 {
+    require_once __DIR__ . '/ap-retention.php';
+    if ($target === 'oauth-expired-prune' || $target === 'oauth-revoked-prune') {
+        return ap_oauth_retention_pages($db, $target, (string) $stamp, $dryRun);
+    }
     [$table, $clock, $keys] = match ($target) {
         'emoji' => ['remote_custom_emojis', 'updated_at', 'host, shortcode'],
         'emoji-meta' => ['remote_emoji_host_meta', 'fetched_at', 'host'],
@@ -446,31 +468,21 @@ function ap_maintain_cache_prune_pdo(PDO $db, string $target, string|int $stamp,
     };
     $expired = $target === 'masto-status-key-prune' ? "$clock <= ?" : "$clock < ?";
     if ($target === 'ask-prune') $expired = "answered = 0 AND $expired";
-    if ($dryRun) {
-        $st = $db->prepare("SELECT COUNT(*) FROM $table WHERE $expired");
-        $st->execute([$stamp]);
-        return (int) $st->fetchColumn();
+    $params = [$stamp];
+    if ($target === 'home-exempt-prune') {
+        // No time predicate. Preserve the original URL policy and literal underscore.
+        $params = [];
+        $expired = "(lower(actor_id) LIKE 'https://mkultra.monster/users/%'
+            OR lower(actor_id) LIKE 'https://mkultra.monster/@%'
+            OR lower(actor_id) ~ '/(users/|@)cmdr_nova/?$')";
+        if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
+            $expired = "(lower(actor_id) GLOB 'https://mkultra.monster/users/*'
+                OR lower(actor_id) GLOB 'https://mkultra.monster/@*'
+                OR lower(actor_id) GLOB '*/users/cmdr_nova' OR lower(actor_id) GLOB '*/users/cmdr_nova/'
+                OR lower(actor_id) GLOB '*/@cmdr_nova' OR lower(actor_id) GLOB '*/@cmdr_nova/')";
+        }
     }
-    // Drain retained history and expired private Asks through the initial maximum ID.
-    $drain = ap_maintain_prune_history($target);
-    $bound = '';
-    if ($drain) {
-        $high = (int) $db->query("SELECT COALESCE(MAX(id),0) FROM $table")->fetchColumn();
-        $bound = " AND id <= $high";
-    }
-    $select = "SELECT $keys FROM $table WHERE $expired$bound ORDER BY $clock LIMIT 500";
-    $sql = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql'
-        ? "WITH expired AS MATERIALIZED ($select FOR UPDATE SKIP LOCKED)
-           DELETE FROM $table WHERE $expired AND ($keys) IN (SELECT $keys FROM expired)"
-        : "DELETE FROM $table WHERE $expired AND ($keys) IN ($select)";
-    $st = $db->prepare($sql);
-    $deleted = 0;
-    for ($pass = 0; $drain || $pass < 20; $pass++) {
-        $st->execute([$stamp, $stamp]);
-        $deleted += $st->rowCount();
-        if ($st->rowCount() < 500) break;
-    }
-    return $deleted;
+    return ap_retention_pages($db, $table, $clock, $keys, $expired, $params, $dryRun, ap_maintain_prune_history($target));
 }
 
 // Claude: cron only. Both connections must see the same emoji and host tables.

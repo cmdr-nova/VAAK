@@ -16,6 +16,27 @@ const PREVIEWS: &str = "WITH expired AS MATERIALIZED (
 DELETE FROM link_preview_cards c USING expired e
 WHERE c.url=e.url AND c.expires_at < $1";
 
+// Claude: daily cleanup only. A second viewer can suppress the same actor
+// until a different time. Skip concurrent refreshes and recheck expiration.
+const HOME_SUPPRESSIONS: &str = "WITH expired AS MATERIALIZED (
+    SELECT owner_user_id, actor_id FROM ap_home_suppression WHERE suppressed_until < $1
+    ORDER BY suppressed_until LIMIT $2 FOR UPDATE SKIP LOCKED
+)
+DELETE FROM ap_home_suppression s USING expired e
+WHERE s.owner_user_id=e.owner_user_id AND s.actor_id=e.actor_id AND s.suppressed_until < $1";
+
+// Independent of expiry. Only delete the exact composite keys locked in this
+// page. The underscore in cmdr_nova is literal in this PostgreSQL regex.
+const HOME_EXEMPT: &str = "WITH exempt AS MATERIALIZED (
+    SELECT owner_user_id, actor_id FROM ap_home_suppression
+    WHERE lower(actor_id) LIKE 'https://mkultra.monster/users/%'
+       OR lower(actor_id) LIKE 'https://mkultra.monster/@%'
+       OR lower(actor_id) ~ '/(users/|@)cmdr_nova/?$'
+    ORDER BY owner_user_id, actor_id LIMIT $1 FOR UPDATE SKIP LOCKED
+)
+DELETE FROM ap_home_suppression s USING exempt e
+WHERE s.owner_user_id=e.owner_user_id AND s.actor_id=e.actor_id";
+
 // Claude: retention is independent of notification reads and invalidation.
 // A notification ID alone cannot identify a row. Never select the payload.
 const PROJECTIONS: &str = "WITH expired AS MATERIALIZED (
@@ -43,6 +64,25 @@ const SIGNALS: &str = "WITH expired AS MATERIALIZED (
 DELETE FROM ap_user_signals s USING expired e
 WHERE s.id=e.id AND s.created_at < $1";
 
+// Claude: daily OAuth cleanup only. Recently revoked rows stay in the
+// grace period even if expired. Never select token hashes or touch oauth_apps.
+const OAUTH_REVOKED: &str = "WITH expired AS MATERIALIZED (
+    SELECT id FROM oauth_tokens WHERE revoked_at < $1 AND id <= $3::bigint
+    ORDER BY revoked_at LIMIT $2 FOR UPDATE SKIP LOCKED
+)
+DELETE FROM oauth_tokens t USING expired e
+WHERE t.id=e.id AND t.revoked_at < $1";
+
+// The login path treats blank expiries as open-ended. A refresh hash
+// without an expiry can still renew. Keep the indexed range comparison,
+// then normalize legacy SQLite UTC timestamps before deciding to delete.
+const OAUTH_EXPIRED_FILTER: &str = "revoked_at IS NULL AND expires_at < $1
+    AND (expires_at LIKE '____-__-__T__:__:__+00:00'
+         OR (expires_at LIKE '____-__-__ __:__:__'
+             AND replace(expires_at,' ','T') || '+00:00' < $1))
+    AND ((refresh_expires_at IS NULL AND refresh_token_hash IS NULL)
+         OR (refresh_expires_at LIKE '____-__-__T__:__:__+00:00' AND refresh_expires_at < $1))";
+
 // Claude: unanswered Asks expire after 48 hours. Skip a concurrent answer
 // and recheck both predicates at deletion. Never read private question text.
 const ASKS: &str = "WITH expired AS MATERIALIZED (
@@ -64,11 +104,17 @@ WHERE a.id=e.id AND a.archived_at < $1";
 #[derive(Clone, Copy)]
 pub enum Target {
     Preview,
+    HomeSuppression,
+    HomeExempt,
     NotificationProjection,
     MastoStatusKey,
     Signal,
     Ask,
     ColdArchive(u32),
+    DeletedMentions(u32),
+    DeletedDms(u32),
+    OauthRevoked(u32),
+    OauthExpired,
 }
 
 #[derive(Debug, PartialEq)]
@@ -83,13 +129,17 @@ fn cutoff(target: Target, now: i64) -> Result<Cutoff> {
         "invalid maintenance cutoff"
     );
     let age = match target {
+        Target::OauthRevoked(days) | Target::DeletedMentions(days) | Target::DeletedDms(days) => {
+            ensure!((7..=180).contains(&days), "invalid retention days");
+            i64::from(days) * 86400
+        }
         Target::ColdArchive(days) => {
             ensure!((30..=1825).contains(&days), "invalid archive retention");
             i64::from(days) * 86400
         }
         Target::Ask => 2 * 86400,
         Target::Signal => 90 * 86400,
-        Target::Preview => 0,
+        Target::Preview | Target::HomeSuppression | Target::HomeExempt | Target::OauthExpired => 0,
         Target::NotificationProjection => 30 * 86400,
         Target::MastoStatusKey => return Ok(Cutoff::Unix(now)),
     };
@@ -106,11 +156,45 @@ pub async fn run(target: Target, backend: i32, table: i64, now: i64) -> Result<(
         Cutoff::Unix(seconds) => seconds,
         Cutoff::Iso(text) => text,
     };
+    // Claude: use the row primary key, never the federated object ID which
+    // can occur under several owners. No message bodies or actor IDs leave SQL.
+    let soft_delete;
+    let oauth_expired;
     let (relation, delete) = match target {
+        Target::DeletedMentions(_) | Target::DeletedDms(_) => {
+            let name = if matches!(target, Target::DeletedMentions(_)) {
+                "mentions"
+            } else {
+                "direct_messages"
+            };
+            soft_delete = format!(
+                "WITH expired AS MATERIALIZED (
+                    SELECT id FROM {name} WHERE deleted_at IS NOT NULL AND deleted_at < $1
+                    AND id <= $3::bigint ORDER BY deleted_at LIMIT $2 FOR UPDATE SKIP LOCKED
+                 )
+                 DELETE FROM {name} d USING expired e
+                 WHERE d.id=e.id AND d.deleted_at IS NOT NULL AND d.deleted_at < $1"
+            );
+            (name, soft_delete.as_str())
+        }
+        Target::OauthRevoked(_) => ("oauth_tokens", OAUTH_REVOKED),
+        Target::OauthExpired => {
+            oauth_expired = format!(
+                "WITH expired AS MATERIALIZED (
+                    SELECT id FROM oauth_tokens WHERE {OAUTH_EXPIRED_FILTER} AND id <= $3::bigint
+                    ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
+                 )
+                 DELETE FROM oauth_tokens WHERE id IN (SELECT id FROM expired)
+                 AND {OAUTH_EXPIRED_FILTER}"
+            );
+            ("oauth_tokens", oauth_expired.as_str())
+        }
         Target::ColdArchive(_) => ("ap_cold_archive", ARCHIVE),
         Target::Ask => ("ap_asks", ASKS),
         Target::Signal => ("ap_user_signals", SIGNALS),
         Target::Preview => ("link_preview_cards", PREVIEWS),
+        Target::HomeExempt => ("ap_home_suppression", HOME_EXEMPT),
+        Target::HomeSuppression => ("ap_home_suppression", HOME_SUPPRESSIONS),
         Target::NotificationProjection => ("ap_notification_projection", PROJECTIONS),
         Target::MastoStatusKey => ("masto_status_keys", STATUS_KEYS),
     };
@@ -136,6 +220,8 @@ pub async fn run(target: Target, backend: i32, table: i64, now: i64) -> Result<(
         let count = if matches!(
             target,
             Target::Signal | Target::Ask | Target::ColdArchive(_)
+                | Target::OauthRevoked(_) | Target::OauthExpired
+                | Target::DeletedMentions(_) | Target::DeletedDms(_)
         ) {
             let high = match initial_max_id {
                 Some(id) => id,
@@ -149,6 +235,8 @@ pub async fn run(target: Target, backend: i32, table: i64, now: i64) -> Result<(
             };
             initial_max_id = Some(high);
             tx.execute(delete, &[stamp, &PAGE, &high]).await?
+        } else if matches!(target, Target::HomeExempt) {
+            tx.execute(delete, &[&PAGE]).await?
         } else {
             tx.execute(delete, &[stamp, &PAGE]).await?
         };
@@ -165,6 +253,22 @@ pub async fn run(target: Target, backend: i32, table: i64, now: i64) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retention_window_uses_the_maintenance_clock() {
+        for target in [Target::OauthRevoked, Target::DeletedMentions, Target::DeletedDms] {
+            for days in [7, 30, 137, 180] {
+                let now = 1704067200 + i64::from(days) * 86400;
+                assert_eq!(
+                    cutoff(target(days), now).unwrap(),
+                    Cutoff::Iso("2024-01-01T00:00:00+00:00".into())
+                );
+            }
+            for days in [0, 6, 181, u32::MAX] {
+                assert!(cutoff(target(days), 1704067200).is_err());
+            }
+        }
+    }
+
     #[test]
     fn archive_retention_uses_whole_utc_days() {
         for days in [30, 90, 137, 1825] {

@@ -192,6 +192,7 @@ php_tests=(
   api/bin/home-signal-batch-smoke.php
   api/bin/list-picker-moderation-smoke.php
   api/bin/inbox-signature-smoke.php
+  api/bin/inbox-key-refresh-smoke.php
   api/bin/inbox-ownership-smoke.php
   api/bin/inbox-flood-smoke.php
   api/bin/approval-network-smoke.php

@@ -788,6 +788,51 @@ function vaak_migrate_cpu_index_specs(): array
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_cold_archive_archived ON ap_cold_archive (archived_at)',
             'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_cold_archive_archived',
         ],
+        'idx_oauth_tokens_revoked_retention' => [
+            'table' => 'oauth_tokens',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_oauth_tokens_revoked_retention ON oauth_tokens (revoked_at) WHERE revoked_at IS NOT NULL',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_oauth_tokens_revoked_retention',
+        ],
+        'idx_oauth_tokens_expired_retention' => [
+            'table' => 'oauth_tokens',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_oauth_tokens_expired_retention ON oauth_tokens (expires_at) WHERE revoked_at IS NULL AND expires_at IS NOT NULL',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_oauth_tokens_expired_retention',
+        ],
+        'idx_remote_actors_retention' => [
+            'table' => 'remote_actors',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_retention ON remote_actors (updated_at, actor_id)",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_remote_actors_retention',
+        ],
+        'idx_following_actor_key' => [
+            'table' => 'following',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_following_actor_key ON following (rtrim(actor_id, '/'))",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_following_actor_key',
+        ],
+        'idx_pending_request_actor_key' => [
+            'table' => 'ap_follow_requests',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pending_request_actor_key ON ap_follow_requests (rtrim(actor_id, '/')) WHERE status = 'pending'",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_pending_request_actor_key',
+        ],
+        'idx_masto_account_actor_key' => [
+            'table' => 'masto_account_actors',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_account_actor_key ON masto_account_actors (rtrim(actor_id, '/'))",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_masto_account_actor_key',
+        ],
+        'idx_mentions_deleted_retention' => [
+            'table' => 'mentions',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_deleted_retention ON mentions (deleted_at) WHERE deleted_at IS NOT NULL',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_mentions_deleted_retention',
+        ],
+        'idx_direct_messages_deleted_retention' => [
+            'table' => 'direct_messages',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_direct_messages_deleted_retention ON direct_messages (deleted_at) WHERE deleted_at IS NOT NULL',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_direct_messages_deleted_retention',
+        ],
+        'idx_ap_home_suppression_expiry' => [
+            'table' => 'ap_home_suppression',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_home_suppression_expiry ON ap_home_suppression (suppressed_until)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_home_suppression_expiry',
+        ],
         'idx_ap_asks_unanswered_created' => [
             'table' => 'ap_asks',
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_asks_unanswered_created ON ap_asks (created_at) WHERE answered = 0',
@@ -1024,6 +1069,13 @@ function vaak_migrate_cpu_indexes(PDO $db): void
         );
         $table->execute([$spec['table']]);
         $tableExists = $table->fetchColumn() !== false;
+        // The base PostgreSQL fixture predates OAuth expiry columns.
+        // Never invent an expiry for an existing session during index setup.
+        if ($name === 'idx_oauth_tokens_expired_retention' && $tableExists
+            && !$db->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+                AND table_name='oauth_tokens' AND column_name='expires_at'")->fetchColumn()) {
+            continue;
+        }
         $index = $db->prepare(
             'SELECT i.indisvalid FROM pg_class c
              JOIN pg_index i ON i.indexrelid = c.oid
@@ -1040,7 +1092,9 @@ function vaak_migrate_cpu_indexes(PDO $db): void
         if ($action === 'missing-table') {
             // Maintenance creates the archive lazily. Index it on the next deploy.
             if ($spec['table'] === 'ap_cold_archive') continue;
-            // Asks and the rebuildable projection are optional on older installations.
+            // Home suppression, Asks and the rebuildable projection are optional on older installations.
+            if ($spec['table'] === 'direct_messages') continue;
+            if ($spec['table'] === 'ap_home_suppression') continue;
             if ($spec['table'] === 'ap_asks') continue;
             if ($spec['table'] === 'ap_notification_projection') continue;
             // bsky_posts is already required by the home Bluesky indexes.

@@ -110,7 +110,7 @@ assemble() {
   for name in ap-jobs.php ap-job-runner.php bin/job-runner.php ap-wafrn-friend-refresh.php ap-follow-state.php ap-follow-fallback.php ap-follow-fallback-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing job runner file ${name}" >&2; return 1; }
   done
-  for name in ap-maintain.php ap-maintain-cache.php ap-action-queue-worker.php ap-bsky.php ap-bsky-observations-cli.php ap-search-fts.php; do
+  for name in ap-maintain.php ap-maintain-cache.php ap-actor-retention.php sql/remote-actor-retention.sql ap-tmp-retention.php ap-inbox-retention.php sql/inbox-spool-retention.sql sql/inbox-shadow-retention.sql ap-retention.php ap-action-queue-worker.php ap-bsky.php ap-bsky-observations-cli.php ap-search-fts.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing maintenance file ${name}" >&2; return 1; }
   done
   for name in ap-fanout-host.php ap-fanout-worker-effects.php ap-fanout-delivery-worker.php; do

@@ -104,6 +104,10 @@ mod bsky_gone;
 mod bsky_observations;
 mod archive_move;
 mod cache_prune;
+mod actor_prune;
+mod inbox_prune;
+mod tmp_prune;
+mod session_prune;
 mod emoji_prune;
 mod bsky_post_identity;
 mod thin_media;
@@ -221,12 +225,76 @@ enum Command {
         #[arg(long)] now: i64,
         #[arg(long)] days: u32,
     },
+    /// Expire unreferenced remote actor profiles in bounded pages.
+    ActorPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] sources: String,
+        #[arg(long)] now: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(14..=365))] days: u32,
+    },
+    /// Daily retention of VAAK login and guest sessions.
+    SessionPrune {
+        #[arg(long)] now: i64,
+        #[arg(long)] dry_run: bool,
+    },
+    /// Daily retention for temporary inbox and Bluesky feed files.
+    TmpPrune {
+        #[arg(long, required=true)] dir: Vec<std::path::PathBuf>,
+        #[arg(long)] now: i64,
+        #[arg(long)] dry_run: bool,
+    },
+    /// One bounded page of terminal inbox deliveries or route comparisons.
+    InboxPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] shadow: bool,
+    },
+    /// Scheduled retention of revoked OAuth tokens after the grace period.
+    OauthRevokedPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(7..=180))] days: u32,
+    },
+    /// Scheduled retention of soft-deleted mentions.
+    DeletedMentionsPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(7..=180))] days: u32,
+    },
+    /// Scheduled retention of soft-deleted direct messages.
+    DeletedDmsPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(7..=180))] days: u32,
+    },
     /// Scheduled expiration of cold copies by archive time.
     ColdArchivePrune {
         #[arg(long)] backend: i32,
         #[arg(long)] table: i64,
         #[arg(long)] now: i64,
         #[arg(long, value_parser=clap::value_parser!(u32).range(30..=1825))] days: u32,
+    },
+    /// Daily expiry of viewer-specific Home downranking signals.
+    HomeSuppressionPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Daily cleanup of exempt local and admin Home signals.
+    HomeExemptPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Scheduled retention of fully expired unrevoked OAuth tokens.
+    OauthExpiredPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
     },
     /// Scheduled retention of unanswered Asks older than 48 hours.
     AskPrune {
@@ -614,9 +682,47 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(archive_move::run(source, *backend, *table, *archive, *now, *days));
         }
+        Command::ActorPrune {backend, table, sources, now, days} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(actor_prune::run(*backend, *table, sources, *now, *days));
+        }
+        Command::SessionPrune {now, dry_run} => {
+            return session_prune::run(*now, *dry_run);
+        }
+        Command::TmpPrune {dir, now, dry_run} => {
+            return tmp_prune::run(dir, *now, *dry_run);
+        }
+        Command::InboxPrune {backend, table, shadow} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(inbox_prune::run(*backend, *table, *shadow));
+        }
+        Command::OauthRevokedPrune {backend, table, now, days} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::OauthRevoked(*days), *backend, *table, *now));
+        }
+        Command::DeletedMentionsPrune {backend, table, now, days} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::DeletedMentions(*days), *backend, *table, *now));
+        }
+        Command::DeletedDmsPrune {backend, table, now, days} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::DeletedDms(*days), *backend, *table, *now));
+        }
         Command::ColdArchivePrune {backend, table, now, days} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(cache_prune::run(cache_prune::Target::ColdArchive(*days), *backend, *table, *now));
+        }
+        Command::HomeSuppressionPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::HomeSuppression, *backend, *table, *now));
+        }
+        Command::HomeExemptPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::HomeExempt, *backend, *table, *now));
+        }
+        Command::OauthExpiredPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::OauthExpired, *backend, *table, *now));
         }
         Command::AskPrune {backend, table, now} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
@@ -739,7 +845,7 @@ async fn worker_main(cli: Cli) -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::ArchiveMove { .. } | Command::ColdArchivePrune { .. } | Command::AskPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::ArchiveMove { .. } | Command::ActorPrune { .. } | Command::SessionPrune { .. } | Command::TmpPrune { .. } | Command::InboxPrune { .. } | Command::OauthRevokedPrune { .. } | Command::DeletedMentionsPrune { .. } | Command::DeletedDmsPrune { .. } | Command::ColdArchivePrune { .. } | Command::HomeSuppressionPrune { .. } | Command::HomeExemptPrune { .. } | Command::OauthExpiredPrune { .. } | Command::AskPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,

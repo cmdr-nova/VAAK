@@ -10957,22 +10957,20 @@ function admin_home_toxicity_categories(string $text): array
     return ap_downrank_text_categories($text);
 }
 
-/** @return array<string,array{score:int,until:int,categories:list<string>}> */
+/** @return array<string,array{score:int,until:int}> */
 function admin_home_suppression_map(int $ownerUserId): array
 {
     if ($ownerUserId < 1) return [];
     try {
-        $st = ap_db()->prepare('SELECT actor_id, score, categories_json, suppressed_until FROM ap_home_suppression WHERE owner_user_id = ?');
-        $st->execute([$ownerUserId]);
+        $st = ap_db()->prepare('SELECT actor_id, score, suppressed_until FROM ap_home_suppression WHERE owner_user_id = ? AND suppressed_until > ?');
+        $st->execute([$ownerUserId, gmdate('c')]);
         $out = [];
         foreach ($st->fetchAll() ?: [] as $row) {
             $actor = rtrim((string) ($row['actor_id'] ?? ''), '/');
             if ($actor === '') continue;
-            $cats = json_decode((string) ($row['categories_json'] ?? '[]'), true);
             $out[$actor] = [
                 'score' => max(0, (int) ($row['score'] ?? 0)),
                 'until' => strtotime((string) ($row['suppressed_until'] ?? '')) ?: 0,
-                'categories' => is_array($cats) ? array_values(array_filter(array_map('strval', $cats))) : [],
             ];
         }
         return $out;
@@ -11037,32 +11035,19 @@ function admin_home_downrank_actor_exempt(string $actorId): bool
     return ap_downrank_actor_exempt($actorId);
 }
 
-/** Drop expired + exempt rows so the admin list stays current between nightly maintain. */
-function admin_home_downrank_purge_stale(): void
-{
-    try {
-        $db = ap_db();
-        $db->prepare('DELETE FROM ap_home_suppression WHERE suppressed_until < ?')->execute([gmdate('c')]);
-        $db->exec(
-            "DELETE FROM ap_home_suppression
-             WHERE lower(actor_id) LIKE 'https://mkultra.monster/users/%'
-                OR lower(actor_id) LIKE 'https://mkultra.monster/@%'
-                OR lower(actor_id) ~ '/(users/|@)cmdr_nova/?$'"
-        );
-    } catch (Throwable $e) {
-        // Optional ranking signal table; never block the admin page.
-    }
-}
-
 /** @return list<array<string,mixed>> Aggregated private signals for admins (active only). */
 function admin_home_downranked_actor_rows(): array
 {
     try {
-        admin_home_downrank_purge_stale();
+        // Claude: opening the review page must never delete evidence. Daily maintenance owns cleanup.
         // The primary key breaks ties so the grouped order and category order are stable.
-        $rows = ap_db()->query('SELECT actor_id, owner_user_id, score, categories_json, suppressed_until, last_object_id, seen_object_ids_json, updated_at FROM ap_home_suppression ORDER BY suppressed_until DESC, score DESC, actor_id ASC, owner_user_id ASC')->fetchAll() ?: [];
-        $out = [];
         $now = time();
+        $st = ap_db()->prepare('SELECT actor_id, owner_user_id, score, categories_json, suppressed_until,
+            last_object_id, seen_object_ids_json, updated_at FROM ap_home_suppression
+            WHERE suppressed_until > ? ORDER BY suppressed_until DESC, score DESC, actor_id ASC, owner_user_id ASC');
+        $st->execute([gmdate('c', $now)]);
+        $rows = $st->fetchAll() ?: [];
+        $out = [];
         foreach ($rows as $row) {
             $actor = rtrim(trim((string) ($row['actor_id'] ?? '')), '/');
             if ($actor === '' || admin_home_downrank_actor_exempt($actor)) {
@@ -11423,46 +11408,65 @@ function admin_home_downrank_audit_rows(int $limit = 50): array
     }
 }
 
-function admin_home_record_suppression(int $ownerUserId, string $actorId, array $categories, string $objectId): void
+// Claude: match ranked_warm::record_suppression. The active score and categories
+// expire independently of the remembered IDs on a retained viewer/actor row.
+/** @return array{score:int,until:int}|null */
+function admin_home_record_suppression(int $ownerUserId, string $actorId, array $categories, string $objectId): ?array
 {
     $actorId = rtrim(trim($actorId), '/');
-    if ($ownerUserId < 1 || $actorId === '' || $categories === []) return;
-    if (admin_home_downrank_actor_exempt($actorId)) return;
+    if ($ownerUserId < 1 || $categories === [] || admin_home_downrank_actor_exempt($actorId)) return null;
+    $normalize = static fn(string $id): string => mb_substr(rtrim(trim($id), '/'), 0, 2048, 'UTF-8');
+    $objectId = $normalize($objectId);
+    if ($objectId === '') return null;
     try {
         $db = ap_db();
         $now = time();
-        $st = $db->prepare('SELECT score, suppressed_until, categories_json, seen_object_ids_json, last_object_id FROM ap_home_suppression WHERE owner_user_id = ? AND actor_id = ?');
-        $st->execute([$ownerUserId, $actorId]);
-        $old = $st->fetch() ?: [];
-        $objectId = rtrim(trim($objectId), '/');
-        $seen = json_decode((string) ($old['seen_object_ids_json'] ?? '[]'), true);
-        $seen = is_array($seen) ? array_values(array_filter(array_map(static fn($value): string => rtrim(trim((string) $value), '/'), $seen))) : [];
-        if ($seen === [] && !empty($old['last_object_id'])) {
-            $seen = [rtrim(trim((string) $old['last_object_id']), '/')];
-        }
-        if ($objectId !== '' && in_array($objectId, $seen, true)) {
-            return;
-        }
-        if ($objectId !== '') {
+        $st = $db->prepare('SELECT score, suppressed_until, categories_json, seen_object_ids_json, last_object_id
+            FROM ap_home_suppression WHERE owner_user_id = ? AND actor_id = ?');
+        // Retry a single racing write. Re-read its IDs before awarding any points.
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $st->execute([$ownerUserId, $actorId]);
+            $old = $st->fetch() ?: [];
+            $previousUntil = strtotime((string) ($old['suppressed_until'] ?? '')) ?: 0;
+            $active = $previousUntil > $now;
+            $score = $active ? min(8, max(0, (int) $old['score'])) : 0;
+            $saved = json_decode((string) ($old['seen_object_ids_json'] ?? '[]'), true);
+            $seen = [];
+            foreach (is_array($saved) ? $saved : [] as $id) {
+                if (is_string($id) && ($id = $normalize($id)) !== '') $seen[] = $id;
+            }
+            $last = $normalize((string) ($old['last_object_id'] ?? ''));
+            if ($last !== '' && !in_array($last, $seen, true)) $seen[] = $last;
+            if (in_array($objectId, $seen, true)) {
+                return ['score' => $score, 'until' => $previousUntil];
+            }
             $seen[] = $objectId;
-            $seen = array_slice(array_values(array_unique($seen)), -256);
-        }
-        $score = max(0, (int) ($old['score'] ?? 0));
-        $previousUntil = strtotime((string) ($old['suppressed_until'] ?? '')) ?: 0;
-        $score = min(8, $score + 1);
-        $until = $now + min(7 * 86400, 3600 * max(1, $score));
-        if ($previousUntil > $until) $until = $previousUntil;
-        $oldCats = json_decode((string) ($old['categories_json'] ?? '[]'), true);
-        $allCats = array_values(array_unique(array_merge(is_array($oldCats) ? $oldCats : [], $categories)));
-        $values = [$score, json_encode($allCats, JSON_UNESCAPED_SLASHES), gmdate('c', $until), substr($objectId, 0, 2048), json_encode($seen, JSON_UNESCAPED_SLASHES), gmdate('c'), $ownerUserId, $actorId];
-        if ($old) {
-            $db->prepare('UPDATE ap_home_suppression SET score = ?, categories_json = ?, suppressed_until = ?, last_object_id = ?, seen_object_ids_json = ?, updated_at = ? WHERE owner_user_id = ? AND actor_id = ?')->execute($values);
-        } else {
-            $db->prepare('INSERT INTO ap_home_suppression (owner_user_id, actor_id, score, categories_json, suppressed_until, last_object_id, seen_object_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')->execute([$ownerUserId, $actorId, $score, $values[1], $values[2], $values[3], $values[4], $values[5]]);
+            $seen = array_slice($seen, -256);
+            $score = min(8, $score + 1);
+            $until = max($previousUntil, $now + 3600 * $score);
+            $oldCats = $active ? json_decode((string) $old['categories_json'], true) : [];
+            $allCats = array_values(array_unique(array_merge(is_array($oldCats) ? $oldCats : [], $categories)));
+            $values = [$score, json_encode($allCats, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+                gmdate('c', $until), $objectId, json_encode($seen, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+                gmdate('c', $now), $ownerUserId, $actorId];
+            if ($old) {
+                $write = $db->prepare('UPDATE ap_home_suppression SET score = ?, categories_json = ?, suppressed_until = ?,
+                    last_object_id = ?, seen_object_ids_json = ?, updated_at = ? WHERE owner_user_id = ? AND actor_id = ?
+                    AND suppressed_until = ? AND seen_object_ids_json = ?');
+                $values[] = $old['suppressed_until'];
+                $values[] = $old['seen_object_ids_json'];
+            } else {
+                $write = $db->prepare('INSERT INTO ap_home_suppression (score, categories_json, suppressed_until,
+                    last_object_id, seen_object_ids_json, updated_at, owner_user_id, actor_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (owner_user_id, actor_id) DO NOTHING');
+            }
+            $write->execute($values);
+            if ($write->rowCount() === 1) return ['score' => $score, 'until' => $until];
         }
     } catch (Throwable $e) {
         // Optional ranking signal; never affect timeline availability.
     }
+    return null;
 }
 
 /** @param list<array<string,mixed>> $timeline @return list<array<string,mixed>> */
@@ -11480,9 +11484,10 @@ function admin_home_apply_temporary_toxicity_downrank(array $timeline, int $owne
         $categories = admin_home_toxicity_categories($text);
         $state = $states[$actor] ?? null;
         if ($categories !== []) {
-            $object = rtrim((string) ($row['object_id'] ?? $row['id'] ?? ''), '/');
-            admin_home_record_suppression($ownerUserId, $actor, $categories, $object);
-            $state = ['score' => min(8, (int) ($state['score'] ?? 0) + 1), 'until' => time() + 3600, 'categories' => $categories];
+            $object = trim((string) ($row['object_id'] ?? ''));
+            if ($object === '') $object = (string) ($row['id'] ?? '');
+            $recorded = admin_home_record_suppression($ownerUserId, $actor, $categories, $object);
+            if ($recorded !== null) $state = $states[$actor] = $recorded;
         }
         if (is_array($state) && (int) ($state['until'] ?? 0) > time()) {
             $item['sort'] = (int) ($item['sort'] ?? 0) - min(12 * 3600, 1800 * max(1, (int) ($state['score'] ?? 1)));
@@ -33501,8 +33506,6 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
             $downrankedQuery = trim((string) ($_GET['q'] ?? ''));
             $downrankedNativeBody = null;
             if ($downrankedQuery === '') {
-                // The cleanup DELETE stays PHP; the native read runs after it.
-                admin_home_downrank_purge_stale();
                 $downrankedNativeBody = ap_admin_native_read_body('downranked');
             }
             $allDownrankedActors = $downrankedNativeBody !== null ? [] : admin_home_downranked_actor_rows();
@@ -33832,9 +33835,13 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                 <p><?= h((string) ($application['email'] ?? '')) ?></p>
                 <p class="meta"><?= h((string) $application['created_at']) ?> · <?= h((string) $application['status']) ?></p>
                 <?php if ($application['status'] === 'pending'): ?>
-                  <p class="meta">Application IP · <?= h($application['application_ip'] ?? 'Unknown') ?> · VPN · <?= match ($application['vpn_hint']) {
-                      'match' => 'Possible VPN (listed range)', 'miss' => 'No known match', default => 'Unknown'
-                  } ?></p>
+                  <?php if ($application['application_ip'] === null): ?>
+                    <p class="meta">No IP address was recorded for this application. VPN use cannot be assessed.</p>
+                  <?php else: ?>
+                    <p class="meta">Application IP · <?= h($application['application_ip']) ?> · VPN · <?= match ($application['vpn_hint']) {
+                        'match' => 'Possible VPN (listed range)', 'miss' => 'No known match', default => 'No result at submission'
+                    } ?></p>
+                  <?php endif; ?>
                 <?php endif; ?>
                 <?php if ($application['status'] === 'pending' && ap_registration_approvals_enabled()): ?>
                   <form method="post" action="?view=approvals">

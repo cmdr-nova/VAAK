@@ -37,14 +37,17 @@ function declaration(string $source, string $name): string {
     }
     return (string) preg_replace('/\bstatic (\$\w+\s*=)/', '$1', $out);
 }
-foreach (['h', 'relative_time', 'short_host', 'actor_handle', 'actor_display_name', 'admin_status_href', 'admin_remote_actor_href',
-    'admin_home_downrank_actor_exempt', 'admin_home_downrank_purge_stale', 'admin_home_downranked_actor_rows', 'admin_home_downrank_evidence_rows',
+eval(declaration((string) file_get_contents($api . '/ap-nostr.php'), 'ap_nostr_downranked_pubkey'));
+foreach (['admin_downranked_expires_label', 'admin_downranked_bsky_at_uri', 'admin_downranked_bsky_did', 'admin_downranked_bsky_prefetch', 'admin_downranked_bsky_evidence_rows', 'h', 'relative_time', 'short_host', 'actor_handle', 'actor_display_name', 'admin_status_href', 'admin_remote_actor_href',
+    'admin_home_downrank_actor_exempt', 'admin_home_downranked_actor_rows', 'admin_home_downrank_evidence_rows',
     'admin_home_toxicity_categories', 'admin_home_downrank_audit_rows'] as $fn) eval(declaration($source, $fn));
 foreach (['ap_fix_utf8', 'ap_downrank_actor_exempt', 'ap_downrank_text_categories', 'ap_downrank_phrase_matches_text',
     'ap_remote_actor_label', 'ap_remote_actor_ensure', 'ap_remote_actor_get', 'ap_remote_actor_id_is_unfederated_local',
     'ap_remote_actor_normalize_username', 'ap_remote_actor_username_is_placeholder',
     'ap_bridgy_bsky_profile_web_url', 'ap_threads_profile_web_url', 'ap_is_threads_url'] as $fn) eval(declaration($dbSource, $fn));
 // Declared substitutions for file/Redis/queue helpers (no Redis cache in the sandbox on either side).
+// This fixture never fetches profiles or posts from the public AppView.
+function admin_downranked_appview_get(string $nsid, string $param, array $values, int $timeoutSec = 4): array { return []; }
 function ap_remote_actor_icon_miss_until(string $actorId): int { return 0; }
 function ap_remote_actor_flat_put(string $actorId, ?array $row = null): void {}
 function ap_remote_actor_warm_async(string $actorId, bool $force = false): void {}
@@ -66,7 +69,7 @@ function ap_db(): PDO { return $GLOBALS['db']; }
 function at(int $offset): string { return gmdate('c', time() + $offset); }
 const ALICE = 'https://remote.example/users/alice';
 const BOB = 'https://other.example/@bob';
-const SKY = 'https://bsky.app/profile/did:plc:abc123';
+const EXTRA = 'https://extra.example/users/other';
 function schema(): void {
     global $db, $idType;
     foreach (['ap_users', 'ap_home_suppression', 'ap_home_downrank_terms', 'ap_home_downrank_audit', 'events', 'remote_actors'] as $t) $db->exec("DROP TABLE IF EXISTS $t");
@@ -88,7 +91,7 @@ function seed(): void {
         [2, ALICE, 5, '["custom","direct_abuse","xy"]', at(2 * 3600 + 1800), ALICE . '/s/old', at(-30)],
         [3, ALICE . '/', -2, '["misogyny"]', at(9 * 86400 + 1800), ALICE . '/s/newest', at(-10)],
         [1, BOB, 2, '["ai_slogan","0","","custom"]', at(3 * 86400 + 1800), '', at(-100)],
-        [1, SKY, 2, 'not json', at(3 * 86400 + 1800), '', at(-100)],
+        [1, EXTRA, 2, 'not json', at(3 * 86400 + 1800), '', at(-100)],
         [1, 'https://tie.example/users/zed', 2, '[]', at(3 * 86400 + 1800), '', at(-100)],
         [1, 'https://mkultra.monster/users/local', 9, '["custom"]', at(86400), '', at(-5)],
         [1, 'https://x.example/@cmdr_nova', 9, '["custom"]', at(86400), '', at(-5)],
@@ -158,11 +161,16 @@ function compare(string $mode, string $label): ?array {
 }
 
 schema(); seed();
+$db->exec("INSERT INTO ap_home_suppression(owner_user_id, actor_id, suppressed_until, updated_at)
+    SELECT 1, 'https://expired.example/users/' || g, '2020-01-01T00:00:00+00:00', '' FROM generate_series(1,20001) g
+    UNION ALL
+    SELECT 1, 'https://mkultra.monster/users/' || g, '2099-01-01T00:00:00+00:00', '' FROM generate_series(1,20001) g");
+$before = $db->query('SELECT COUNT(*) FROM ap_home_suppression')->fetchColumn();
 foreach (['full', 'shell'] as $mode) {
     $reply = compare($mode, "signals/$mode");
     $html = (string) ($reply['html'] ?? '');
     $rows = $reply['rows'] ?? [];
-    check(array_column($rows, 'actor_id') === [ALICE, SKY, BOB, 'https://tie.example/users/zed', 'https://soon.example/users/one'], "signals/$mode actor order");
+    check(array_column($rows, 'actor_id') === [ALICE, EXTRA, BOB, 'https://tie.example/users/zed', 'https://soon.example/users/one'], "signals/$mode actor order");
     check(($rows[0]['viewers'] ?? 0) === 3 && ($rows[0]['evidence'] ?? 0) === 5, "signals/$mode alice grouped, five evidence");
     check(str_contains($html, 'Alice &lt;&amp;&gt; &quot;A&quot;') && str_contains($html, 'href="https://remote.example/@alice"'), "signals/$mode alice label and profile");
     check(str_contains($html, 'Categories: misogyny, direct_abuse, custom, xy'), "signals/$mode merged categories");
@@ -183,6 +191,7 @@ foreach (['full', 'shell'] as $mode) {
 }
 // A search stays PHP: the bridge is not asked.
 check(!str_contains(render(MARK, 'alice'), MARK), 'search renders PHP');
+check($before === $db->query('SELECT COUNT(*) FROM ap_home_suppression')->fetchColumn(), 'admin renders leave expired and exempt rows for cron');
 $db->exec('DELETE FROM ap_home_suppression; DELETE FROM ap_home_downrank_audit');
 $reply = compare('full', 'empty');
 check(str_contains((string) ($reply['html'] ?? ''), 'No active temporary downranking signals.') && str_contains((string) ($reply['html'] ?? ''), 'No audit entries yet.'), 'empty states');
@@ -193,6 +202,7 @@ foreach ([
     'tag in phrase' => "UPDATE ap_home_downrank_terms SET phrase='bad <i>word</i>' WHERE phrase='bad word'",
     'mongolian separator' => "UPDATE events SET summary='nice\u{180E}day' WHERE object_id='" . ALICE . "/s/3'",
     'relative until' => "UPDATE ap_home_suppression SET suppressed_until='tomorrow' WHERE actor_id='" . BOB . "'",
+    'Bluesky profile' => "UPDATE ap_home_suppression SET actor_id='https://bsky.app/profile/did:plc:abc123' WHERE actor_id='" . EXTRA . "'",
     'did actor' => "INSERT INTO ap_home_suppression(owner_user_id, actor_id, score, categories_json, suppressed_until, updated_at) VALUES (1, 'did:plc:zzz', 1, '[]', '" . at(86400) . "', '')",
     'threads actor' => "INSERT INTO ap_home_suppression(owner_user_id, actor_id, score, categories_json, suppressed_until, updated_at) VALUES (1, 'https://www.threads.net/ap/users/1', 1, '[]', '" . at(86400) . "', '')",
     'bridgy actor' => "INSERT INTO ap_home_suppression(owner_user_id, actor_id, score, categories_json, suppressed_until, updated_at) VALUES (1, 'https://bsky.brid.gy/ap/did:plc:q', 1, '[]', '" . at(86400) . "', '')",

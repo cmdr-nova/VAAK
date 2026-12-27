@@ -15141,37 +15141,20 @@ function ap_oauth_tokens_list(int $limit = 40, int $revokedKeepDays = 7, ?int $u
 
 /**
  * Delete revoked tokens (and fully expired access+refresh rows).
- * Used by daily maintain and Security "Purge now".
+ * Security "Purge now" only. No CLI bootstrap or worker on this request.
  *
  * @return array{ok:bool,revoked_deleted:int,expired_deleted:int,apps_deleted:int}
  */
 function ap_oauth_tokens_purge_stale(int $revokedAfterDays = 7, bool $purgeAllRevoked = false): array
 {
-    $revokedAfterDays = max(0, min(180, $revokedAfterDays));
-    $now = ap_db_now();
+    require_once __DIR__ . '/ap-retention.php';
     $db = ap_db();
-    $revokedDeleted = 0;
-    $expiredDeleted = 0;
-
-    if ($purgeAllRevoked) {
-        $st = $db->prepare('DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL');
-        $st->execute();
-        $revokedDeleted = $st->rowCount();
-    } else {
-        $cutoff = gmdate('c', time() - ($revokedAfterDays * 86400));
-        $st = $db->prepare('DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND revoked_at < ?');
-        $st->execute([$cutoff]);
-        $revokedDeleted = $st->rowCount();
-    }
-
-    // Access + refresh both expired (or no refresh) and not already revoked-deleted
-    $st = $db->prepare(
-        "DELETE FROM oauth_tokens WHERE revoked_at IS NULL
-         AND expires_at IS NOT NULL AND expires_at < ?
-         AND (refresh_expires_at IS NULL OR refresh_expires_at < ?)"
-    );
-    $st->execute([$now, $now]);
-    $expiredDeleted = $st->rowCount();
+    $now = ap_db_now();
+    $cutoff = gmdate('c', strtotime($now) - max(0, min(180, $revokedAfterDays)) * 86400);
+    $revokedDeleted = $purgeAllRevoked
+        ? ap_retention_pages($db, 'oauth_tokens', 'revoked_at', 'id', 'revoked_at IS NOT NULL', [], false, true)
+        : ap_oauth_retention_pages($db, 'oauth-revoked-prune', $cutoff, false);
+    $expiredDeleted = ap_oauth_retention_pages($db, 'oauth-expired-prune', $now, false);
 
     // OAuth app registrations are durable. Clients such as Buffer retain their
     // client_id and may re-authorize after all tokens have expired or been

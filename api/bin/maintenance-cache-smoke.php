@@ -30,6 +30,26 @@ function maintenance_check(bool $ok, string $label): void
     $GLOBALS['checks']++;
 }
 
+foreach (['deleted-mentions-prune'=>'mentions', 'deleted-dms-prune'=>'direct_messages'] as $command=>$table) {
+    $db->exec("CREATE TEMP TABLE $table (id INTEGER PRIMARY KEY, deleted_at TEXT)");
+    $db->exec("INSERT INTO $table VALUES (1,NULL),(2,'2023-12-31T23:59:59+00:00'),(3,'2024-01-01T00:00:00+00:00'),(4,'2024-01-02')");
+    foreach ([null, 6, 181] as $invalidDays) {
+        try {
+            ap_maintain_cache_prune($db, 1706659200, false, $command, $invalidDays);
+            throw new RuntimeException('invalid soft-delete window accepted');
+        } catch (InvalidArgumentException $e) {
+            maintenance_check($e->getMessage() === 'Invalid soft-delete retention', "$table window rejected");
+        }
+    }
+    $db->beginTransaction();
+    maintenance_check(ap_maintain_cache_prune($db, 1706659200, true, $command, 30) === 1, "$table dry run");
+    maintenance_check(ap_maintain_cache_prune($db, 1706659200, false, $command, 30) === 1, "$table fallback");
+    maintenance_check($db->query("SELECT id FROM $table ORDER BY id")->fetchAll(PDO::FETCH_COLUMN) === [1,3,4], "$table strict cutoff and live rows");
+    $db->rollBack();
+    maintenance_check((int)$db->query("SELECT count(*) FROM $table")->fetchColumn() === 4, "$table caller rollback");
+    $db->exec("DROP TABLE $table");
+}
+
 $db->exec('CREATE TEMP TABLE ap_cold_archive (id INTEGER PRIMARY KEY, archived_at TEXT)');
 $db->exec("INSERT INTO ap_cold_archive VALUES (1,'2023-12-31T23:59:59+00:00'),(2,'2024-01-01T00:00:00+00:00')");
 foreach ([null, 29, 1826] as $invalidDays) {
@@ -44,6 +64,22 @@ $db->beginTransaction();
 maintenance_check(ap_maintain_cache_prune($db, 1711843200, true, 'cold-archive-prune', 90) === 1, 'archive dry run');
 maintenance_check(ap_maintain_cache_prune($db, 1711843200, false, 'cold-archive-prune', 90) === 1, 'archive fallback');
 maintenance_check($db->query('SELECT id FROM ap_cold_archive')->fetchAll(PDO::FETCH_COLUMN) === [2], 'exact archive cutoff');
+$db->rollBack();
+
+$db->exec('CREATE TEMP TABLE ap_home_suppression (owner_user_id BIGINT, actor_id TEXT, suppressed_until TEXT, PRIMARY KEY(owner_user_id,actor_id))');
+$db->exec("INSERT INTO ap_home_suppression VALUES (1,'shared','2023-12-31T23:59:59+00:00'),(2,'shared','2024-01-01T00:00:00+00:00'),(1,'other','2025-01-01')");
+$db->beginTransaction();
+maintenance_check(ap_maintain_cache_prune($db, 1704067200, true, 'home-suppression-prune') === 1, 'Home expiry dry run');
+maintenance_check(ap_maintain_cache_prune($db, 1704067200, false, 'home-suppression-prune') === 1, 'Home expiry fallback');
+maintenance_check($db->query("SELECT owner_user_id FROM ap_home_suppression WHERE actor_id='shared'")->fetchAll(PDO::FETCH_COLUMN) === [2], 'same actor, different viewer, exact cutoff');
+$db->rollBack();
+maintenance_check((int)$db->query('SELECT count(*) FROM ap_home_suppression')->fetchColumn() === 3, 'Home expiry honors caller rollback');
+
+$db->exec("INSERT INTO ap_home_suppression VALUES (1,'https://mkultra.monster/@a','2025'),(2,'https://example/users/CMDR_NOVA/','2025'),(3,'https://example/users/cmdrXnova','2025')");
+$db->beginTransaction();
+maintenance_check(ap_maintain_cache_prune($db, 1704067200, true, 'home-exempt-prune') === 2, 'local and exact admin only');
+maintenance_check(ap_maintain_cache_prune($db, 1704067200, false, 'home-exempt-prune') === 2, 'exempt cleanup fallback');
+maintenance_check((int)$db->query("SELECT count(*) FROM ap_home_suppression WHERE actor_id='https://example/users/cmdrXnova'")->fetchColumn() === 1, 'underscore is literal');
 $db->rollBack();
 
 $db->exec('CREATE TEMP TABLE ap_asks (id INTEGER PRIMARY KEY, answered INTEGER, created_at TEXT)');
