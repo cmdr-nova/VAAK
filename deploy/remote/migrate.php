@@ -783,6 +783,16 @@ function vaak_migrate_recommendation_indexes(PDO $db, ?string $apiRoot = null): 
 function vaak_migrate_cpu_index_specs(): array
 {
     return [
+        'idx_ap_cold_archive_archived' => [
+            'table' => 'ap_cold_archive',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_cold_archive_archived ON ap_cold_archive (archived_at)',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_cold_archive_archived',
+        ],
+        'idx_ap_asks_unanswered_created' => [
+            'table' => 'ap_asks',
+            'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_asks_unanswered_created ON ap_asks (created_at) WHERE answered = 0',
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_asks_unanswered_created',
+        ],
         'idx_ap_user_signals_created' => [
             'table' => 'ap_user_signals',
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_user_signals_created ON ap_user_signals (created_at)',
@@ -1028,7 +1038,10 @@ function vaak_migrate_cpu_indexes(PDO $db): void
         }
         $action = vaak_migrate_notification_index_plan($tableExists, $valid);
         if ($action === 'missing-table') {
-            // The rebuildable projection is optional on older installations.
+            // Maintenance creates the archive lazily. Index it on the next deploy.
+            if ($spec['table'] === 'ap_cold_archive') continue;
+            // Asks and the rebuildable projection are optional on older installations.
+            if ($spec['table'] === 'ap_asks') continue;
             if ($spec['table'] === 'ap_notification_projection') continue;
             // bsky_posts is already required by the home Bluesky indexes.
             // Observations are created on first Bluesky use; skip until then.
@@ -1409,6 +1422,17 @@ function vaak_migrate_main(array $argv): void
         foreach (vaak_migrate_deploy_sql_files($apiRoot) as $sqlFile) {
             foreach (vaak_migrate_apply_additive_sql($lock, $sqlFile) as $table) {
                 $applied[] = $table;
+            }
+        }
+
+        // Existing installations may use a runtime role without ALTER. Fresh tables
+        // are created by ap_registration_approvals_schema with both nullable fields.
+        if ($lock->query("SELECT to_regclass('ap_registration_applications')")->fetchColumn()) {
+            foreach (['application_ip', 'vpn_hint'] as $column) {
+                if (!$lock->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+                    AND table_name='ap_registration_applications' AND column_name='$column'")->fetchColumn()) {
+                    $lock->exec("ALTER TABLE ap_registration_applications ADD COLUMN IF NOT EXISTS $column TEXT");
+                }
             }
         }
 

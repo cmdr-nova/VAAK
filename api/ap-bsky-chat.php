@@ -334,11 +334,14 @@ function ap_bsky_chat_upsert_convo(int $ownerUserId, array $convo, string $ownDi
     }
     $peer = [];
     foreach ((array) ($convo['members'] ?? []) as $member) {
-        if (is_array($member) && (string) ($member['did'] ?? '') !== $ownDid) {
+        if (is_array($member) && !empty($member['did']) && (string) $member['did'] !== $ownDid) {
             $peer = $member;
             break;
         }
     }
+    // An incomplete member list must not erase the last known DID, the
+    // moderation key and the only way to check a peer without a profile link.
+    if (!$peer) return;
     $last = is_array($convo['lastMessage'] ?? null) ? $convo['lastMessage'] : [];
     $lastType = (string) ($last['$type'] ?? '');
     $lastText = str_contains($lastType, 'deletedMessageView') ? 'Message deleted' : (string) ($last['text'] ?? '');
@@ -778,16 +781,18 @@ function ap_bsky_chat_resolve_recipient(int $ownerUserId, string $to): ?string
     return str_starts_with($did, 'did:') ? $did : null;
 }
 
-// One pipeline for the DM window. Jobs contain public identities only.
-// Never fetch synchronously or infer suspension from a timeout or a missing DID.
+// Claude: only pass already-authorized, unblocked conversation rows here.
+// One cache read and at most one queue call. No chat metadata leaves PHP.
+// The open peer comes first. NX skips pending identities so later list polls
+// can work through the remaining peers even if one relay lookup keeps failing.
 function ap_bsky_chat_load_statuses(array $rows, string $openedDid = ''): void
 {
     if (!function_exists('ap_redis_client')) return;
     $keys = [];
     foreach ($rows as $row) {
         $did = (string)($row['peer_did'] ?? '');
-        if (str_starts_with($did,'did:') && strlen($did)<=512) {
-            $keys[$did] = 'vaak:dm-repo:v1:'.hash('sha256',$did);
+        if (strlen($did) <= 512 && preg_match('/^did:(plc|web):[A-Za-z0-9._:%-]{3,}$/D', $did)) {
+            $keys[$did] = 'vaak:dm-repo:v1:' . hash('sha256', $did);
         }
     }
     if (!$keys) return;
@@ -795,13 +800,44 @@ function ap_bsky_chat_load_statuses(array $rows, string $openedDid = ''): void
         $redis = ap_redis_client('cache');
         if (!$redis) return;
         $values = $redis->mGet(array_values($keys));
-        foreach (array_keys($keys) as $i=>$did) {
-            $state = is_string($values[$i] ?? null) ? json_decode($values[$i],true) : null;
-            $GLOBALS['vaak_dm_repo'][$did] = ($state['did'] ?? null)===$did ? ($state['status'] ?? '') : '';
+        if (!is_array($values)) return;
+        $due = [];
+        $now = time();
+        foreach (array_keys($keys) as $i => $did) {
+            $state = is_string($values[$i] ?? null) ? json_decode($values[$i], true) : null;
+            $status = ($state['did'] ?? null) === $did ? ($state['status'] ?? '') : '';
+            $GLOBALS['vaak_dm_repo'][$did] = $status;
+            $checked = (int) ($state['checked_at'] ?? 0);
+            if (in_array($status, ['active','deleted','deactivated','suspended'], true)
+                && $checked <= $now && $checked > $now - 300) continue;
+            $due[$did] = $did === $openedDid ? -1 : ($status === '' ? 0 : $checked);
         }
-        if (isset($keys[$openedDid]) && ap_redis_lock('dm-repo:'.hash('sha256',$openedDid),300)) {
-            ap_redis_queue_push('bsky_actor_warm', json_encode(['did'=>$openedDid,'source'=>'dm-repo-status'],JSON_THROW_ON_ERROR));
+        if (!$due) return;
+        // Do not let five-minute refreshes starve cold rows on a 60-peer page.
+        asort($due, SORT_NUMERIC);
+        $locks = ['vaak:queue:bsky_actor_warm'];
+        $jobs = [];
+        foreach (array_keys($due) as $did) {
+            $locks[] = 'vaak:lock:dm-repo:' . hash('sha256', $did);
+            $jobs[] = json_encode(['did'=>$did,'source'=>'dm-repo-status'], JSON_THROW_ON_ERROR);
         }
+        $queue = ap_redis_client('queue');
+        if (!$queue) return;
+        // Bound queue growth and coalesce across viewers. The existing worker
+        // writes only confirmed states. Failed jobs become eligible again.
+        $queue->eval(<<<'LUA'
+local room = math.min(4, 100 - redis.call('LLEN', KEYS[1]))
+local added = 0
+for i = 2, #KEYS do
+    if added >= room then break end
+    if redis.call('SET', KEYS[i], '1', 'NX', 'EX', 90) then
+        redis.call('LPUSH', KEYS[1], ARGV[i-1])
+        added = added + 1
+    end
+end
+if added > 0 then redis.call('EXPIRE', KEYS[1], 86400) end
+return added
+LUA, array_merge($locks, $jobs), count($locks));
     } catch (Throwable $e) {
         // Explicit conversation restrictions still apply without Redis.
     }

@@ -74,6 +74,7 @@ VAAK_WORKER_BIN="$worker_bin" "$runner" api/bin/wafrn-catalog-smoke.php
 
 export AP_DB_DSN="pgsql:host=${PGHOST};port=${PGPORT};dbname=${db};user=${PGUSER}"
 export VAAK_REDIS_DSN="$redis_dsn"
+"$runner" api/bin/bsky-dm-status-redis-smoke.php
 export LIBRARY_FIXTURE_SOCKET="$socket"
 
 echo "==> schema"
@@ -128,6 +129,18 @@ psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_signal_fixture'
 AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
   SIGNAL_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_signal_fixture" \
   "$runner" api/bin/signal-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_ask_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  ASK_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_ask_fixture" \
+  "$runner" api/bin/ask-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_archive_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  ARCHIVE_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_archive_fixture" \
+  "$runner" api/bin/cold-archive-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_move_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  ARCHIVE_MOVE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_move_fixture" \
+  "$runner" api/bin/archive-move-rust-smoke.php
 PROJECTION_WRITE_TEST_DSN="$AP_DB_DSN" "$runner" api/bin/notif-projection-batch-smoke.php
 MAINTENANCE_TEST_PG_DSN="$AP_DB_DSN" "$runner" api/bin/maintenance-cache-smoke.php
 VAAK_WORKER_BIN="$worker_bin" FOLLOW_FALLBACK_TEST_DSN="$AP_DB_DSN" "$runner" api/bin/follow-fallback-smoke.php

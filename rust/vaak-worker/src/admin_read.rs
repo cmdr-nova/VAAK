@@ -21,7 +21,7 @@ struct Binding<'a>{owner_id:i64,view:&'a View,mode:&'a Mode,offset:i64,approvals
 struct Invite {id:i64,code:String,created_at:String,used_at:Option<String>,note:Option<String>}
 #[derive(Debug,Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Application {id:i64,username:String,email:Option<String>,status:String,created_at:String,decided_at:Option<String>}
+struct Application {id:i64,username:String,email:Option<String>,status:String,created_at:String,decided_at:Option<String>,#[serde(skip_serializing)]application_ip:Option<std::net::IpAddr>,#[serde(skip_serializing)]vpn_hint:Option<String>}
 fn secret()->Option<String>{if std::env::var("VAAK_ADMIN_READ_NATIVE").ok().as_deref()!=Some("1"){return None;}std::env::var("VAAK_ADMIN_READ_SECRET").ok().filter(|s|s.len()>=32)}
 pub(crate) fn enabled()->bool{secret().is_some()}
 /// Constant-time check of the loopback token PHP sends with every native call.
@@ -76,10 +76,16 @@ fn invites(rows:&[Invite],now:i64)->Result<String>{
  }Ok(h)
 }
 fn applications(rows:&[Application],r:&Request)->String{
- let mut h=format!(r#"<p class="meta">{}</p>"#,if r.approvals_enabled{"Applications require approval before an account is created."}else{"Registration applications are closed. Invite registration continues as usual."});
+ // PHP owns registration controls. Avoid duplicating IPs in the bridge rows.
+ let mut h=String::from("<!-- approval-cards-v2 -->");
  if rows.is_empty(){h.push_str(r#"<div class="empty">No applications.</div>"#);}
  for row in rows{
   h.push_str(&format!(r#"<article class="card"><strong>{}</strong><p>{}</p><p class="meta">{} · {}</p>"#,esc(&row.username),esc(row.email.as_deref().unwrap_or("")),esc(&row.created_at),esc(&row.status)));
+  if row.status=="pending" {
+   let ip=row.application_ip.map(|addr|addr.to_string()).unwrap_or_else(||"Unknown".into());
+   let vpn=match row.vpn_hint.as_deref(){Some("match")=>"Possible VPN (listed range)",Some("miss")=>"No known match",_=>"Unknown"};
+   h.push_str(&format!(r#"<p class="meta">Application IP · {ip} · VPN · {vpn}</p>"#));
+  }
   if row.status=="pending"&&r.approvals_enabled{h.push_str(&format!(r#"<form method="post" action="?view=approvals"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="application_id" value="{}"><button class="btn" name="action" value="registration_approve">Approve</button><button class="btn" name="action" value="registration_reject">Reject</button></form>"#,esc(&r.csrf),row.id));}
   h.push_str("</article>");
  }
@@ -138,7 +144,9 @@ async fn paint(cfg:&crate::config::Config,r:&Request)->Result<Value>{
   View::Downranked=>Collected::Downranked(downranked::collect(&db,cfg,r.now).await?),
   View::FriendServers=>Collected::FriendServers(friend_servers::collect(&db).await?),
   View::Approvals=>{
-   let mut rows=Vec::new();for row in db.query("SELECT jsonb_build_object('id',id::bigint,'username',username,'email',email,'status',status,'created_at',created_at,'decided_at',decided_at) FROM ap_registration_applications ORDER BY id DESC LIMIT 100 OFFSET $1",&[&r.offset]).await?{rows.push(serde_json::from_value::<Application>(row.get(0))?);}
+   let mut rows=Vec::new();for row in db.query("SELECT jsonb_build_object('id',id::bigint,'username',username,'email',email,'status',status,'created_at',created_at,'decided_at',decided_at,
+   'application_ip',CASE WHEN status='pending' THEN application_ip END,
+   'vpn_hint',CASE WHEN status='pending' THEN vpn_hint END) FROM ap_registration_applications ORDER BY id DESC LIMIT 100 OFFSET $1",&[&r.offset]).await?{rows.push(serde_json::from_value::<Application>(row.get(0))?);}
    Collected::Applications(rows)
   }
  };
@@ -246,5 +254,28 @@ mod friend_servers;
  #[test]fn report_row_model_is_closed(){assert!(serde_json::from_value::<moderation::Report>(json!({"id":1,"direction":"in","state":"open","reporter_actor_id":"https://r/u","target_actor_id":null,"status_uris_json":null,"comment":null,"about_us":"0","admin_notes":"","created_at":"a","activity_id":"x"})).is_err());}
  #[test]fn block_row_model_is_closed(){assert!(serde_json::from_value::<blocks::Block>(json!({"id":1,"scope":"domain","value":"x","kind":"block","reason":null,"created_at":"a","created_by":"admin"})).is_err());}
  #[test]fn relay_row_model_is_closed(){assert!(serde_json::from_value::<relays::Relay>(json!({"id":1,"inbox_url":"https://r/inbox","state":"idle","follow_activity_id":null,"created_at":"a","updated_at":"b","secret":"x"})).is_err());}
+ #[test]
+ fn approval_evidence_is_pending_html_only() {
+     let request: Request = serde_json::from_value(json!({
+         "protocol_version":1,"owner_id":1,"csrf":"<&","view":"approvals","mode":"shell",
+         "offset":100,"approvals_enabled":true,"now":100,"php_timezone":"UTC"
+     })).unwrap();
+     let mut row: Application = serde_json::from_value(json!({
+         "id":1,"username":"<applicant>","status":"pending","created_at":"now",
+         "application_ip":"192.0.2.9","vpn_hint":"match"
+     })).unwrap();
+     let model = serde_json::to_value(&row).unwrap();
+     assert!(model.get("application_ip").is_none() && model.get("vpn_hint").is_none());
+     let html = applications(&[row.clone()], &request);
+     assert!(html.starts_with("<!-- approval-cards-v2 -->"));
+     assert!(html.contains("192.0.2.9") && html.contains("Possible VPN"));
+     assert!(html.contains("Previous") && html.contains("registration_approve"));
+     assert!(!html.contains("<applicant>") && !html.contains("registration_close"));
+     for status in ["approved", "rejected"] {
+         row.status = status.into();
+         let html = applications(std::slice::from_ref(&row), &request);
+         assert!(!html.contains("192.0.2.9") && !html.contains("VPN") && !html.contains("registration_approve"));
+     }
+ }
  #[test]fn no_application_hash_model(){assert!(serde_json::from_value::<Application>(json!({"id":1,"username":"x","email":null,"status":"pending","created_at":"now","decided_at":null,"password_hash":"forbidden"})).is_err());}
 }

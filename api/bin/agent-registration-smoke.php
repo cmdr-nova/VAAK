@@ -3,7 +3,6 @@ declare(strict_types=1);
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 putenv('APPROVAL_REFERENCE_SETUP_ONLY=1');
 require __DIR__.'/registration-approvals-reference.php';
-approval_load(dirname(__DIR__).'/ap-registration-approvals.php','ap_registration_accepting');
 require dirname(__DIR__).'/ap-agent-registration.php';
 require dirname(__DIR__).'/ap-agent-registration-center.php';
 

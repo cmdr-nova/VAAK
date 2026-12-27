@@ -97,36 +97,37 @@ $db->exec("INSERT INTO ap_publish_delivery_queue (id, status, updated_at, note_i
     (3, 'pending', '{$old}', 'old-pending'),
     (4, 'succeeded', '{$fresh}', 'fresh-ok')");
 $db->exec("INSERT INTO bsky_actor_refresh_queue (owner_user_id, actor_ref, status, queued_at) VALUES
-    (9, 'did:plc:old', 'succeeded', '{$old}'),
+    (9, 'did:plc:old', 'failed', '{$old}'),
     (9, 'did:plc:pending', 'pending', '{$old}')");
 $db->exec("INSERT INTO ap_users (id, status, updated_at) VALUES (1, 'succeeded', '{$old}')");
 
 $beforeQueue = count_rows($db, 'ap_publish_delivery_queue');
 $beforeBsky = count_rows($db, 'bsky_actor_refresh_queue');
 $beforeUsers = count_rows($db, 'ap_users');
+$now = strtotime($cutoff) + 7*86400;
+$move = static fn (string $table, bool $dry=false) => ap_maintain_move_archive($db, $table, $now, 7, $dry)['deleted'];
+if ($move('ap_publish_delivery_queue', true) !== 2 || count_rows($db, 'ap_cold_archive')) fail('dry run');
 $db->beginTransaction();
-$rolledArchive = ap_maintain_archive_expired($db, 'ap_publish_delivery_queue', 'updated_at', ['succeeded', 'failed'], $cutoff, false);
-$db->prepare('DELETE FROM ap_publish_delivery_queue WHERE status IN (?, ?) AND updated_at < ?')
-    ->execute(['succeeded', 'failed', $cutoff]);
+if ($move('ap_publish_delivery_queue') !== 2 || count_rows($db, 'ap_cold_archive') !== 1) fail('rollback pass');
 $db->rollBack();
-if ($rolledArchive < 1) {
-    fail('rollback pass archived nothing');
-}
-if (count_rows($db, 'ap_publish_delivery_queue') !== $beforeQueue
-    || count_rows($db, 'ap_cold_archive') !== 0) {
+if (count_rows($db, 'ap_publish_delivery_queue') !== $beforeQueue || count_rows($db, 'ap_cold_archive')) {
     fail('rollback left queue or cold-archive rows behind');
 }
-
-$archived = ap_maintain_archive_expired($db, 'ap_publish_delivery_queue', 'updated_at', ['succeeded', 'failed'], $cutoff, false);
-$bskyArchived = ap_maintain_archive_expired($db, 'bsky_actor_refresh_queue', 'queued_at', ['succeeded', 'failed'], $cutoff, false);
-$refused = ap_maintain_archive_expired($db, 'ap_users', 'updated_at', ['succeeded', 'failed'], $cutoff, false);
-if ($archived !== 2 || $bskyArchived !== 1 || $refused !== 0) {
-    fail("archive counts publish={$archived} bsky={$bskyArchived} refused={$refused}");
+$db->exec("CREATE TRIGGER fail_copy BEFORE INSERT ON ap_cold_archive BEGIN SELECT RAISE(IGNORE); END");
+$db->beginTransaction();
+try {
+    $move('ap_publish_delivery_queue');
+    fail('ignored insert allowed a delete');
+} catch (RuntimeException $e) {
+    if (!$db->inTransaction() || count_rows($db, 'ap_publish_delivery_queue') !== $beforeQueue) fail('failed copy savepoint');
 }
-$db->prepare('DELETE FROM ap_publish_delivery_queue WHERE status IN (?, ?) AND updated_at < ?')
-    ->execute(['succeeded', 'failed', $cutoff]);
-$db->prepare('DELETE FROM bsky_actor_refresh_queue WHERE status IN (?, ?) AND queued_at < ?')
-    ->execute(['succeeded', 'failed', $cutoff]);
+$db->commit();
+$db->exec('DROP TRIGGER fail_copy');
+if ($move('ap_publish_delivery_queue') !== 2 || $move('bsky_actor_refresh_queue') !== 1) fail('move counts');
+try {
+    $move('ap_users');
+    fail('unlisted table accepted');
+} catch (InvalidArgumentException $e) {}
 
 $left = $db->query('SELECT note_id FROM ap_publish_delivery_queue ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
 if ($left !== ['old-pending', 'fresh-ok']) {
@@ -142,7 +143,6 @@ if (count_rows($db, 'ap_users') !== $beforeUsers) {
 $cold = $db->query('SELECT source_table, source_id FROM ap_cold_archive ORDER BY source_table, source_id')->fetchAll();
 $coldIds = array_map(static fn (array $row): string => $row['source_table'] . ':' . $row['source_id'], $cold);
 $expectCold = [
-    'ap_publish_delivery_queue:1',
     'ap_publish_delivery_queue:2',
     'bsky_actor_refresh_queue:9:did:plc:old',
 ];
@@ -152,6 +152,20 @@ if ($coldIds !== $expectCold) {
 if ($beforeBsky !== 2) {
     fail('fixture did not insert both Bluesky rows');
 }
+
+// An encoding error on the second row must roll back the first copy too.
+$db->exec("CREATE TABLE events (id INTEGER PRIMARY KEY, created_at TEXT, actor_id TEXT, summary TEXT);
+    INSERT INTO events VALUES (1,'2023',NULL,'ok'),(2,'2023',NULL,X'FF')");
+try {
+    $move('events');
+    fail('invalid JSON archived');
+} catch (JsonException $e) {
+    if (count_rows($db,'events') !== 2 || count_rows($db,'ap_cold_archive') !== 2) fail('failed encoding left a partial move');
+}
+$db->exec("UPDATE events SET summary='valid' WHERE id=2");
+if ($move('events') !== 2) fail('encoding retry');
+$db->exec("INSERT INTO events VALUES (1,'2023',NULL,'ok'),(2,'2023',NULL,'changed')");
+if ($move('events') !== 1 || (int)$db->query('SELECT id FROM events')->fetchColumn() !== 2) fail('existing copy mismatch');
 
 $rel = new PDO('sqlite::memory:', null, null, [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,

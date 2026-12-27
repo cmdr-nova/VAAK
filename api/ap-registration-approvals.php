@@ -7,6 +7,7 @@ if (PHP_SAPI !== 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
     exit('Library only');
 }
 require_once __DIR__ . '/ap-auth.php';
+require_once __DIR__ . '/ap-client-ip.php';
 require_once __DIR__ . '/ap-supporter.php';
 
 function ap_registration_approvals_enabled(): bool
@@ -122,17 +123,21 @@ function ap_registration_approvals_schema(PDO $db): void
     $db->exec("CREATE TABLE IF NOT EXISTS ap_registration_applications (
         id $id, username TEXT NOT NULL, email TEXT, password_hash TEXT,
         status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
-        created_at TEXT NOT NULL, decided_at TEXT, decided_by BIGINT, user_id BIGINT, supporter_hash TEXT
+        created_at TEXT NOT NULL, decided_at TEXT, decided_by BIGINT, user_id BIGINT, supporter_hash TEXT, application_ip TEXT, vpn_hint TEXT
     )");
-    $has = ap_db_driver($db)==='pgsql'
-        ? (function_exists('ap_schema_has_column')
-            ? ap_schema_has_column($db, 'ap_registration_applications', 'supporter_hash')
-            : $db->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ap_registration_applications' AND column_name='supporter_hash'")->fetchColumn())
-        : in_array('supporter_hash',array_column($db->query('PRAGMA table_info(ap_registration_applications)')->fetchAll(PDO::FETCH_ASSOC),'name'),true);
-    if (!$has) {
-        $db->exec('ALTER TABLE ap_registration_applications ADD COLUMN supporter_hash TEXT');
+    $pg = ap_db_driver($db) === 'pgsql';
+    $columns = $pg ? [] : array_column($db->query('PRAGMA table_info(ap_registration_applications)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    foreach (['supporter_hash', 'application_ip', 'vpn_hint'] as $column) {
+        $has = $pg
+            ? (function_exists('ap_column_exists')
+                ? ap_column_exists($db, 'ap_registration_applications', $column)
+                : $db->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ap_registration_applications' AND column_name='$column'")->fetchColumn())
+            : in_array($column, $columns, true);
+        if ($has) continue;
+        $guard = $pg ? 'IF NOT EXISTS ' : '';
+        $db->exec("ALTER TABLE ap_registration_applications ADD COLUMN $guard$column TEXT");
         if (function_exists('ap_schema_remember_column')) {
-            ap_schema_remember_column($db, 'ap_registration_applications', 'supporter_hash', null);
+            ap_schema_remember_column($db, 'ap_registration_applications', $column, null);
         }
     }
     $db->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_registration_pending_supporter ON ap_registration_applications(supporter_hash) WHERE status='pending' AND supporter_hash IS NOT NULL");
@@ -169,6 +174,35 @@ function ap_registration_rate_admit(): bool
     } finally {flock($fp,LOCK_UN);fclose($fp);}
 }
 
+// Claude: offline, human applications only. No network request or file scan inside the signup lock.
+// A range match is advisory. No coverage for this address family means unknown.
+function ap_registration_vpn_hint(string $ip): ?string
+{
+    $path = (string) getenv('VAAK_VPN_CIDR_FILE');
+    if (!str_starts_with($path, '/') || !is_file($path)) return null;
+    $fp = @fopen($path, 'rb');
+    if (!$fp) return null;
+    try {
+        $stat = fstat($fp);
+        if (!$stat || $stat['size'] > 2097152 || $stat['mtime'] < time() - 7 * 86400 || $stat['mtime'] > time()) return null;
+        $v6 = str_contains($ip, ':');
+        $hint = null;
+        for ($n = 0; $n < 65536 && ($line = fgets($fp, 256)) !== false; $n++) {
+            $range = trim(explode('#', $line, 2)[0]);
+            if ($range === '') continue;
+            [$net, $bits] = array_pad(explode('/', $range, 2), 2, null);
+            if (!filter_var($net, FILTER_VALIDATE_IP) || ($bits !== null &&
+                (!preg_match('/^[1-9][0-9]{0,2}$/D', $bits) || (int)$bits > (str_contains($net, ':') ? 128 : 32)))) return null;
+            if ($v6 !== str_contains($net, ':')) continue;
+            if (ap_client_ip_in_cidr($ip, $range)) $hint = 'match';
+            $hint ??= 'miss';
+        }
+        return feof($fp) ? $hint : null;
+    } finally {
+        fclose($fp);
+    }
+}
+
 function ap_registration_submit(string $username, string $password, string $email, string $csrf, string $supporterCode = ''): array
 {
     if (!ap_registration_approvals_enabled()) return ['ok' => false, 'error' => 'Registration applications are closed.'];
@@ -187,6 +221,15 @@ function ap_registration_submit(string $username, string $password, string $emai
         return ['ok' => false, 'error' => 'Could not hash password. Use a password without unsupported bytes.'];
     }
     if (!is_string($hash)) return ['ok' => false, 'error' => 'Could not submit application.'];
+    $ip = ap_client_ip();
+    if (ap_client_ip_is_trusted_proxy($ip)) $ip = null;
+    if ($ip !== null) {
+        $packed = inet_pton($ip);
+        if (str_starts_with($packed, str_repeat(chr(0), 10) . "\xff\xff")) $packed = substr($packed, 12);
+        $ip = inet_ntop($packed);
+        if ($ip === '0.0.0.0' || $ip === '::' || ap_client_ip_is_trusted_proxy($ip)) $ip = null;
+    }
+    $vpn = $ip === null ? null : ap_registration_vpn_hint($ip);
     $db = ap_db();
     try {
         ap_registration_approvals_schema($db);
@@ -214,8 +257,8 @@ function ap_registration_submit(string $username, string $password, string $emai
         $st = $db->prepare("SELECT 1 FROM ap_registration_applications WHERE status = 'pending' AND (lower(username) = lower(?) OR (? <> '' AND lower(email) = lower(?)))");
         $st->execute([$username, $email, $email]);
         if ($st->fetchColumn()) throw new RuntimeException('An application with that username or email is already waiting for approval.', 4220);
-        $st = $db->prepare("INSERT INTO ap_registration_applications (username,email,password_hash,created_at,supporter_hash) VALUES (?,?,?,?,?)");
-        $st->execute([$username, $email !== '' ? $email : null, $hash, ap_db_now(), $supporterHash]);
+        $st = $db->prepare("INSERT INTO ap_registration_applications (username,email,password_hash,created_at,supporter_hash,application_ip,vpn_hint) VALUES (?,?,?,?,?,?,?)");
+        $st->execute([$username, $email !== '' ? $email : null, $hash, ap_db_now(), $supporterHash, $ip, $vpn]);
         $db->commit();
         return ['ok' => true, 'pending' => true];
     } catch (PDOException $e) {
@@ -223,9 +266,8 @@ function ap_registration_submit(string $username, string $password, string $emai
         $state = (string) $e->getCode();
         // A concurrent pending row lost the race against the unique indexes above.
         if ($state === '23505') return ['ok' => false, 'error' => 'An application with that username or email is already waiting for approval.'];
-        // Integrity errors can quote submitted values, so only other classes log the driver text.
-        error_log('vaak registration submit failed: SQLSTATE ' . $state
-            . (str_starts_with($state, '23') ? '' : ' ' . preg_replace('/\s+/', ' ', $e->getMessage())));
+        // Driver detail can echo the application, including its IP and password hash.
+        error_log('vaak registration submit failed: SQLSTATE ' . $state);
         return ['ok' => false, 'error' => 'The server could not save your application (database error ' . $state . ', logged). Try again later or tell an admin.'];
     } catch (Throwable $e) {
         if ($db->inTransaction()) $db->rollBack();
@@ -268,7 +310,9 @@ function ap_registration_applications_list(int $offset = 0): array
     ap_registration_approvals_schema($db);
     // Hashes are never included in read page models.
     $offset = max(0, $offset);
-    $rows = $db->query("SELECT id,username,email,status,created_at,decided_at FROM ap_registration_applications ORDER BY id DESC LIMIT 100 OFFSET " . $offset)->fetchAll(PDO::FETCH_ASSOC);
+    $rows = $db->query("SELECT id,username,email,status,created_at,decided_at,
+        CASE WHEN status='pending' THEN application_ip END AS application_ip,
+        CASE WHEN status='pending' THEN vpn_hint END AS vpn_hint FROM ap_registration_applications ORDER BY id DESC LIMIT 100 OFFSET " . $offset)->fetchAll(PDO::FETCH_ASSOC);
     return ap_registration_current_admin($db) ? $rows : [];
 }
 
@@ -286,7 +330,7 @@ function ap_registration_decide(int $id, string $decision, string $csrf): array
         ap_registration_approvals_lock($db);
         $admin = ap_registration_current_admin($db, true);
         if (!$admin) throw new RuntimeException('Admin only');
-        $st = $db->prepare('SELECT * FROM ap_registration_applications WHERE id = ?');
+        $st = $db->prepare('SELECT username,email,password_hash,supporter_hash,status FROM ap_registration_applications WHERE id = ?');
         $st->execute([$id]);
         $row = $st->fetch(PDO::FETCH_ASSOC);
         if (!is_array($row)) throw new RuntimeException('Missing application');
@@ -305,7 +349,7 @@ function ap_registration_decide(int $id, string $decision, string $csrf): array
             }
             $created = [$row['username'], $uid];
         }
-        $st = $db->prepare("UPDATE ap_registration_applications SET status=?,password_hash=NULL,supporter_hash=NULL,decided_at=?,decided_by=?,user_id=? WHERE id=? AND status='pending'");
+        $st = $db->prepare("UPDATE ap_registration_applications SET status=?,password_hash=NULL,supporter_hash=NULL,application_ip=NULL,vpn_hint=NULL,decided_at=?,decided_by=?,user_id=? WHERE id=? AND status='pending'");
         $st->execute([$decision,$now,(int) $admin['id'],$uid,$id]);
         if ($st->rowCount() !== 1) throw new RuntimeException('Decision race');
         $db->commit();

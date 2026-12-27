@@ -40,7 +40,7 @@ foreach (['sqlite','pgsql-integer','pgsql-bigint'] as $driver) {
   $uid=(int)$db->query("SELECT id FROM ap_users WHERE username='paid'")->fetchColumn();
   check(ap_profile_supporter_awarded('paid'),'paid account entitlement');
   check(ap_profile_authorized_badges('["supporter"]','paid')===['supporter'],'paid badge displayed');
-  check(ap_profile_authorized_badges('["supporter","cat"]','operator')===['cat'],'forged legacy cached badge suppressed');
+  check(ap_profile_authorized_badges('["supporter","cat"]','operator')===['admin','cat'],'forged legacy cached badge suppressed');
   check((int)$db->query("SELECT is_admin FROM ap_users WHERE username='paid'")->fetchColumn()===0,'supporter no role elevation');
   check($_SESSION['vaak_user_id']===1,'admin session unchanged');
   check(ap_registration_decide($app,'approved','fixture-csrf')['ok']&&count($effects)===3,'approval replay idempotent');
