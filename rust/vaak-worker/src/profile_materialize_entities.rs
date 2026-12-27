@@ -62,6 +62,16 @@ pub(super) fn clean_event_text(raw:&str)->String {
  text=re!(r"(?i)^RE:\s*https?://\S+?(?:/notes/[a-f0-9]+|/[0-9]+)").replace(&text,"").into_owned();text=re!(r"(?i)RE:\s*https?://\S+").replace_all(&text,"").into_owned();
  text=re!(r"^↪ QT(?:\s+@\S+:)?\s*").replace(&text,"").into_owned();text=re!(r"[ \t]+").replace_all(&text," ").into_owned();text=re!(r"\n{3,}").replace_all(&text,"\n\n").into_owned();crate::library::card::php_trim(&text).to_owned()
 }
+// Match ap_masto_content_with_mentions. A standalone letter after a host
+// is authored text. Joining it to the host can change the recipient.
+fn canonical_mention_text(raw: &str) -> String {
+  let mut text=crate::home_hydrate_ranked::html_entity_decode(raw);
+  text=re!(r"@([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})@bsky\.brid\.gy\b").replace_all(&text,"@$1").into_owned();
+  text=re!(r"(?i)@#([\p{L}\p{N}_]+)@(?:[a-z0-9.-]+\.[a-z]{2,})").replace_all(&text,"#$1").into_owned();text=re!(r"@#([\p{L}\p{N}_]+)").replace_all(&text,"#$1").into_owned();
+  let previous=text.clone();text=re!(r"(^|[^\w@])(@[\w]+@(?:[a-z0-9-]+\.)+[a-z]{2,})").replace_all(&previous,|c:&regex::Captures|{if previous[c.get(0).unwrap().end()..].chars().next().is_some_and(|ch|ch.is_uppercase()||ch.is_numeric()){format!("{}{} ",&c[1],&c[2])}else{c[0].into()}}).into_owned();
+  text
+}
+
 impl Projector<'_> {
  pub(super) async fn mention_from_actor(&mut self,actor:&str)->Result<Value>{
   let actor=crate::library::card::php_trim(actor).trim_end_matches('/');
@@ -79,12 +89,8 @@ impl Projector<'_> {
  }
  pub(super) async fn canonical_pack(&mut self,raw:&str)->Result<Value>{self.canonical_pack_with_actors(raw,&[]).await}
  pub(super) async fn canonical_pack_with_actors(&mut self,raw:&str,extra:&[String])->Result<Value>{
-  let mut text=crate::home_hydrate_ranked::html_entity_decode(raw);
-  text=re!(r"@([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})@bsky\.brid\.gy\b").replace_all(&text,"@$1").into_owned();
-  text=re!(r"(?i)@#([\p{L}\p{N}_]+)@(?:[a-z0-9.-]+\.[a-z]{2,})").replace_all(&text,"#$1").into_owned();text=re!(r"@#([\p{L}\p{N}_]+)").replace_all(&text,"#$1").into_owned();
+  let mut text=canonical_mention_text(raw);
   let mut mentions:Vec<Value>=vec![];for actor in extra{if !actor.is_empty(){let mention=self.mention_from_actor(actor).await?;if let Some(old)=mentions.iter_mut().find(|m|s(m,"acct").eq_ignore_ascii_case(s(&mention,"acct"))){*old=mention}else{mentions.push(mention)}}}
-  for _ in 0..8{let previous=text.clone();text=re!(r"(@[\w]+@(?:[a-z0-9-]+\.)+[a-z]{2,})\s([a-z])").replace_all(&previous,|c:&regex::Captures|{let tail=&previous[c.get(0).unwrap().end()..];if tail.chars().next().is_none_or(|ch|ch.is_whitespace()||ch=='@'||!(ch.is_alphanumeric()||ch=='_')){format!("{}{}",&c[1],&c[2])}else{c[0].into()}}).into_owned();if text==previous{break}}
-  let previous=text.clone();text=re!(r"(^|[^\w@])(@[\w]+@(?:[a-z0-9-]+\.)+[a-z]{2,})").replace_all(&previous,|c:&regex::Captures|{if previous[c.get(0).unwrap().end()..].chars().next().is_some_and(|ch|ch.is_uppercase()||ch.is_numeric()){format!("{}{} ",&c[1],&c[2])}else{c[0].into()}}).into_owned();
   let mut known:Vec<String>=mentions.iter().map(|m|crate::library::card::php_trim(s(m,"username")).to_owned()).filter(|u|!u.is_empty()&re!(r"^\w+$").is_match(u)).collect();known.sort_by_key(|u|std::cmp::Reverse(u.len()));known.dedup_by(|a,b|a.eq_ignore_ascii_case(b));
   for user in known{let previous=text.clone();let re=regex::Regex::new(&format!(r"(^|[^\w@])@({})",regex::escape(&user)))?;text=re.replace_all(&previous,|c:&regex::Captures|{if previous[c.get(0).unwrap().end()..].chars().next().is_some_and(|ch|ch.is_uppercase()||ch.is_numeric()){format!("{}@{} ",&c[1],&c[2])}else{c[0].into()}}).into_owned();}
   let previous=text.clone();text=re!(r"(^|[^A-Za-z0-9_])(@[A-Za-z0-9_]+@mkultra\.monster)([\p{L}\p{N}][\p{L}\p{N}_-]*)").replace_all(&previous,|c:&regex::Captures|{if previous[c.get(0).unwrap().end()..].chars().next().is_none_or(|ch|ch.is_whitespace()||ch.is_ascii_punctuation()){format!("{}{} {}",&c[1],&c[2],&c[3])}else{c[0].into()}}).into_owned();
@@ -165,6 +171,18 @@ mod tests{
   assert!(proof.require_current(&db).await.is_err(),"a changed cached actor must reject the admitted discovery");
   db.batch_execute(&format!("SET search_path TO public;DROP SCHEMA {schema} CASCADE")).await.unwrap();
  }
+ #[test]
+ fn mention_host_preserves_authored_separator() {
+     let actor = json!({"acct":"ada@remote.wales","username":"ada","url":"https://remote.wales/users/ada"});
+     for tail in [" i think", " a reply", " i, yes", " a b c", "\ni agree", " x"] {
+         let body = format!("@ada@remote.wales{tail}");
+         let text = canonical_mention_text(&body);
+         assert_eq!(text, body);
+         let pack = render_pack(&text, std::slice::from_ref(&actor)).unwrap();
+         assert!(s(&pack, "content").contains("href=\"https://remote.wales/users/ada\""));
+     }
+ }
+
  #[test]
  fn actual_canonical_entity_helpers() {
      // Use this checkout's PHP output, never a stale capture from another build.

@@ -83,6 +83,21 @@ $ampParent = 'hell yup, the goat & usual';
 $ampLegacy = '↩ ' . ap_masto_reply_parent_preview($ampParent) . "\n\n" . $reply;
 reply_check(ap_masto_reply_api_text($ampLegacy, $ampParent) === $reply, 'encoded parent preview still unwraps only the bake');
 
+function ap_masto_remote_account(string $actor): array
+{
+    $user = basename($actor);
+    return ['id' => '2', 'username' => $user, 'acct' => $user . '@' . parse_url($actor, PHP_URL_HOST), 'uri' => $actor];
+}
+
+// A standalone letter after a domain belongs to the reply, even before punctuation.
+foreach ([' i think', ' a reply', ' i, yes', ' a b c', "\ni agree", ' x'] as $tail) {
+    $actor = 'https://remote.wales/users/ada';
+    $pack = ap_masto_content_with_mentions('@ada@remote.wales' . $tail, [$actor]);
+    reply_check(array_column($pack['mentions'], 'acct') === ['ada@remote.wales'], 'only the written recipient survives ' . $tail);
+    reply_check(str_contains($pack['content'], 'href="' . $actor . '"'), 'original mention URL survives');
+    reply_check(strip_tags($pack['content']) === '@ada@remote.wales' . $tail, 'preserve body after mention ' . $tail);
+}
+
 $fresh = ap_masto_content_with_mentions($plainReply);
 reply_check(!str_contains($fresh['content'], 'hell yup'), 'formatted reply omits the parent excerpt');
 reply_check(!str_contains($fresh['content'], '↩'), 'formatted reply omits the reply-context marker');
