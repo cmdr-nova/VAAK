@@ -7899,19 +7899,7 @@ function ap_notification_projection_write(int $ownerUserId, array $items): void
         }
     }
     try {
-        $db = ap_db();
-        $st = $db->prepare(
-            'INSERT INTO ap_notification_projection
-                (owner_user_id, notification_id, notification_type, actor_id, status_id, payload_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(owner_user_id, notification_id) DO UPDATE SET
-                notification_type = excluded.notification_type,
-                actor_id = excluded.actor_id,
-                status_id = excluded.status_id,
-                payload_json = excluded.payload_json,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at'
-        );
+        $rows = [];
         $now = gmdate('c');
         foreach (array_slice($items, 0, 80) as $item) {
             if (!is_array($item)) {
@@ -7928,7 +7916,9 @@ function ap_notification_projection_write(int $ownerUserId, array $items): void
             if (!is_string($payload) || $payload === '') {
                 continue;
             }
-            $st->execute([
+            // Claude: PostgreSQL cannot update the same key twice in one INSERT.
+            // Preserve the last encodable item per trimmed ID within this owner.
+            $rows[$notificationId] = [
                 $ownerUserId,
                 $notificationId,
                 (string) ($item['type'] ?? 'mention'),
@@ -7937,11 +7927,31 @@ function ap_notification_projection_write(int $ownerUserId, array $items): void
                 $payload,
                 $created !== '' ? $created : $now,
                 $now,
-            ]);
+            ];
         }
+        if (!$rows) return;
+
+        // Overlapping pages take row locks in consistent order. The read path
+        // orders by created_at and notification_id, independent of insert order.
+        ksort($rows, SORT_STRING);
+        $values = implode(', ', array_fill(0, count($rows), '(?, ?, ?, ?, ?, ?, ?, ?)'));
+        $db = ap_db();
+        $st = $db->prepare(
+            'INSERT INTO ap_notification_projection
+                (owner_user_id, notification_id, notification_type, actor_id, status_id, payload_json, created_at, updated_at)
+             VALUES ' . $values . '
+             ON CONFLICT(owner_user_id, notification_id) DO UPDATE SET
+                notification_type = excluded.notification_type,
+                actor_id = excluded.actor_id,
+                status_id = excluded.status_id,
+                payload_json = excluded.payload_json,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at'
+        );
+        $st->execute(array_merge(...array_values($rows)));
     } catch (Throwable $e) {
         // Projection writes are rebuildable and must never break notifications.
-        error_log('[ap-masto] notification projection write skipped: ' . $e->getMessage());
+        error_log('[ap-masto] notification projection write skipped: ' . $e->getCode());
     }
 }
 

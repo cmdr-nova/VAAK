@@ -1637,6 +1637,27 @@ mod list_key_generation {
 #[cfg(test)]
 mod reply_preview_projection_regression {
     #[test]
+    fn batched_php_payloads_match_rust_reader() {
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/bin");
+        let output = std::process::Command::new(bin.join("php-policy-test"))
+            .arg(bin.join("notif-projection-batch-smoke.php"))
+            .arg("--export-page")
+            .env_remove("PROJECTION_WRITE_TEST_DSN")
+            .output()
+            .expect("run PHP projection fixture");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let actual: Vec<_> = page["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|raw| super::projection_item(serde_json::from_str(raw.as_str().unwrap()).unwrap()).unwrap())
+            .collect();
+        assert_eq!(actual.len(), 80);
+        assert_eq!(actual.as_slice(), page["expected"].as_array().unwrap().as_slice());
+    }
+
+    #[test]
     fn projection_requires_integer_provenance_and_preserves_authored_html() {
         let original = serde_json::json!({"id":"1", "status":{"content":"<p>↩ Authored arrow</p><p>Authored continuation</p>"}});
         assert!(super::projection_item(original.clone()).is_none());

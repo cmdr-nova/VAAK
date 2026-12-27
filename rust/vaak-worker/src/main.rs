@@ -102,7 +102,7 @@ mod search_index;
 mod search_gaps;
 mod bsky_gone;
 mod bsky_observations;
-mod preview_prune;
+mod cache_prune;
 mod emoji_prune;
 mod bsky_post_identity;
 mod thin_media;
@@ -210,6 +210,24 @@ enum Command {
         #[arg(long)] meta: i64,
         #[arg(long)] now: i64,
         #[arg(long, value_parser=clap::value_parser!(u32).range(7..=180))] days: u32,
+    },
+    /// Scheduled retention of recommendation signals older than 90 days.
+    SignalPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Scheduled cleanup of expired Mastodon publishing reservations.
+    MastoStatusKeyPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
+    },
+    /// Scheduled expiry of rebuildable notification projections.
+    NotificationProjectionPrune {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] now: i64,
     },
     /// Maintenance-only expiry of cached link cards.
     PreviewPrune {
@@ -569,9 +587,21 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(emoji_prune::run(*backend, *table, *meta, *now, *days));
         }
+        Command::SignalPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::Signal, *backend, *table, *now));
+        }
+        Command::MastoStatusKeyPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::MastoStatusKey, *backend, *table, *now));
+        }
+        Command::NotificationProjectionPrune {backend, table, now} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(cache_prune::run(cache_prune::Target::NotificationProjection, *backend, *table, *now));
+        }
         Command::PreviewPrune {backend, table, now} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                .block_on(preview_prune::run(*backend, *table, *now));
+                .block_on(cache_prune::run(cache_prune::Target::Preview, *backend, *table, *now));
         }
         Command::BskyObservationRefresh {backend, table, posts, now, batch, passes} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
@@ -674,7 +704,7 @@ async fn worker_main(cli: Cli) -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,

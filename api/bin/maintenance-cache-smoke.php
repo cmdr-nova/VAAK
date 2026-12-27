@@ -216,8 +216,8 @@ $at = 1704067200;
 $insert = $db->prepare("INSERT INTO link_preview_cards VALUES (?,?)");
 for ($i = 0; $i < 501; $i++) $insert->execute(["old-$i", gmdate('c',$at-1)]);
 $insert->execute(['exact', gmdate('c',$at)]);
-maintenance_check(ap_maintain_preview_prune($db,$at,true) === 501, 'preview dry count');
-maintenance_check(ap_maintain_preview_prune($db,$at,false) === 501, 'preview rollback pages');
+maintenance_check(ap_maintain_cache_prune($db,$at,true, 'preview-prune') === 501, 'preview dry count');
+maintenance_check(ap_maintain_cache_prune($db,$at,false, 'preview-prune') === 501, 'preview rollback pages');
 maintenance_check($db->query("SELECT url FROM link_preview_cards")->fetchAll(PDO::FETCH_COLUMN) === ['exact'], 'strict preview expiry');
 putenv('VAAK_RUST_EMOJI_PRUNE=0');
 $db->exec("CREATE TEMP TABLE remote_custom_emojis (host text, shortcode text, updated_at text, PRIMARY KEY(host,shortcode));
@@ -231,4 +231,13 @@ maintenance_check(ap_maintain_emoji_prune($db,$at+7*86400,7,false) === [1,1], 'e
 maintenance_check(ap_maintain_emoji_prune($db,$at+7*86400,7,false) === [0,0], 'emoji idempotent');
 maintenance_check($db->query("SELECT host FROM remote_custom_emojis WHERE shortcode='wave'")->fetchColumn() === 'did:plc:two'
     && $db->query("SELECT host FROM remote_emoji_host_meta")->fetchColumn() === 'one.test', 'independent host clocks');
+putenv('VAAK_RUST_NOTIFICATION_PROJECTION_PRUNE=0');
+$db->exec("CREATE TEMP TABLE ap_notification_projection (owner_user_id integer, notification_id text,
+    updated_at text, PRIMARY KEY(owner_user_id,notification_id));
+    INSERT INTO ap_notification_projection VALUES (1,'same','2023-12-31T23:59:59+00:00'),
+        (2,'same','2024-01-01T00:00:00+00:00'), (1,'fresh','2024-01-01T00:00:01+00:00')");
+$projection = static fn (bool $dry) => ap_maintain_cache_prune($db,$at+30*86400,$dry,'notification-projection-prune');
+maintenance_check($projection(true) === 1 && $projection(false) === 1, 'projection count and fallback');
+maintenance_check($projection(false) === 0 && (int)$db->query("SELECT owner_user_id FROM ap_notification_projection
+    WHERE notification_id='same'")->fetchColumn() === 2, 'projection owner and strict cutoff');
 echo "maintenance-cache-smoke: PASS ($checks checks)\n";
