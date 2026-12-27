@@ -129,6 +129,28 @@ psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_signal_fixture'
 AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
   SIGNAL_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_signal_fixture" \
   "$runner" api/bin/signal-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_home_expiry_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  HOME_EXPIRY_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_home_expiry_fixture" \
+  "$runner" api/bin/home-suppression-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_soft_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  SOFT_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_soft_fixture" \
+  "$runner" api/bin/soft-delete-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_oauth_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  OAUTH_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_oauth_fixture" \
+  "$runner" api/bin/oauth-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_inbox_retention_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  INBOX_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_inbox_retention_fixture" \
+  "$runner" api/bin/inbox-prune-rust-smoke.php
+psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_actor_retention_fixture'
+AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
+  ACTOR_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_actor_retention_fixture" \
+  "$runner" api/bin/actor-prune-rust-smoke.php
+tmp_cache_fixture="$(mktemp -d "$work/vaak-tmp-fixture.XXXXXXXX")"
+VAAK_WORKER_BIN="$worker_bin" "$runner" -d "sys_temp_dir=$tmp_cache_fixture" api/bin/tmp-prune-rust-smoke.php
 psql -v ON_ERROR_STOP=1 -q -d postgres -c 'CREATE DATABASE vaak_ask_fixture'
 AP_DB_USER="$PGUSER" AP_DB_PASSWORD="${PGPASSWORD:-}" VAAK_WORKER_BIN="$worker_bin" \
   ASK_PRUNE_TEST_DSN="pgsql:host=127.0.0.1;port=${PGPORT};dbname=vaak_ask_fixture" \

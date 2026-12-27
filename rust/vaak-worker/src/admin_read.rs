@@ -77,14 +77,17 @@ fn invites(rows:&[Invite],now:i64)->Result<String>{
 }
 fn applications(rows:&[Application],r:&Request)->String{
  // PHP owns registration controls. Avoid duplicating IPs in the bridge rows.
- let mut h=String::from("<!-- approval-cards-v2 -->");
+ let mut h=String::from("<!-- approval-cards-v3 -->");
  if rows.is_empty(){h.push_str(r#"<div class="empty">No applications.</div>"#);}
  for row in rows{
   h.push_str(&format!(r#"<article class="card"><strong>{}</strong><p>{}</p><p class="meta">{} · {}</p>"#,esc(&row.username),esc(row.email.as_deref().unwrap_or("")),esc(&row.created_at),esc(&row.status)));
   if row.status=="pending" {
-   let ip=row.application_ip.map(|addr|addr.to_string()).unwrap_or_else(||"Unknown".into());
-   let vpn=match row.vpn_hint.as_deref(){Some("match")=>"Possible VPN (listed range)",Some("miss")=>"No known match",_=>"Unknown"};
+   if let Some(ip)=row.application_ip {
+   let vpn=match row.vpn_hint.as_deref(){Some("match")=>"Possible VPN (listed range)",Some("miss")=>"No known match",_=>"No result at submission"};
    h.push_str(&format!(r#"<p class="meta">Application IP · {ip} · VPN · {vpn}</p>"#));
+   } else {
+    h.push_str(r#"<p class="meta">No IP address was recorded for this application. VPN use cannot be assessed.</p>"#);
+   }
   }
   if row.status=="pending"&&r.approvals_enabled{h.push_str(&format!(r#"<form method="post" action="?view=approvals"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="application_id" value="{}"><button class="btn" name="action" value="registration_approve">Approve</button><button class="btn" name="action" value="registration_reject">Reject</button></form>"#,esc(&r.csrf),row.id));}
   h.push_str("</article>");
@@ -267,7 +270,7 @@ mod friend_servers;
      let model = serde_json::to_value(&row).unwrap();
      assert!(model.get("application_ip").is_none() && model.get("vpn_hint").is_none());
      let html = applications(&[row.clone()], &request);
-     assert!(html.starts_with("<!-- approval-cards-v2 -->"));
+     assert!(html.starts_with("<!-- approval-cards-v3 -->"));
      assert!(html.contains("192.0.2.9") && html.contains("Possible VPN"));
      assert!(html.contains("Previous") && html.contains("registration_approve"));
      assert!(!html.contains("<applicant>") && !html.contains("registration_close"));

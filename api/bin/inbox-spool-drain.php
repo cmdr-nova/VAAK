@@ -600,17 +600,8 @@ while (time() < $deadline) {
                        finished_at = CASE WHEN attempts >= 5 THEN now() END,
                        claimed_at = NULL
                    WHERE state = 'processing' AND claimed_at < now() - interval '10 minutes'");
-        try {
-            $db->exec("DELETE FROM ap_inbox_route_shadow WHERE created_at < now() - interval '7 days'");
-        } catch (Throwable $e) {
-            // Table not migrated yet.
-        }
-        $db->exec("DELETE FROM ap_inbox_spool WHERE id IN (
-                       SELECT id FROM ap_inbox_spool
-                       WHERE (finished_at < now() - interval '7 days' AND state IN ('done', 'dropped'))
-                          -- Failed rows stay longer for debugging, but not forever.
-                          OR (finished_at < now() - interval '30 days' AND state = 'failed')
-                       LIMIT 5000)");
+        require_once dirname(__DIR__) . '/ap-inbox-retention.php';
+        ap_inbox_retention_tick($db);
     }
     inbox_drain_webpush_jobs($queue, $db);
     $claim->execute();

@@ -2,7 +2,7 @@
 //! admin_home_downrank_evidence_rows, ap_downrank_text_categories,
 //! actor_display_name, admin_remote_actor_href, admin_status_href,
 //! admin_home_downrank_audit_rows and the ap-admin `downranked` view. Admin only.
-//! PHP runs the stale-signal cleanup DELETE before asking, keeps the search
+//! Daily maintenance owns cleanup. PHP keeps the search
 //! filter (a search renders PHP), CSRF, and every clear, mute and block action.
 //! Text PHP's strip_tags would change, Bluesky/Threads profile links and
 //! non-URL actors render the PHP page instead. Spaces stand where the PHP
@@ -134,8 +134,16 @@ async fn evidence(db:&tokio_postgres::Client,actor:&str,wanted:&[String],last:&s
  Ok(out)
 }
 pub(super) async fn collect(db:&tokio_postgres::Client,cfg:&crate::config::Config,now:i64)->Result<Collected>{
- // Same order as PHP, with the primary key as its tiebreak (in PHP's query too).
- let rows=db.query("SELECT actor_id::text,score::bigint,categories_json::text,suppressed_until::text,last_object_id::text FROM ap_home_suppression ORDER BY suppressed_until DESC, score DESC, actor_id ASC, owner_user_id ASC LIMIT $1",&[&(MAX_SIGNALS+1)]).await?;
+ // Filter before LIMIT so a backlog awaiting nightly cleanup cannot crowd out active rows.
+ let cutoff=chrono::DateTime::from_timestamp(now,0).ok_or_else(||anyhow::anyhow!("invalid review time"))?
+  .to_rfc3339_opts(chrono::SecondsFormat::Secs,false);
+ let rows=db.query("SELECT actor_id::text,score::bigint,categories_json::text,suppressed_until::text,last_object_id::text
+  FROM ap_home_suppression WHERE suppressed_until > $2
+    AND NOT (lower(actor_id) LIKE 'https://mkultra.monster/users/%'
+          OR lower(actor_id) LIKE 'https://mkultra.monster/@%'
+          OR lower(actor_id) ~ '/(users/|@)cmdr_nova/?$')
+  ORDER BY suppressed_until DESC, score DESC, actor_id ASC, owner_user_id ASC LIMIT $1",
+  &[&(MAX_SIGNALS+1),&cutoff]).await?;
  if rows.len() as i64>MAX_SIGNALS{bail!("signal bound");}
  struct Agg {actor:String,score:i64,viewers:i64,until:i64,last:String,categories:Vec<String>}
  let mut agg:Vec<Agg>=Vec::new();

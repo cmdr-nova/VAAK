@@ -24,6 +24,8 @@ ap_registration_approvals_schema($approval_db);
 $approval_db->prepare('INSERT INTO ap_registration_applications(username,email,password_hash,created_at)VALUES(?,?,?,?)')->execute(['alice','alice@example.test','never-render-this-hash','now']);
 $approval_db->exec("UPDATE ap_registration_applications SET application_ip='2001:db8::a',vpn_hint='match'");
 $approval_db->exec("INSERT INTO ap_registration_applications(username,status,created_at,application_ip,vpn_hint) VALUES ('old','approved','now','192.0.2.10','match')");
+$approval_db->exec("INSERT INTO ap_registration_applications(username,status,created_at,application_ip,vpn_hint)
+ VALUES ('legacy','pending','now',NULL,NULL),('nocoverage','pending','now','198.51.100.5',NULL)");
 $results=[];
 foreach(['enabled','closed','guest','ordinary','disabled','revoked'] as $case){
  $_SESSION=['vaak_user_id'=>1,AP_AUTH_CSRF_KEY=>'fixture-csrf'];$_GET=[];$approval_db->exec('UPDATE ap_users SET is_admin=1,disabled_at=NULL WHERE id=1');putenv('VAAK_REGISTRATION_APPROVALS=1');
@@ -32,8 +34,10 @@ foreach(['enabled','closed','guest','ordinary','disabled','revoked'] as $case){
  ob_start();eval('?>'.$template);$html=ob_get_clean();
  $private=in_array($case,['enabled','closed'],true);
  if(str_contains($html,'2001:db8::a')!==$private || str_contains($html,'Possible VPN')!==$private || str_contains($html,'192.0.2.10'))throw new RuntimeException('network privacy '.$case);
+ if(str_contains($html,'No IP address was recorded for this application. VPN use cannot be assessed.')!==$private
+    || str_contains($html,'198.51.100.5 · VPN · No result at submission')!==$private)throw new RuntimeException('missing evidence '.$case);
  if(str_contains($html,'registration_close')!==$private)throw new RuntimeException('registration control '.$case);
- if($port && str_contains($html,'<!-- approval-cards-v2 -->')!==($case==='enabled'))throw new RuntimeException('native worker or mode fallback '.$case);
+ if($port && str_contains($html,'<!-- approval-cards-v3 -->')!==($case==='enabled'))throw new RuntimeException('native worker or mode fallback '.$case);
  if(str_contains($html,'never-render-this-hash') || str_contains($html,'alice@example.test')!==$private)throw new RuntimeException('private template '.$case);
  if(str_contains($html,'registration_approve')!==($case==='enabled') || str_contains($html,'registration_reject')!==($case==='enabled'))throw new RuntimeException('decision form '.$case);
  if($case==='enabled'&&!str_contains($html,'value="fixture-csrf"'))throw new RuntimeException('form CSRF');

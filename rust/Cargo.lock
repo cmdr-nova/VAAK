@@ -2230,6 +2230,7 @@ dependencies = [
  "hex",
  "hmac",
  "k256",
+ "libc",
  "png",
  "rand",
  "redis",

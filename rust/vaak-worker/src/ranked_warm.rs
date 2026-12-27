@@ -2405,12 +2405,18 @@ fn apply_deprioritized_rank(timeline: &mut [TimelineItem], actors: &HashSet<Stri
 async fn load_suppression_map(
     db: &Client,
     owner: i64,
-) -> Result<HashMap<String, (i32, i64, Vec<String>)>> {
+    now: i64,
+) -> Result<HashMap<String, (i32, i64)>> {
     let rows = db
         .query(
-            "SELECT actor_id, score, categories_json, suppressed_until
-             FROM ap_home_suppression WHERE owner_user_id = $1",
-            &[&owner],
+            "SELECT actor_id, score::integer, suppressed_until
+             FROM ap_home_suppression WHERE owner_user_id = $1::bigint AND suppressed_until > $2",
+            &[
+                &owner,
+                &chrono::DateTime::from_timestamp(now, 0)
+                    .context("invalid ranking time")?
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            ],
         )
         .await
         .unwrap_or_default();
@@ -2425,11 +2431,9 @@ async fn load_suppression_map(
             continue;
         }
         let score: i32 = row.try_get::<_, Option<i32>>(1)?.unwrap_or(0).max(0);
-        let cats_raw: String = row.try_get::<_, Option<String>>(2)?.unwrap_or_default();
-        let cats: Vec<String> = serde_json::from_str(&cats_raw).unwrap_or_default();
-        let until_s: String = row.try_get::<_, Option<String>>(3)?.unwrap_or_default();
+        let until_s: String = row.try_get::<_, Option<String>>(2)?.unwrap_or_default();
         let until = parse_ts(&until_s);
-        out.insert(actor, (score, until, cats));
+        out.insert(actor, (score, until));
     }
     Ok(out)
 }
@@ -2455,107 +2459,116 @@ fn downrank_actor_exempt(actor: &str) -> bool {
     path == "cmdr_nova" || path == "@cmdr_nova"
 }
 
+// Claude: expire the penalty, not the bounded replay history. Only maintenance
+// or an explicit clear removes the row. Match admin_home_record_suppression.
+fn suppression_object_id(value: &str) -> &str {
+    let id = value.trim().trim_end_matches('/');
+    if id.len() <= 2048 {
+        return id;
+    }
+    id.char_indices()
+        .nth(2048)
+        .map_or(id, |(end, _)| &id[..end])
+}
+
+fn next_suppression(score: i32, until: i64, now: i64) -> (i32, i64) {
+    let next = if until > now {
+        (score.clamp(0, 8) + 1).min(8)
+    } else {
+        1
+    };
+    (next, until.max(now + 3600 * i64::from(next)))
+}
+
 async fn record_suppression(
     db: &Client,
     owner: i64,
     actor: &str,
     categories: &[String],
     object_id: &str,
-) -> Result<bool> {
+    now: i64,
+) -> Result<(i32, i64)> {
     let actor = actor.trim().trim_end_matches('/');
-    if owner < 1 || actor.is_empty() || categories.is_empty() {
-        return Ok(false);
+    let object = suppression_object_id(object_id);
+    if owner < 1 || downrank_actor_exempt(actor) || categories.is_empty() || object.is_empty() {
+        return Ok((0, 0));
     }
-    if downrank_actor_exempt(actor) {
-        return Ok(false);
-    }
-    let now = chrono::Utc::now().timestamp();
-    let existing = db
-        .query_opt(
-            "SELECT score, suppressed_until, categories_json, seen_object_ids_json, last_object_id
-             FROM ap_home_suppression WHERE owner_user_id = $1 AND actor_id = $2",
+
+    // A concurrent warmer or fan-out can append evidence between SELECT and
+    // write. Retry one collision without adding a round trip to ordinary writes.
+    for _ in 0..2 {
+        let existing = db.query_opt(
+            "SELECT score::integer, suppressed_until, categories_json, seen_object_ids_json, last_object_id
+             FROM ap_home_suppression WHERE owner_user_id = $1::bigint AND actor_id = $2",
             &[&owner, &actor],
-        )
-        .await
-        .ok()
-        .flatten();
-    let (mut score, previous_until, mut all_cats, mut seen_objects) = if let Some(row) = existing {
-        let score: i32 = row.try_get::<_, Option<i32>>(0)?.unwrap_or(0).max(0);
-        let until_s: String = row.try_get::<_, Option<String>>(1)?.unwrap_or_default();
-        let cats_raw: String = row.try_get::<_, Option<String>>(2)?.unwrap_or_default();
-        let cats: Vec<String> = serde_json::from_str(&cats_raw).unwrap_or_default();
-        let seen_raw: String = row.try_get::<_, Option<String>>(3)?.unwrap_or_default();
-        let mut seen: Vec<String> = serde_json::from_str(&seen_raw).unwrap_or_default();
-        if seen.is_empty() {
-            let last_object: String = row.try_get::<_, Option<String>>(4)?.unwrap_or_default();
-            let last_object = last_object.trim().trim_end_matches('/').to_string();
-            if !last_object.is_empty() {
-                seen.push(last_object);
+        ).await?;
+        let mut score = 0i32;
+        let mut until = 0;
+        let mut cats = Vec::<String>::new();
+        let saved: Vec<String>;
+        let mut seen = Vec::new();
+        let mut prior_until = "";
+        let mut prior_seen = "";
+        if let Some(row) = &existing {
+            prior_until = row.try_get(1)?;
+            prior_seen = row.try_get(3)?;
+            until = parse_ts(prior_until);
+            if until > now {
+                score = row.try_get::<_, i32>(0)?.clamp(0, 8);
+                cats = serde_json::from_str(row.try_get(2)?).unwrap_or_default();
+            }
+            saved = serde_json::from_str(prior_seen).unwrap_or_default();
+            seen = saved
+                .iter()
+                .map(|s| suppression_object_id(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let last = suppression_object_id(row.try_get(4)?);
+            if !last.is_empty() && !seen.contains(&last) {
+                seen.push(last);
+            }
+            if seen.contains(&object) {
+                return Ok((score, until));
             }
         }
-        (score, parse_ts(&until_s), cats, seen)
-    } else {
-        (0, 0, Vec::new(), Vec::new())
-    };
-    let object = object_id
-        .trim()
-        .trim_end_matches('/')
-        .chars()
-        .take(2048)
-        .collect::<String>();
-    if !object.is_empty() && seen_objects.iter().any(|seen| seen == &object) {
-        return Ok(false);
-    }
-    if !object.is_empty() {
-        seen_objects.push(object.clone());
-        seen_objects.sort();
-        seen_objects.dedup();
-        if seen_objects.len() > 256 {
-            let keep_from = seen_objects.len() - 256;
-            seen_objects = seen_objects.split_off(keep_from);
+        // Retain insertion order. Sorting IDs could evict the new ID immediately.
+        seen.push(object);
+        if seen.len() > 256 {
+            seen.drain(..seen.len() - 256);
+        }
+        (score, until) = next_suppression(score, until, now);
+        for cat in categories {
+            if !cats.contains(cat) {
+                cats.push(cat.clone());
+            }
+        }
+        let cats_json = serde_json::to_string(&cats)?;
+        let seen_json = serde_json::to_string(&seen)?;
+        let until_s = chrono::DateTime::from_timestamp(until, 0)
+            .context("invalid suppression expiry")?
+            .to_rfc3339();
+        let now_s = chrono::Utc::now().to_rfc3339();
+        let written = if existing.is_some() {
+            db.execute(
+                "UPDATE ap_home_suppression SET score=$3::integer, categories_json=$4, suppressed_until=$5,
+                 last_object_id=$6, seen_object_ids_json=$7, updated_at=$8
+                 WHERE owner_user_id=$1::bigint AND actor_id=$2 AND suppressed_until=$9 AND seen_object_ids_json=$10",
+                &[&owner, &actor, &score, &cats_json, &until_s, &object, &seen_json, &now_s, &prior_until, &prior_seen],
+            ).await?
+        } else {
+            db.execute(
+                "INSERT INTO ap_home_suppression
+                 (owner_user_id, actor_id, score, categories_json, suppressed_until, last_object_id, seen_object_ids_json, updated_at)
+                 VALUES ($1::bigint,$2,$3::integer,$4,$5,$6,$7,$8)
+                 ON CONFLICT (owner_user_id, actor_id) DO NOTHING",
+                &[&owner, &actor, &score, &cats_json, &until_s, &object, &seen_json, &now_s],
+            ).await?
+        };
+        if written == 1 {
+            return Ok((score, until));
         }
     }
-    score = (score + 1).min(8);
-    let mut until = now + (3600 * score.max(1) as i64).min(7 * 86400);
-    if previous_until > until {
-        until = previous_until;
-    }
-    for c in categories {
-        if !all_cats.iter().any(|x| x == c) {
-            all_cats.push(c.clone());
-        }
-    }
-    let cats_json = serde_json::to_string(&all_cats).unwrap_or_else(|_| "[]".into());
-    let seen_json = serde_json::to_string(&seen_objects).unwrap_or_else(|_| "[]".into());
-    let until_s = chrono::DateTime::from_timestamp(until, 0)
-        .map(|dt| dt.to_rfc3339())
-        .unwrap_or_default();
-    let now_s = chrono::Utc::now().to_rfc3339();
-    let _ = db
-        .execute(
-            "INSERT INTO ap_home_suppression
-             (owner_user_id, actor_id, score, categories_json, suppressed_until, last_object_id, seen_object_ids_json, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             ON CONFLICT (owner_user_id, actor_id) DO UPDATE SET
-               score = EXCLUDED.score,
-               categories_json = EXCLUDED.categories_json,
-               suppressed_until = EXCLUDED.suppressed_until,
-               last_object_id = EXCLUDED.last_object_id,
-               seen_object_ids_json = EXCLUDED.seen_object_ids_json,
-               updated_at = EXCLUDED.updated_at",
-            &[
-                &owner,
-                &actor,
-                &score,
-                &cats_json,
-                &until_s,
-                &object,
-                &seen_json,
-                &now_s,
-            ],
-        )
-        .await;
-    Ok(true)
+    anyhow::bail!("concurrent suppression updates")
 }
 
 async fn apply_toxicity_downrank(
@@ -2567,8 +2580,10 @@ async fn apply_toxicity_downrank(
         return Ok(());
     }
     let terms = load_downrank_terms(db).await.unwrap_or_default();
-    let mut states = load_suppression_map(db, owner).await.unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
+    let mut states = load_suppression_map(db, owner, now)
+        .await
+        .unwrap_or_default();
     for item in timeline.iter_mut() {
         // Empty visibility defaults to public (PHP `$row['visibility'] ?? 'public'`).
         let vis = {
@@ -2593,23 +2608,18 @@ async fn apply_toxicity_downrank(
         }
         let cats = toxicity_categories(&item.summary, &terms);
         if !cats.is_empty() {
-            let object = if !item.object_id.is_empty() {
-                item.object_id.clone()
+            let object = if item.object_id.trim().is_empty() {
+                &item.id
             } else {
-                item.id.clone()
+                &item.object_id
             };
-            let counted = record_suppression(db, owner, &actor, &cats, &object)
-                .await
-                .unwrap_or(false);
-            if counted {
-                let score = states
-                    .get(&actor)
-                    .map(|(s, _, _)| (*s + 1).min(8))
-                    .unwrap_or(1);
-                states.insert(actor.clone(), (score, now + 3600, cats));
+            if !suppression_object_id(object).is_empty() {
+                if let Ok(state) = record_suppression(db, owner, &actor, &cats, object, now).await {
+                    states.insert(actor.clone(), state);
+                }
             }
         }
-        if let Some((score, until, _)) = states.get(&actor) {
+        if let Some((score, until)) = states.get(&actor) {
             if *until > now {
                 let penalty = (1800 * (*score).max(1) as i64).min(12 * 3600);
                 item.sort -= penalty;
@@ -5559,6 +5569,112 @@ mod tests {
         assert!(keys.contains(&"https://bsky.app/profile/loud.bsky.social".to_string()));
         assert!(keys.contains(&"did:plc:loud".to_string()));
         assert!(keys.contains(&"https://bsky.app/profile/did:plc:loud".to_string()));
+    }
+
+    #[test]
+    fn suppression_boundary_and_active_cap() {
+        let now = 1700000000;
+        for until in [now - 1, now] {
+            assert_eq!(next_suppression(8, until, now), (1, now + 3600));
+        }
+        assert_eq!(next_suppression(1, now + 1, now), (2, now + 7200));
+        assert_eq!(next_suppression(8, now + 86400, now), (8, now + 86400));
+        assert_eq!(
+            suppression_object_id(" https://example.test/a_b/ "),
+            "https://example.test/a_b"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PROFILE_TEST_DATABASE_URL for temporary tables"]
+    async fn suppression_replay_across_expiry() -> anyhow::Result<()> {
+        let url = std::env::var("PROFILE_TEST_DATABASE_URL")?;
+        let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        db.batch_execute("CREATE TEMP TABLE ap_home_downrank_terms(id integer, enabled integer, phrase text, category text)").await?;
+        let actor = "https://remote.example/users/test";
+        let now = chrono::Utc::now().timestamp();
+        let old = vec!["old".to_owned()];
+        let fresh = vec!["ai_slogan".to_owned()];
+        for ty in ["integer", "bigint"] {
+            db.batch_execute(&format!("CREATE TEMP TABLE ap_home_suppression (
+                owner_user_id {ty}, actor_id text, score {ty}, categories_json text, suppressed_until text,
+                last_object_id text, seen_object_ids_json text, updated_at text, PRIMARY KEY(owner_user_id, actor_id))")).await?;
+            let first = record_suppression(&db, 1, actor, &old, "a", now - 3600).await?;
+            assert_eq!(first, (1, now));
+            db.batch_execute(
+                "UPDATE pg_temp.ap_home_suppression SET score=8, seen_object_ids_json='[]'",
+            )
+            .await?;
+            assert_eq!(
+                record_suppression(&db, 1, actor, &fresh, "a/", now).await?,
+                (0, now)
+            );
+            assert_eq!(
+                fanout_downrank_penalty(&db, 1, actor, "slop", "public", "a").await,
+                0
+            );
+            assert_eq!(
+                record_suppression(&db, 1, actor, &fresh, "b", now).await?,
+                (1, now + 3600)
+            );
+            assert_eq!(
+                record_suppression(&db, 1, actor, &old, "a", now + 1).await?,
+                (1, now + 3600)
+            );
+            let row = db
+                .query_one(
+                    "SELECT categories_json, seen_object_ids_json FROM pg_temp.ap_home_suppression",
+                    &[],
+                )
+                .await?;
+            assert_eq!(row.get::<_, &str>(0), r#"["ai_slogan"]"#);
+            assert_eq!(row.get::<_, &str>(1), r#"["a","b"]"#);
+            assert_eq!(
+                fanout_downrank_penalty(&db, 1, actor, "clean", "public", "other").await,
+                1800
+            );
+            let mut items = ["b", "c", "c", "d"].map(|id| {
+                TimelineItem::event(
+                    id.into(),
+                    0,
+                    actor.into(),
+                    actor.into(),
+                    "slop".into(),
+                    "public".into(),
+                    id.into(),
+                    "Create".into(),
+                    "test",
+                )
+            });
+            apply_toxicity_downrank(&db, 1, &mut items).await?;
+            assert_eq!(items.map(|item| item.sort), [-1800, -3600, -3600, -5400]);
+            assert_eq!(
+                fanout_downrank_penalty(&db, 2, actor, "slop", "unlisted", "c").await,
+                1800
+            );
+            assert_eq!(
+                fanout_downrank_penalty(&db, 1, actor, "slop", "direct", "private").await,
+                0
+            );
+
+            let full = serde_json::to_string(&(0..256).map(|n| format!("z{n}")).collect::<Vec<_>>())?;
+            db.execute("UPDATE pg_temp.ap_home_suppression SET seen_object_ids_json=$1, last_object_id='z255' WHERE owner_user_id=1", &[&full]).await?;
+            let later = now + 86400;
+            let (one, two) = tokio::join!(
+                record_suppression(&db, 1, actor, &fresh, "a", later),
+                record_suppression(&db, 1, actor, &fresh, "a", later)
+            );
+            assert_eq!(one?, (1, later + 3600));
+            assert_eq!(two?, (1, later + 3600));
+            let saved = db.query_one("SELECT seen_object_ids_json FROM pg_temp.ap_home_suppression WHERE owner_user_id=1", &[]).await?;
+            let ids: Vec<String> = serde_json::from_str(saved.get(0))?;
+            assert_eq!(ids.len(), 256);
+            assert_eq!((&ids[0][..], &ids[255][..]), ("z1", "a"));
+            db.batch_execute("DROP TABLE pg_temp.ap_home_suppression")
+                .await?;
+        }
+        Ok(())
     }
 
     #[test]

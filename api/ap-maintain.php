@@ -3,13 +3,14 @@
  * Lightweight ActivityPub maintenance for mkultra.monster.
  *
  * Usage:
- *   php ap-maintain.php                  # daily: prune events, soft-deleted mentions,
+ *   php ap-maintain.php                  # daily: prune events, soft-deleted mentions and DMs,
  *                                        # expired oauth rows, tmp caches, stale remote
  *                                        # emoji/actors/link-previews; ANALYZE
  *   php ap-maintain.php --dry-run
  *   php ap-maintain.php --search-gaps-only --dry-run  # preview one historical window
  *   php ap-maintain.php --search-gaps-only            # repair one window
  *   php ap-maintain.php --events-days=30
+ *   php ap-maintain.php --mention-gone-days=30 # soft-deleted mentions and DMs (7–180 days)
  *   php ap-maintain.php --vacuum         # also VACUUM (weekly; locks DB briefly)
  *   php ap-maintain.php --vacuum-only    # VACUUM + ANALYZE only
  *   php ap-maintain.php --archive-days=90 # ap_cold_archive retention (default 90)
@@ -43,7 +44,6 @@ $vacuumOnly = false;
 $eventsDays = 30;
 $mentionGoneDays = 30;
 $oauthGoneDays = 7; // revoked / fully-expired OAuth tokens
-$tmpMaxAgeHours = 48;
 $sessionGuestDays = 2; // visitor sessions with no sign-in
 $emojiDays = 30;
 $actorDays = 60;
@@ -97,6 +97,7 @@ if ($lockFh === false || !flock($lockFh, LOCK_EX | LOCK_NB)) {
 $stats = [
     'events_deleted' => 0,
     'mentions_deleted' => 0,
+    'direct_messages_deleted' => 0,
     'notification_projection_deleted' => 0,
     'oauth_deleted' => 0,
     'tmp_deleted' => 0,
@@ -172,63 +173,86 @@ function ap_maintain_queue_retention_plan(): array
     ];
 }
 
-/**
- * Prune PHP session files in VAAK's own save path. Debian/Ubuntu PHP leaves
- * session.gc_probability at 0 and its sessionclean cron only sweeps the
- * default /var/lib/php/sessions, so nothing ever cleaned this folder.
- *  - any file untouched for longer than the session TTL is expired;
- *  - a file untouched for $guestMaxAge seconds that holds no sign-in, account
- *    list or pending two-factor state is a visitor/bot session and goes.
- * A file whose lock is held (a request using it right now) is skipped.
- *
- * @return array{deleted:int,kept:int,busy:int}
- */
+// Claude: keep the guest allowlist paired with session_prune.rs. A valid
+// prefix is insufficient. Unknown fields and serializers wait for full TTL.
+function ap_maintain_guest_session(string $raw): bool
+{
+    $field = '~\\G(?:_vaak_(?:cookie_touched|last_seen)\\|i:[0-9]+;|(?:_vaak_csrf|draft|vaak_flash_ok|vaak_flash_err)\\|s:([0-9]{1,5}):"([^"]*)";)~';
+    $offset = 0;
+    while ($offset < strlen($raw)) {
+        if (preg_match($field, $raw, $matches, 0, $offset) !== 1) return false;
+        if (isset($matches[1]) && $matches[1] !== (string) strlen($matches[2])) return false;
+        $offset += strlen($matches[0]);
+    }
+    return true;
+}
+
+/** @return array{deleted:int,kept:int,busy:int,errors:int} */
 function ap_maintain_prune_sessions(string $dir, int $now, int $ttl, int $guestMaxAge, bool $dryRun): array
 {
-    $out = ['deleted' => 0, 'kept' => 0, 'busy' => 0];
-    if (!is_dir($dir)) {
-        return $out;
-    }
-    $signedIn = ['vaak_user_id|', 'vaak_account_ids|', 'vaak_2fa_pending_user_id|', 'vaak_oauth_2fa|', 'vaak_authorize_uri|'];
-    foreach (new DirectoryIterator($dir) as $file) {
-        $name = $file->getFilename();
-        if (!$file->isFile() || !str_starts_with($name, 'sess_')) {
-            continue;
+    $out = ['deleted'=>0, 'kept'=>0, 'busy'=>0, 'errors'=>0];
+    // Only the dedicated save path and the known policy can reach Rust.
+    // A TTL change needs an explicit policy review before native cutover.
+    if ($dir === '/var/lib/mkultra/ap/sessions' && $ttl === 90 * 86400 && $guestMaxAge === 2 * 86400) {
+        require_once __DIR__ . '/ap-rust-worker-bridge.php';
+        $args = ['--now', (string) $now];
+        if ($dryRun) $args[] = '--dry-run';
+        $result = ap_rust_worker_exchange('session-prune', $args, static fn () => throw new RuntimeException('Unexpected session operation'));
+        if ($result !== null) {
+            foreach ($out as $key => $_) {
+                if (!is_int($result[$key] ?? null) || $result[$key] < 0) throw new RuntimeException('Invalid session counts');
+                $out[$key] = $result[$key];
+            }
+            return $out;
         }
-        $age = $now - (int) $file->getMTime();
-        if ($age <= $guestMaxAge) {
+    }
+    clearstatcache(true, $dir);
+    $root = @lstat($dir);
+    if (!$root) return $out;
+    if (($root['mode'] & 0170022) !== 0040000 || !function_exists('posix_geteuid')
+        || $root['uid'] !== posix_geteuid()) throw new RuntimeException('Unsafe session directory');
+    foreach (new DirectoryIterator($dir) as $file) {
+        if (!preg_match('/^sess_[A-Za-z0-9,_-]+$/D', $file->getFilename())) continue;
+        $path = $file->getPathname();
+        clearstatcache(true, $path);
+        $before = @lstat($path);
+        if (!$before) continue;
+        if (($before['mode'] & 0170000) !== 0100000 || $before['nlink'] !== 1
+            || $before['uid'] !== $root['uid'] || $now - $before['mtime'] <= $guestMaxAge) {
             $out['kept']++;
             continue;
         }
-        $path = $file->getPathname();
-        if ($age <= $ttl) {
-            $raw = (string) @file_get_contents($path, false, null, 0, 65536);
-            $holdsLogin = false;
-            foreach ($signedIn as $key) {
-                if (str_starts_with($raw, $key) || str_contains($raw, ';' . $key) || str_contains($raw, '}' . $key)) {
-                    $holdsLogin = true;
-                    break;
-                }
-            }
-            if ($holdsLogin) {
+        $fh = @fopen($path, 'rb');
+        if (!$fh) { $out['errors']++; continue; }
+        try {
+            if (!flock($fh, LOCK_EX | LOCK_NB)) { $out['busy']++; continue; }
+            $held = fstat($fh);
+            if (!$held || $held['ino'] !== $before['ino'] || $held['dev'] !== $before['dev']
+                || $held['nlink'] !== 1 || $now - $held['mtime'] <= $guestMaxAge) {
                 $out['kept']++;
                 continue;
             }
-        }
-        $fh = @fopen($path, 'r');
-        if ($fh === false) {
-            continue;
-        }
-        if (!flock($fh, LOCK_EX | LOCK_NB)) {
+            if ($now - $held['mtime'] <= $ttl) {
+                $raw = $held['size'] <= 65536 ? stream_get_contents($fh, 65537) : false;
+                if ($raw === false || strlen($raw) !== $held['size'] || !ap_maintain_guest_session($raw)) {
+                    $out['kept']++;
+                    continue;
+                }
+            }
+            clearstatcache(true, $path);
+            $current = @lstat($path);
+            $parent = @lstat($dir);
+            if (!$current || !$parent || $parent['ino'] !== $root['ino'] || $parent['dev'] !== $root['dev']
+                || $current['ino'] !== $held['ino'] || $current['dev'] !== $held['dev']
+                || $current['mtime'] !== $held['mtime'] || $current['nlink'] !== 1) {
+                $out['kept']++;
+                continue;
+            }
+            if ($dryRun || @unlink($path)) $out['deleted']++;
+            else $out['errors']++;
+        } finally {
             fclose($fh);
-            $out['busy']++;
-            continue;
         }
-        if ($dryRun || @unlink($path)) {
-            $out['deleted']++;
-        }
-        flock($fh, LOCK_UN);
-        fclose($fh);
     }
     return $out;
 }
@@ -491,27 +515,26 @@ try {
             }
         }
 
-        // --- Soft-deleted mentions (keep live notification history) ---
+        // Claude: both use --mention-gone-days and the same UTC start time.
+        // Only the daily CLI invokes these. Never purge by actor, object or creation time.
         $mentionCutoff = $nowUtc->modify('-' . $mentionGoneDays . ' days')->format('c');
-        try {
-            $st = $db->prepare('SELECT COUNT(*) FROM mentions WHERE deleted_at IS NOT NULL AND deleted_at < ?');
-            $st->execute([$mentionCutoff]);
-            $n = (int) $st->fetchColumn();
-            if ($n > 0) {
-                if ($dryRun) {
-                    $log("would_delete soft-deleted mentions older_than=$mentionCutoff count=$n");
-                } else {
-                    $del = $db->prepare('DELETE FROM mentions WHERE deleted_at IS NOT NULL AND deleted_at < ?');
-                    $del->execute([$mentionCutoff]);
-                    $stats['mentions_deleted'] = $del->rowCount();
-                    $log("deleted soft-deleted mentions count={$stats['mentions_deleted']}");
+        foreach ([
+            'deleted-mentions-prune' => ['mentions_deleted', 'mentions'],
+            'deleted-dms-prune' => ['direct_messages_deleted', 'DMs'],
+        ] as $command => [$counter, $label]) {
+            try {
+                $n = ap_maintain_cache_prune($db, $nowUtc->getTimestamp(), $dryRun, $command, $mentionGoneDays);
+                if (!$dryRun) $stats[$counter] = $n;
+                $log(($dryRun ? 'would_delete' : 'deleted') . " soft-deleted $label older_than=$mentionCutoff count=$n");
+            } catch (Throwable $e) {
+                if ($command === 'deleted-dms-prune' && $e instanceof PDOException
+                    && ((string)$e->getCode() === '42P01' || (!$isPostgres && str_contains($e->getMessage(), 'no such table: direct_messages')))) {
+                    $log('DM cleanup skipped: optional table missing');
+                    continue;
                 }
-            } else {
-                $log('mentions purge: nothing to remove');
+                $stats['errors']++;
+                $log("$label purge failed: " . get_class($e) . ' code=' . $e->getCode());
             }
-        } catch (Throwable $e) {
-            $stats['errors']++;
-            $log('mentions purge error: ' . $e->getMessage());
         }
 
         // --- Notification projection retention ---
@@ -533,101 +556,45 @@ try {
             $log('notification projection prune skipped: ' . $e->getMessage());
         }
 
-        // --- Soft-deleted DMs ---
-        try {
-            $st = $db->prepare('SELECT COUNT(*) FROM direct_messages WHERE deleted_at IS NOT NULL AND deleted_at < ?');
-            $st->execute([$mentionCutoff]);
-            $n = (int) $st->fetchColumn();
-            if ($n > 0 && !$dryRun) {
-                $del = $db->prepare('DELETE FROM direct_messages WHERE deleted_at IS NOT NULL AND deleted_at < ?');
-                $del->execute([$mentionCutoff]);
-                $log('deleted soft-deleted DMs count=' . $del->rowCount());
-            } elseif ($n > 0) {
-                $log("would_delete soft-deleted DMs count=$n");
-            }
-        } catch (Throwable $e) {
-            // table may be absent
-        }
-
         // --- OAuth: drop revoked + fully expired tokens; keep app registrations ---
         try {
+            $now = $nowUtc->getTimestamp();
+            $revoked = ap_maintain_cache_prune($db, $now, $dryRun, 'oauth-revoked-prune', $oauthGoneDays);
+            if (!$dryRun) $stats['oauth_deleted'] = $revoked;
+            $expired = ap_maintain_cache_prune($db, $now, $dryRun, 'oauth-expired-prune');
             if ($dryRun) {
-                $oauthCutoff = $nowUtc->modify('-' . $oauthGoneDays . ' days')->format('c');
-                $nowIso = $nowUtc->format('c');
-                $st = $db->prepare(
-                    "SELECT COUNT(*) FROM oauth_tokens WHERE
-                      (revoked_at IS NOT NULL AND revoked_at < ?)
-                      OR (
-                        expires_at IS NOT NULL AND expires_at < ?
-                        AND (refresh_expires_at IS NULL OR refresh_expires_at < ?)
-                        AND revoked_at IS NULL
-                      )"
-                );
-                $st->execute([$oauthCutoff, $nowIso, $nowIso]);
-                $log('would_delete oauth_tokens count=' . (int) $st->fetchColumn() . " after_days=$oauthGoneDays");
+                $log('would_delete oauth_tokens count=' . ($revoked + $expired) . " after_days=$oauthGoneDays");
             } else {
-                $purge = ap_oauth_tokens_purge_stale($oauthGoneDays, false);
-                $stats['oauth_deleted'] = (int) ($purge['revoked_deleted'] ?? 0) + (int) ($purge['expired_deleted'] ?? 0);
-                $log(
-                    "deleted oauth_tokens revoked={$purge['revoked_deleted']} expired={$purge['expired_deleted']}"
-                    . " apps={$purge['apps_deleted']} after_days=$oauthGoneDays"
-                );
+                $stats['oauth_deleted'] += $expired;
+                $log("deleted oauth_tokens revoked=$revoked expired=$expired apps=0 after_days=$oauthGoneDays");
             }
         } catch (Throwable $e) {
             $stats['errors']++;
-            $log('oauth purge error: ' . $e->getMessage());
+            $log('oauth purge error: ' . get_class($e));
         }
 
         // --- Tmp key + rate caches (+ short Bluesky head cache files) ---
-        foreach ([
-            '/tmp/ap-inbox-keys',
-            '/tmp/ap-inbox-rate',
-            '/var/lib/mkultra/ap/bsky-tl-cache',
-            sys_get_temp_dir() . '/vaak-bsky-tl-cache',
-        ] as $dir) {
-            if (!is_dir($dir)) {
-                continue;
-            }
-            $cutoffTs = time() - ($tmpMaxAgeHours * 3600);
-            $dh = opendir($dir);
-            if ($dh === false) {
-                continue;
-            }
-            while (($name = readdir($dh)) !== false) {
-                if ($name === '.' || $name === '..') {
-                    continue;
-                }
-                $path = $dir . '/' . $name;
-                if (!is_file($path)) {
-                    continue;
-                }
-                $mtime = filemtime($path);
-                if ($mtime === false || $mtime > $cutoffTs) {
-                    continue;
-                }
-                if ($dryRun) {
-                    $stats['tmp_deleted']++;
-                    continue;
-                }
-                if (@unlink($path)) {
-                    $stats['tmp_deleted']++;
-                } else {
-                    $stats['errors']++;
-                }
-            }
-            closedir($dh);
+        require_once __DIR__ . '/ap-tmp-retention.php';
+        try {
+            [$engine, $count, $errors] = ap_tmp_cache_prune(time(), $dryRun);
+            $stats['tmp_deleted'] += $count;
+            $stats['errors'] += $errors;
+            $log(($dryRun ? 'would_delete' : 'deleted') . " tmp cache files count=$count max_age_h=48 errors=$errors engine=$engine");
+        } catch (Throwable $e) {
+            $stats['errors']++;
+            $log('tmp cache cleanup deferred (' . get_class($e) . ')');
         }
-        $log("tmp cache files purged count={$stats['tmp_deleted']} max_age_h=$tmpMaxAgeHours");
 
         // --- PHP login sessions (VAAK's own save path; PHP GC never runs) ---
         try {
             $sessionTtl = defined('AP_AUTH_SESSION_TTL') ? (int) AP_AUTH_SESSION_TTL : 7776000;
             $sess = ap_maintain_prune_sessions('/var/lib/mkultra/ap/sessions', time(), $sessionTtl, $sessionGuestDays * 86400, $dryRun);
             $stats['sessions_deleted'] = $sess['deleted'];
-            $log(($dryRun ? 'would_delete' : 'deleted') . " sessions count={$sess['deleted']} kept={$sess['kept']} busy={$sess['busy']} guest_days=$sessionGuestDays");
+            $stats['errors'] += $sess['errors'];
+            $log(($dryRun ? 'would_delete' : 'deleted') . " sessions count={$sess['deleted']} kept={$sess['kept']} busy={$sess['busy']} errors={$sess['errors']} guest_days=$sessionGuestDays");
         } catch (Throwable $e) {
             $stats['errors']++;
-            $log('session prune error: ' . $e->getMessage());
+            $log('session prune error: ' . get_class($e));
         }
 
         // --- Remote custom emoji cache (re-fetched on demand) ---
@@ -649,68 +616,14 @@ try {
         // --- Stale remote_actors (keep anyone we follow / who follows us) ---
         try {
             $actorCutoff = $nowUtc->modify('-' . $actorDays . ' days')->format('c');
-            $sqlCount = "SELECT COUNT(*) FROM remote_actors ra
-                WHERE ra.updated_at < ?
-                  AND NOT EXISTS (
-                    SELECT 1 FROM following f
-                    WHERE rtrim(f.actor_id, '/') = rtrim(ra.actor_id, '/')
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM followers fo
-                    WHERE rtrim(fo.actor_id, '/') = rtrim(ra.actor_id, '/')
-                  )";
-            $st = $db->prepare($sqlCount);
-            $st->execute([$actorCutoff]);
-            $n = (int) $st->fetchColumn();
-            if ($n > 0) {
-                if ($dryRun) {
-                    $log("would_delete remote_actors stale_not_followed count=$n older_than=$actorCutoff");
-                } else {
-                    $del = $db->prepare(
-                        "DELETE FROM remote_actors
-                         WHERE updated_at < ?
-                           AND NOT EXISTS (
-                             SELECT 1 FROM following f
-                             WHERE rtrim(f.actor_id, '/') = rtrim(remote_actors.actor_id, '/')
-                           )
-                           AND NOT EXISTS (
-                             SELECT 1 FROM followers fo
-                             WHERE rtrim(fo.actor_id, '/') = rtrim(remote_actors.actor_id, '/')
-                           )"
-                    );
-                    $del->execute([$actorCutoff]);
-                    $stats['actors_deleted'] = $del->rowCount();
-                    // Drop orphaned account-id map rows for deleted actors
-                    try {
-                        $db->exec(
-                            "DELETE FROM masto_account_actors
-                             WHERE NOT EXISTS (
-                               SELECT 1 FROM remote_actors ra
-                               WHERE ra.actor_id = masto_account_actors.actor_id
-                                  OR ra.actor_id = rtrim(masto_account_actors.actor_id, '/')
-                             )
-                             AND NOT EXISTS (
-                               SELECT 1 FROM following f
-                               WHERE f.actor_id = masto_account_actors.actor_id
-                                  OR f.actor_id = rtrim(masto_account_actors.actor_id, '/')
-                             )
-                             AND NOT EXISTS (
-                               SELECT 1 FROM followers fo
-                               WHERE fo.actor_id = masto_account_actors.actor_id
-                                  OR fo.actor_id = rtrim(masto_account_actors.actor_id, '/')
-                             )"
-                        );
-                    } catch (Throwable $e) {
-                        // non-fatal
-                    }
-                    $log("deleted remote_actors count={$stats['actors_deleted']} older_than=$actorCutoff");
-                }
-            } else {
-                $log("remote_actors prune: nothing stale beyond $actorCutoff (excluding follows)");
-            }
+            require_once __DIR__ . '/ap-actor-retention.php';
+            $actors = ap_maintain_actor_prune($db, $nowUtc->getTimestamp(), $actorDays, $dryRun);
+            if (!$dryRun) $stats['actors_deleted'] = $actors['deleted'];
+            $log(($dryRun ? 'would_delete' : 'deleted') . " remote_actors count={$actors['deleted']} older_than=$actorCutoff"
+                . " engine={$actors['engine']} deferred=" . (int) $actors['deferred']);
         } catch (Throwable $e) {
             $stats['errors']++;
-            $log('remote_actors purge error: ' . $e->getMessage());
+            $log('remote_actors purge error: ' . $e->getCode());
         }
 
         // --- Expired link preview cards ---
@@ -728,39 +641,27 @@ try {
         }
 
         // --- Expired temporary Home downranking signals ---
-        try {
-            $nowIso = $nowUtc->format('c');
-            $st = $db->prepare('SELECT COUNT(*) FROM ap_home_suppression WHERE suppressed_until < ?');
-            $st->execute([$nowIso]);
-            $n = (int) $st->fetchColumn();
-            if ($n > 0 && !$dryRun) {
-                $del = $db->prepare('DELETE FROM ap_home_suppression WHERE suppressed_until < ?');
-                $del->execute([$nowIso]);
-                $stats['downrank_suppression_deleted'] = $del->rowCount();
-                $log('deleted expired home downranking signals count=' . $stats['downrank_suppression_deleted']);
-            } else {
-                $log(($dryRun ? 'would_delete' : 'downranking cleanup') . ' expired home downranking signals count=' . $n);
-            }
-            // Local accounts (and admin cmdr_nova) are never valid suppression targets.
-            $localSql = "DELETE FROM ap_home_suppression
-                WHERE lower(actor_id) LIKE 'https://mkultra.monster/users/%'
-                   OR lower(actor_id) LIKE 'https://mkultra.monster/@%'
-                   OR lower(actor_id) ~ '/(users/|@)cmdr_nova/?$'";
-            if ($dryRun) {
-                $stLocal = $db->query("SELECT COUNT(*) FROM ap_home_suppression
-                    WHERE lower(actor_id) LIKE 'https://mkultra.monster/users/%'
-                       OR lower(actor_id) LIKE 'https://mkultra.monster/@%'
-                       OR lower(actor_id) ~ '/(users/|@)cmdr_nova/?$'");
-                $log('would_delete local/admin home downranking signals count=' . (int) $stLocal->fetchColumn());
-            } else {
-                $stats['downrank_local_deleted'] = (int) $db->exec($localSql);
-                if (($stats['downrank_local_deleted'] ?? 0) > 0) {
-                    $log('deleted local/admin home downranking signals count=' . $stats['downrank_local_deleted']);
+        // Claude: only cron deletes stale and exempt signals. Keep each pass
+        // independent so an interrupted expiry page is never replayed here.
+        foreach ([
+            'home-suppression-prune' => ['downrank_suppression_deleted', 'expired'],
+            'home-exempt-prune' => ['downrank_local_deleted', 'local/admin'],
+        ] as $command => [$counter, $kind]) {
+            try {
+                $n = ap_maintain_cache_prune($db, $nowUtc->getTimestamp(), $dryRun, $command);
+                if (!$dryRun) $stats[$counter] = $n;
+                $log(($dryRun ? 'would_delete' : 'deleted') . " $kind home downranking signals count=" . $n
+                    . (!$dryRun && $n === 10000 ? ' cap_reached=1' : ''));
+            } catch (Throwable $e) {
+                // Older installations may not have this optional table.
+                if ($e instanceof PDOException && ((string)$e->getCode() === '42P01'
+                    || (!$isPostgres && str_contains($e->getMessage(), 'no such table: ap_home_suppression')))) {
+                    $log('downranking cleanup skipped: optional table missing');
+                    break;
                 }
+                $stats['errors']++;
+                $log("downranking $kind cleanup failed: " . $e->getMessage());
             }
-        } catch (Throwable $e) {
-            // Older installations may not have the optional table yet.
-            $log('downranking cleanup skipped: ' . $e->getMessage());
         }
     }
 

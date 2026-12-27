@@ -96,3 +96,16 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_asks_unanswered_created ON ap_ask
 
 -- Retention starts at archival, independent of the original event time.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_cold_archive_archived ON ap_cold_archive (archived_at);
+
+-- Global daily expiry cannot rely on the viewer-first Home index.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_home_suppression_expiry ON ap_home_suppression (suppressed_until);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_oauth_tokens_revoked_retention ON oauth_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_oauth_tokens_expired_retention ON oauth_tokens (expires_at) WHERE revoked_at IS NULL AND expires_at IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_remote_actors_retention ON remote_actors (updated_at, actor_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_following_actor_key ON following (rtrim(actor_id, '/'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pending_request_actor_key ON ap_follow_requests (rtrim(actor_id, '/')) WHERE status = 'pending';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_account_actor_key ON masto_account_actors (rtrim(actor_id, '/'));
+-- Daily retention looks across owners and needs only soft-deleted rows.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_deleted_retention ON mentions (deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_direct_messages_deleted_retention ON direct_messages (deleted_at) WHERE deleted_at IS NOT NULL;
