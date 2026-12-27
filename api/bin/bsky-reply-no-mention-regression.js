@@ -37,8 +37,9 @@ function openReply(opts) {
   const ta = el('textarea');
   const replyTo = el('input');
   const toActor = el('input', { type: 'hidden' });
+  const spoiler = el('input');
   const form = {
-    querySelector() { return null; },
+    querySelector(selector) { return selector === 'input[name="spoiler_text"]' ? spoiler : null; },
     insertBefore() {},
   };
   const byId = {
@@ -71,7 +72,18 @@ function openReply(opts) {
     extractFunction(source, '  function applyReplyQuoteChrome(').replace(/<\?=[\s\S]*?\?>/g, "'home'"),
     'applyReplyQuoteChrome(' + JSON.stringify(opts) + ');',
   ].join('\n'), ctx);
+  assert.strictEqual(spoiler.value, opts.cw || '');
   return ta;
+}
+
+// Inheriting a CW leaves the same separator before a lowercase first word.
+for (const cw of ['', 'Discussion']) {
+  const field = openReply({
+    replyTo: 'https://remote.wales/users/ada/statuses/1',
+    mention: 'ada@remote.wales', cw,
+  });
+  field.value += 'i think';
+  assert.strictEqual(field.value, '@ada@remote.wales i think');
 }
 
 // Fediverse reply: author + other mentions seeded, as before.

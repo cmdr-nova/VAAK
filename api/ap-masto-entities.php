@@ -3361,20 +3361,8 @@ function ap_masto_content_with_mentions(string $plainText, array $extraActorIds 
         $byAcct[$key] = $m;
     }
 
-    // Heal legacy unglue damage: "@user@infosec.exchang e" → "@user@infosec.exchange"
-    // (old regex treated trailing TLD letters as a glued word).
-    for ($i = 0; $i < 8; $i++) {
-        $healed = preg_replace(
-            '/(@[\w]+@(?:[a-z0-9-]+\.)+[a-z]{2,})\s([a-z])(?=\s|@|$|[^\w])/u',
-            '$1$2',
-            $plainText
-        );
-        if (!is_string($healed) || $healed === $plainText) {
-            break;
-        }
-        $plainText = $healed;
-    }
-
+    // Preserve explicit whitespace. Guessing a split TLD turns "host.wales i"
+    // into a different recipient. Keep Rust canonical_mention_text in sync.
     // Unglue "@userHello" using known reply-parent usernames before parsing
     $knownUsers = [];
     foreach ($byAcct as $m) {
