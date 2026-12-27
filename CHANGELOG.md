@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.176.1](https://github.com/cmdr-nova/VAAK/releases/tag/v0.176.1) - 2026-12-27
+
+### 🐛 Fixes
+* Fix replies that append a standalone letter to a mention domain by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/651
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.176.0...v0.176.1
+
 ## [0.176.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.176.0) - 2026-12-27
 
 ### ✨ Features
