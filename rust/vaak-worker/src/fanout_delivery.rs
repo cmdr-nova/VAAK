@@ -747,11 +747,11 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
     };
     if v4.is_empty() {
         // curl with CURL_IPRESOLVE_V4 finds no address either.
-        return report(state, inbox, &kind, 0, None, "Could not resolve host");
+        return report(state, inbox, &kind, 0, None, "Could not resolve host", None);
     }
     let client = match delivery_client(&host, &v4) {
         Ok(c) => c,
-        Err(e) => return report(state, inbox, &kind, 0, None, &e.to_string()),
+        Err(e) => return report(state, inbox, &kind, 0, None, &e.to_string(), None),
     };
     let sent = client
         .post(inbox)
@@ -759,7 +759,7 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
         .header("Date", &date)
         .header("Digest", &digest)
         .header("Content-Type", "application/activity+json")
-        .header("Accept", r#"application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams""#)
+        .header("Accept", crate::ap_sign::post_accept(threads_follow))
         .header("User-Agent", user_agent())
         .header("Signature", signature)
         .body(body)
@@ -768,12 +768,18 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
     match sent {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            let request_id = if threads_follow && !(200..300).contains(&status) {
+                resp.headers().get("x-fb-request-id").and_then(|h| h.to_str().ok())
+                    .filter(|id| valid_request_id(id)).map(str::to_owned)
+            } else {
+                None
+            };
             let text = if (200..300).contains(&status) { String::new() } else { read_capped(resp).await };
-            report(state, inbox, &kind, status, Some(&text), "")
+            report(state, inbox, &kind, status, Some(&text), "", request_id.as_deref())
         }
         Err(e) => {
             let err = if e.is_timeout() { "Operation timed out".to_string() } else { error_chain(&e) };
-            report(state, inbox, &kind, 0, None, &err)
+            report(state, inbox, &kind, 0, None, &err, None)
         }
     }
 }
@@ -847,9 +853,14 @@ async fn read_capped(mut resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn valid_request_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// The tail of `ap_deliver_signed_json`: the error text PHP stores, which
 /// decides live versus dead for the host.
-fn report(state: &State, inbox: &str, kind: &str, status: u16, body: Option<&str>, transport: &str) -> Sent {
+fn report(state: &State, inbox: &str, kind: &str, status: u16, body: Option<&str>, transport: &str, request_id: Option<&str>) -> Sent {
     let ok = (200..300).contains(&status);
     let mut error = String::new();
     if !ok {
@@ -861,6 +872,10 @@ fn report(state: &State, inbox: &str, kind: &str, status: u16, body: Option<&str
     let mut observed = body.unwrap_or_default().to_string();
     if !transport.is_empty() && !ok {
         observed = format!("{observed} {transport}").trim().to_string();
+    }
+    // Log correlation only. Keep the remote identifier out of durable errors.
+    if let Some(id) = request_id {
+        observed = format!("fb_request_id={id} {observed}");
     }
     state.observe(inbox, kind, status, ok, &observed);
     Sent { ok, error }
@@ -1125,6 +1140,14 @@ async fn work(cfg: &crate::config::Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn threads_request_id_is_a_bounded_token() {
+        assert!(valid_request_id("Ab_-19"));
+        for bad in ["", "a b", "a=b", "a\nb", &"a".repeat(65)] {
+            assert!(!valid_request_id(bad));
+        }
+    }
 
     #[test]
     fn delivery_client_reuses_per_host_and_rebuilds_on_new_addrs() {

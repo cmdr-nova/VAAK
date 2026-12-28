@@ -7067,7 +7067,9 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
         'Digest: ' . $digest,
         'Content-Type: ' . $contentType,
         'Content-Length: ' . $contentLength,
-        'Accept: application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
+        // Claude: a Threads Follow expects an HTTP acknowledgement. Keep
+        // object negotiation on GET and leave the signed Content-Type intact.
+        $threadsFollow !== null ? 'Accept: */*' : 'Accept: application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
         'User-Agent: ' . ap_http_user_agent(),
         'Signature: ' . $sigHeader,
     ];
@@ -7081,9 +7083,10 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
     $resp = false;
     $status = 0;
     $curlErr = '';
+    $requestId = '';
     if (function_exists('curl_init')) {
         $ch = curl_init($inboxUrl);
-        curl_setopt_array($ch, [
+        $options = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_POST => true,
@@ -7096,7 +7099,20 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-        ]);
+        ];
+        if ($threadsFollow !== null) {
+            // Keep one opaque identifier from the final response only. Never
+            // retain arbitrary response headers or put this in the queue error.
+            $options[CURLOPT_HEADERFUNCTION] = static function ($handle, string $line) use (&$requestId): int {
+                if (str_starts_with($line, 'HTTP/')) {
+                    $requestId = '';
+                } elseif (preg_match('/^x-fb-request-id:[ \t]*([a-z0-9_-]{1,64})[ \t]*\r?\n?$/iD', $line, $match)) {
+                    $requestId = $match[1];
+                }
+                return strlen($line);
+            };
+        }
+        curl_setopt_array($ch, $options);
         if (ap_net_curl_pin($ch, $inboxUrl)) {
             $resp = curl_exec($ch);
             $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
@@ -7119,6 +7135,9 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
     $observed = is_string($resp) ? $resp : '';
     if ($curlErr !== '' && !$ok) {
         $observed = trim($observed . ' ' . $curlErr);
+    }
+    if (!$ok && $status > 0 && $requestId !== '') {
+        $observed = 'fb_request_id=' . $requestId . ' ' . $observed;
     }
     if (function_exists('ap_delivery_observe')) {
         ap_delivery_observe($inboxUrl, $activity, $status, (bool) $ok, $observed);

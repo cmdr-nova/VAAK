@@ -94,6 +94,14 @@ fn threads_follow(activity: &Value) -> Option<ThreadsFollow<'_>> {
     })
 }
 
+pub(crate) fn post_accept(threads_follow: bool) -> &'static str {
+    if threads_follow {
+        "*/*"
+    } else {
+        r#"application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams""#
+    }
+}
+
 pub(crate) fn post_body(host: &str, activity: &Value) -> Result<(Vec<u8>, bool)> {
     if crate::ap_public_doc::is_threads_host(host) {
         if activity["type"] == "Update" {
@@ -184,6 +192,7 @@ pub(crate) fn replay(input: &Value) -> Result<Value> {
             let digest = body_digest(&body);
             let mut out = json!({"signature": signer.post_signature(&host, &target, date, &digest, threads)?, "digest": digest});
             if input.get("activity").is_some() {
+                out["accept"] = Value::String(post_accept(threads).into());
                 out["body"] = Value::String(String::from_utf8(body)?);
             }
             out
