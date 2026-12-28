@@ -55,7 +55,16 @@ $db->exec("UPDATE events SET visibility='public', action_taken='deleted' WHERE i
 inline_check(admin_inline_quote_status($url,71001)===null,'deleted');
 $post['labels']=[['val'=>'porn']];
 $db->prepare("UPDATE bsky_posts SET raw_json=? WHERE bsky_uri=?")->execute([json_encode($post),$at]);
-inline_check(admin_inline_quote_status($bsky,71001)===null,'sensitive labels');
+$sens=admin_inline_quotes([$bsky],71001,'home')[0];
+inline_check(str_contains((string)$sens,'<details class="cw-gate">') && str_contains($sens,'Bluesky fixture text'),'sensitive labels fold behind a warning');
+$post['labels']=[['val'=>'!hide']];
+$db->prepare("UPDATE bsky_posts SET raw_json=? WHERE bsky_uri=?")->execute([json_encode($post),$at]);
+inline_check(admin_inline_quote_status($bsky,71001)===null,'hidden labels');
+$post['labels']=[];
+$post['author']['labels']=[['val'=>'!no-unauthenticated']];
+$db->prepare("UPDATE bsky_posts SET raw_json=? WHERE bsky_uri=?")->execute([json_encode($post),$at]);
+inline_check(str_contains((string)admin_inline_quotes([$bsky],71001,'home')[0],'Bluesky fixture text'),'logged-out-only author label');
+unset($post['author']['labels']);
 unset($post['labels']);
 $post['author']['did']='did:plc:other';
 $db->prepare("UPDATE bsky_posts SET raw_json=? WHERE bsky_uri=?")->execute([json_encode($post),$at]);

@@ -2,8 +2,49 @@
 declare(strict_types=1);
 
 // Claude: authenticated web partial only. Never fetch a URL from the browser.
-// The timeline warmer owns remote IO. Read only public sources, never mentions,
-// DMs, private outbox rows or a cached HTML fragment from another viewer.
+// Fediverse quotes wait for the timeline warmer. Bluesky quotes that are not
+// cached (or whose labels are too fresh to trust) get one batched public
+// AppView getPosts here, so the quote paints inline instead of leaving only a
+// link to the post page. Read only public sources, never mentions, DMs,
+// private outbox rows or a cached HTML fragment from another viewer.
+
+/** Bluesky labels that mean "don't show this post at all". */
+function admin_inline_quote_bsky_hidden_label(array $post): bool
+{
+    return (bool) array_intersect(ap_bsky_post_label_vals($post), ['!hide', '!takedown']);
+}
+
+/**
+ * Fetch Bluesky quote targets that the cache can't answer yet: one getPosts
+ * call for up to four URIs, results stored in bsky_posts with fresh labels.
+ *
+ * @param list<mixed> $urls
+ */
+function admin_inline_quote_bsky_prefetch(array $urls, int $owner): void
+{
+    if ($owner < 1 || !defined('AP_BSKY_PUBLIC_API') || !function_exists('ap_bsky_xrpc')) return;
+    $need = [];
+    foreach (array_slice($urls, 0, 4) as $url) {
+        if (!is_string($url) || !str_starts_with($url, 'https://') || strlen($url) > 2000) continue;
+        $at = ap_bsky_at_uri_from_any_url(rtrim(trim($url), '/'), false, $owner);
+        if ($at === null || isset($need[$at]) || ap_bsky_post_is_gone($at)) continue;
+        $post = ap_bsky_post_item_by_uri($at)['post'] ?? null;
+        if (is_array($post) && !ap_bsky_post_labels_stale($post) && !ap_bsky_post_embed_media_thin($post)) continue;
+        $need[$at] = true;
+    }
+    if (!$need) return;
+    $got = ap_bsky_xrpc(AP_BSKY_PUBLIC_API, 'app.bsky.feed.getPosts', 'GET',
+        ['uris' => array_keys($need)], null, null, 4);
+    if (empty($got['ok']) || !is_array($got['json']['posts'] ?? null)) return;
+    foreach ($got['json']['posts'] as $post) {
+        if (!is_array($post) || !isset($need[(string)($post['uri'] ?? '')])) continue;
+        try {
+            ap_bsky_post_upsert_from_feed_item(['post' => $post, 'bsky_uri' => (string)$post['uri']], $owner);
+        } catch (Throwable $e) {
+            // The browser keeps its in-app link and retries.
+        }
+    }
+}
 function admin_inline_quote_status(string $url, int $owner): ?array
 {
     $url = rtrim(trim($url), '/');
@@ -19,8 +60,15 @@ function admin_inline_quote_status(string $url, int $owner): ?array
             || !str_starts_with($at, 'at://'.$did.'/app.bsky.feed.post/')
             || !empty($post['author']['viewer']['blockedBy']) || !empty($post['author']['viewer']['blocking'])
             || !empty($post['author']['viewer']['muted']) || !ap_bsky_filter_hidden_authors($owner, [$item])
-            || ap_bsky_post_labels_stale($post) || ap_bsky_post_label_vals($post)) return null;
+            || ap_bsky_post_labels_stale($post) || admin_inline_quote_bsky_hidden_label($post)) return null;
         $status = ap_masto_bsky_trend_status($post);
+        // Adult/graphic labels fold the quote behind a warning instead of
+        // dropping it; other labels (e.g. !no-unauthenticated) don't matter
+        // to a signed-in viewer.
+        if (is_array($status) && ap_bsky_post_is_sensitive($post)) {
+            $status['sensitive'] = true;
+            $status['spoiler_text'] = 'Sensitive content';
+        }
     } else {
         $keys = [];
         foreach (array_slice(ap_masto_object_url_lookup_candidates($url), 0, 12) as $candidate) {
@@ -52,6 +100,11 @@ function admin_inline_quotes(array $urls, int $owner, string $from): array
     $GLOBALS['admin_quote_link_preview_budget'] = 0;
     $GLOBALS['admin_quote_fetch_budget'] = 0;
     $GLOBALS['admin_boost_fetch_budget'] = 0;
+    try {
+        admin_inline_quote_bsky_prefetch($urls, $owner);
+    } catch (Throwable $e) {
+        // Cache-only answer below.
+    }
     foreach (array_slice($urls, 0, 4) as $url) {
         $out[] = null;
         if (!is_string($url)) continue;
