@@ -87,21 +87,11 @@ if ($lockFh === false || !flock($lockFh, LOCK_EX | LOCK_NB)) {
     exit(0);
 }
 
-$rows = [];
+require_once $apiDir . '/ap-phyrian-sync-plan.php';
 try {
     $db = ap_db();
-    $sql = "SELECT owner_user_id
-            FROM phyrian_bridge_links
-            WHERE status = 'verified' AND unlinked_at IS NULL";
-    $params = [];
-    if ($owner > 0) {
-        $sql .= ' AND owner_user_id = ?';
-        $params[] = $owner;
-    }
-    $sql .= ' ORDER BY owner_user_id ASC LIMIT ' . (int) $limit;
-    $st = $db->prepare($sql);
-    $st->execute($params);
-    $rows = $st->fetchAll(PDO::FETCH_COLUMN) ?: [];
+    ap_phyrian_bridge_migrate($db);
+    $rows = ap_phyrian_sync_owners($db, $owner, $limit, $force);
 } catch (Throwable $e) {
     fwrite(STDERR, "phyrian-sync database error: " . $e->getMessage() . "\n");
     exit(1);
@@ -111,9 +101,9 @@ $started = microtime(true);
 $ok = 0;
 $skipped = 0;
 $failed = 0;
-foreach ($rows as $rawOwner) {
-    $ownerId = (int) $rawOwner;
-    $result = ap_phyrian_bridge_sync_from_opensim($ownerId, $force);
+// A plan is not authorization. Re-read the verified link and TTL for every pull.
+foreach ($rows as $ownerId) {
+    $result = ap_phyrian_sync_attempt($db, $ownerId, $force);
     if (!empty($result['ok'])) {
         if (!empty($result['skipped'])) {
             $skipped++;

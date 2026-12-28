@@ -287,22 +287,28 @@ function ap_follow_fallback_page(array $doc, string $actorId): array
     return ['items' => $items, 'next' => $next];
 }
 
-/** CLI only. Pass host filters over the private pipe, never process arguments. */
-function ap_follow_fallback_native_rows(PDO $db, array $hosts, string $before, int $limit): ?array
+function ap_follow_fallback_groups(array $loaded): array
 {
-    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
-        || getenv('VAAK_RUST_FOLLOW_FALLBACK') === '0' || getenv('VAAK_RUST_FOLLOW_ROWS') === '0') return null;
-    $identity = $db->query("SELECT pg_backend_pid(), 'following'::regclass::oid,
-        current_schema()::text")->fetch(PDO::FETCH_NUM);
-    if (str_starts_with((string)$identity[2], 'pg_temp')) return null;
-    $plan = ap_rust_worker_exchange('follow-fallback-rows', [
-        '--backend', (string)$identity[0], '--table', (string)$identity[1],
-    ], static function (array $message) use ($hosts, $before, $limit): string {
-        if ($message !== ['op'=>'hosts']) throw new RuntimeException('Unexpected follow read operation');
-        return json_encode(['hosts'=>$hosts, 'per_host'=>$limit, 'pending_before'=>$before], JSON_THROW_ON_ERROR);
-    });
-    if ($plan === null) return null;
-    $rows = $plan['rows'] ?? null;
+    $hosts = $byActor = $accounts = [];
+    foreach ($loaded as $row) {
+        $actor = rtrim(trim((string) ($row['actor_id'] ?? '')), '/');
+        $host = ap_follow_fallback_host((string) ($row['host'] ?? ''));
+        $state = ap_follow_state_normalize((string) ($row['follow_state'] ?? ''));
+        if ($actor === '' || $host === '' || $state === 'rejected') continue;
+        $hosts[$host] = true;
+        $byActor[$actor] = $row;
+        $accounts[] = [
+            'actor_id' => $actor,
+            'host' => $host,
+            'follow_state' => $state,
+            'state_at' => strtotime((string) ($row['state_at'] ?? '')) ?: strtotime((string) ($row['followed_at'] ?? '')) ?: 0,
+        ];
+    }
+    return [$hosts, $byActor, $accounts];
+}
+
+function ap_follow_fallback_check_rows(mixed $rows, array $hosts, int $limit): array
+{
     if (!is_array($rows) || !array_is_list($rows) || count($rows) > count($hosts)*$limit + 50) {
         throw new RuntimeException('Invalid follow batch');
     }
@@ -313,14 +319,61 @@ function ap_follow_fallback_native_rows(PDO $db, array $hosts, string $before, i
     return $rows;
 }
 
+/** CLI only. Pass host filters over the private pipe, never process arguments. */
+function ap_follow_fallback_native_rows(PDO $db, array $hosts, string $before, int $limit, ?array &$batch = null): ?array
+{
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
+        || getenv('VAAK_RUST_FOLLOW_FALLBACK') === '0' || getenv('VAAK_RUST_FOLLOW_ROWS') === '0') return null;
+    $identity = $db->query("SELECT pg_backend_pid(), 'following'::regclass::oid,
+        current_schema()::text, to_regclass('ap_inbox_host_seen')::oid,
+        to_regclass('ap_follow_fallback_state')::oid, pg_my_temp_schema()::oid")->fetch(PDO::FETCH_NUM);
+    if (str_starts_with((string)$identity[2], 'pg_temp') || (int)$identity[5] !== 0) return null;
+    $request = ['hosts'=>$hosts, 'per_host'=>$limit, 'pending_before'=>$before];
+    if ($batch !== null && $identity[3] && $identity[4]) {
+        $request['timing_tables'] = [(int)$identity[3], (int)$identity[4]];
+    }
+    $rows = $groups = null;
+    $plan = ap_rust_worker_exchange('follow-fallback-rows', [
+        '--backend', (string)$identity[0], '--table', (string)$identity[1],
+    ], static function (array $message) use ($request, &$rows, &$groups): string {
+        if ($message === ['op'=>'hosts']) return json_encode($request, JSON_THROW_ON_ERROR);
+        if (($message['op'] ?? '') !== 'timing_keys' || !isset($request['timing_tables']) || $rows !== null) {
+            throw new RuntimeException('Unexpected follow read operation');
+        }
+        $rows = ap_follow_fallback_check_rows($message['rows'] ?? null, $request['hosts'], $request['per_host']);
+        $groups = ap_follow_fallback_groups($rows);
+        return json_encode(['hosts'=>array_keys($groups[0]), 'actors'=>array_map('strval', array_keys($groups[1]))],
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+    });
+    if ($plan === null) return null;
+    // Claude: older binaries return rows directly. Keep their PDO timing reads
+    // and the live per-actor 429 recheck before dispatch in either mode.
+    if ($rows === null) return ap_follow_fallback_check_rows($plan['rows'] ?? null, $hosts, $limit);
+    $times = $plan['times'] ?? null;
+    if (!is_array($times) || !array_is_list($times) || count($times) > count($groups[0])+count($groups[1])) {
+        throw new RuntimeException('Invalid follow timing batch');
+    }
+    $batch = ['groups'=>$groups, 'hosts'=>[], 'actors'=>[]];
+    foreach ($times as $entry) {
+        if (!is_bool($entry[0] ?? null) || !is_string($entry[1] ?? null) || !is_string($entry[2] ?? null)
+            || !isset($groups[$entry[0] ? 0 : 1][$entry[1]])) {
+            throw new RuntimeException('Invalid follow timing key');
+        }
+        $at = strtotime($entry[2]);
+        if ($at !== false) $batch[$entry[0] ? 'hosts' : 'actors'][$entry[1]] = $at;
+    }
+    return $rows;
+}
+
 /**
  * Indexed lookups only: following by host, pending by state, never bsky_posts.
  *
  * @param list<string> $hosts
  * @return list<array<string,mixed>>
  */
-function ap_follow_fallback_load_rows(PDO $db, array $hosts, string $pendingBefore, int $perHost = 50): array
+function ap_follow_fallback_load_rows(PDO $db, array $hosts, string $pendingBefore, int $perHost = 50, ?array &$batch = null): array
 {
+    if ($batch !== null) $batch = [];
     if (!ap_following_has_state($db)) {
         return [];
     }
@@ -350,7 +403,7 @@ function ap_follow_fallback_load_rows(PDO $db, array $hosts, string $pendingBefo
         if (count($window) === 64) break;
     }
     $window = array_values(array_unique($window));
-    $native = ap_follow_fallback_native_rows($db, $window, $pendingBefore, $perHost);
+    $native = ap_follow_fallback_native_rows($db, $window, $pendingBefore, $perHost, $batch);
     if ($native !== null) return $native;
     $pull = static function (array $row) use (&$rows, &$seen): void {
         $key = rtrim((string) ($row['owner_actor_id'] ?? ''), '/') . "\0" . rtrim((string) ($row['actor_id'] ?? ''), '/');
@@ -546,24 +599,11 @@ function ap_follow_fallback_execute(
         return $result;
     }
     $pendingBefore = gmdate('c', $now - (int) $config['pending_seconds']);
-    $loaded = ap_follow_fallback_load_rows($db, $config['hosts'], $pendingBefore, 50);
-    $hosts = $byActor = $accounts = [];
-    foreach ($loaded as $row) {
-        $actor = rtrim(trim((string) ($row['actor_id'] ?? '')), '/');
-        $host = ap_follow_fallback_host((string) ($row['host'] ?? ''));
-        $state = ap_follow_state_normalize((string) ($row['follow_state'] ?? ''));
-        if ($actor === '' || $host === '' || $state === 'rejected') continue;
-        $hosts[$host] = true;
-        $byActor[$actor] = $row;
-        $accounts[] = [
-            'actor_id' => $actor,
-            'host' => $host,
-            'follow_state' => $state,
-            'state_at' => strtotime((string) ($row['state_at'] ?? '')) ?: strtotime((string) ($row['followed_at'] ?? '')) ?: 0,
-        ];
-    }
-    $hostSeen = ap_follow_fallback_times($db, array_keys($hosts), true);
-    $backoffs = ap_follow_fallback_times($db, array_keys($byActor), false);
+    $batch = [];
+    $loaded = ap_follow_fallback_load_rows($db, $config['hosts'], $pendingBefore, 50, $batch);
+    [$hosts, $byActor, $accounts] = $batch['groups'] ?? ap_follow_fallback_groups($loaded);
+    $hostSeen = $batch['hosts'] ?? ap_follow_fallback_times($db, array_keys($hosts), true);
+    $backoffs = $batch['actors'] ?? ap_follow_fallback_times($db, array_keys($byActor), false);
     foreach ($accounts as $i => $account) {
         $accounts[$i]['backoff_until'] = $backoffs[$account['actor_id']] ?? 0;
     }

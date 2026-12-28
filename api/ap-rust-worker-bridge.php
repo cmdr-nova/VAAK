@@ -10,6 +10,7 @@ if (PHP_SAPI !== 'cli') exit(1);
 function ap_rust_worker_exchange(string $command, array $args, callable $apply): ?array
 {
     $flag = match ($command) {
+        'phyrian-sync-plan' => 'VAAK_RUST_PHYRIAN_SYNC_PLAN',
         'phyrian-decay' => 'VAAK_RUST_PHYRIAN_DECAY',
         'follow-fallback-rows' => 'VAAK_RUST_FOLLOW_ROWS',
         'follow-fallback-plan' => 'VAAK_RUST_FOLLOW_FALLBACK',

@@ -5395,6 +5395,12 @@ function ap_resolve_actor_ref(string $input): ?string
         return null;
     }
 
+    // Claude: Threads web profiles moved to .com. WebFinger still uses
+    // threads.net. Never manufacture an actor ID or rewrite a post/AP URL.
+    if (preg_match('~^https://(?:www\.)?threads\.(?:com|net)/@([a-z0-9_.]+)/?(?:[?#].*)?$~iD', $input, $profile)) {
+        $input = '@' . $profile[1] . '@' . strtolower((string)parse_url($input, PHP_URL_HOST));
+    }
+
     // Handle / acct form
     $handle = $input;
     if (str_starts_with(strtolower($handle), 'acct:')) {
@@ -5403,6 +5409,12 @@ function ap_resolve_actor_ref(string $input): ?string
     if (preg_match('/^@?([A-Za-z0-9_.\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})$/', $handle, $m)) {
         $user = $m[1];
         $host = strtolower($m[2]);
+        if (ap_as2_is_threads_host($host)) {
+            if (ap_is_blocked_host($host) || ($host !== 'threads.net' && ap_is_blocked_host('threads.net'))) {
+                return null;
+            }
+            $host = 'threads.net';
+        }
         // vaak.monster only serves the app. Local people live on mkultra.monster.
         // Resolve those handles here so search never WebFingers the mask.
         $localKey = strtolower(str_replace('-', '_', $user));
@@ -5718,6 +5730,9 @@ function ap_follow_remote_actor(string $actorId, bool $respectRateLimit = true, 
 
     // Canonical id from the document when present
     $targetId = ap_as_id($doc['id'] ?? null) ?: $actorId;
+    if (rtrim($targetId, '/') !== rtrim($actorId, '/') && ap_is_blocked_actor($targetId)) {
+        return ['ok' => false, 'error' => 'That actor or instance is blocked'];
+    }
     $follow = [
         '@context' => [
             'https://www.w3.org/ns/activitystreams',
@@ -5742,7 +5757,12 @@ function ap_follow_remote_actor(string $actorId, bool $respectRateLimit = true, 
         $hint = 'Delivery to remote inbox failed (tried personal'
             . ($sharedInbox && $sharedInbox !== $personalInbox ? ' + shared' : '') . ')';
         if (ap_as2_is_threads_host($host) || str_ends_with($host, '.threads.net') || str_ends_with($host, '.threads.com')) {
-            $hint .= ' — Threads returned an error after fetching our actor. Check /var/log/mkultra/ap-inbox.log (deliver_fail).';
+            // The status is known, the cause is not. Never expose the remote body.
+            $hint = 'Could not deliver the follow request to Threads.';
+            if (preg_match('/^HTTP ([0-9]{3})\b/', (string) ($GLOBALS['ap_delivery_last_error'] ?? ''), $status)) {
+                $hint = 'Threads returned HTTP ' . $status[1] . ' for the follow request.';
+                if ((int)$status[1] >= 500 || $status[1] === '429') $hint .= ' Try again later.';
+            }
         }
         return ['ok' => false, 'error' => $hint];
     }
