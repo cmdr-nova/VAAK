@@ -7011,7 +7011,9 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
     } elseif (function_exists('ap_as2_pleroma_document')) {
         // Keep at:// on alsoKnownAs for Wafrn and Bridgy. Pleroma GETs strip it,
         // and so do deliveries to Threads (see ap_as2_delivery_strips_actor_aliases).
-        $activity = ap_as2_pleroma_document($activity, ap_as2_delivery_strips_actor_aliases($host));
+        $activity = ap_as2_is_threads_host($host) && ($activity['type'] ?? null) === 'Update'
+            ? ap_as2_threads_document($activity)
+            : ap_as2_pleroma_document($activity, ap_as2_delivery_strips_actor_aliases($host));
     }
     $body = json_encode($activity, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if (!is_string($body)) {

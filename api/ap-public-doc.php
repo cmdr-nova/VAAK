@@ -56,15 +56,28 @@ function ap_as2_delivery_strips_actor_aliases(string $host): bool
     return ap_as2_is_threads_host($host);
 }
 
+// Claude: only local actor requests get the separate Threads representation.
+// Notes, collections and link previews keep their existing cache partitions.
+function ap_public_doc_threads_actor_request(string $id): bool
+{
+    return preg_match('~^https://mkultra\.monster/users/[A-Za-z0-9_]+/?$~D', $id) === 1
+        && preg_match('/(?:^|[^a-z])facebookexternalua(?:[^a-z]|$)/i', (string) ($_SERVER['HTTP_USER_AGENT'] ?? '')) === 1;
+}
+
+function ap_public_doc_variant_key(string $id, string $variant): string
+{
+    return 'vaak:apdoc:v2:' . hash('sha256', rtrim(trim($id), '/') . "\n" . $variant);
+}
+
 function ap_public_doc_cache_key(string $id, ?bool $pleroma = null): string
 {
     if ($pleroma === null) {
         $pleroma = ap_public_doc_is_pleroma_fetcher();
+        if ($pleroma && ap_public_doc_threads_actor_request($id)) {
+            return ap_public_doc_variant_key($id, 'threads');
+        }
     }
-    $id = rtrim(trim($id), '/');
-    // v2 separates the Pleroma copy (no at:// actor alias) from the public copy.
-    $variant = $pleroma ? "\npleroma" : "\npublic";
-    return 'vaak:apdoc:v2:' . hash('sha256', $id . $variant);
+    return ap_public_doc_variant_key($id, $pleroma ? 'pleroma' : 'public');
 }
 
 function ap_public_doc_local_actor_id(string $actorKey): string
@@ -211,7 +224,11 @@ function ap_public_doc_cache_forget(string $id): void
     if ($id === '' || !class_exists('Redis') || !function_exists('ap_redis_delete')) {
         return;
     }
-    ap_redis_delete(ap_public_doc_cache_key($id, false), ap_public_doc_cache_key($id, true));
+    $keys = [ap_public_doc_cache_key($id, false), ap_public_doc_cache_key($id, true)];
+    if (preg_match('~^https://mkultra\.monster/users/[A-Za-z0-9_]+/?$~D', $id)) {
+        $keys[] = ap_public_doc_variant_key($id, 'threads');
+    }
+    ap_redis_delete(...$keys);
 }
 
 function ap_public_doc_invalidate_actor(string $actorKey): void
@@ -383,7 +400,8 @@ function ap_public_doc_conditional_headers(string $body, string $contentType, in
 function ap_public_doc_emit(array $doc, string $accept, string $cacheId, bool $shared, ?string $modifiedIso = null): void
 {
     $pleroma = ap_public_doc_is_pleroma_fetcher();
-    $doc = ap_as2_pleroma_document($doc, $pleroma);
+    $threads = $pleroma && ap_public_doc_threads_actor_request($cacheId);
+    $doc = $threads ? ap_as2_threads_document($doc) : ap_as2_pleroma_document($doc, $pleroma);
     $body = json_encode($doc, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if (!is_string($body) || $body === '') {
         http_response_code(500);
@@ -392,7 +410,8 @@ function ap_public_doc_emit(array $doc, string $accept, string $cacheId, bool $s
         return;
     }
     $etag = '"' . hash('sha256', $body) . '"';
-    $lastModified = ap_public_doc_last_modified($modifiedIso, $doc);
+    // A prior actor variant can have the same profile timestamp.
+    $lastModified = $threads ? '' : ap_public_doc_last_modified($modifiedIso, $doc);
     if ($shared && $cacheId !== '') {
         ap_public_doc_cache_put($cacheId, $body, $etag, $lastModified);
     }
@@ -673,6 +692,32 @@ function ap_as2_pleroma_actor_aliases(array $node): array
         $node['alsoKnownAs'] = array_values($https);
     }
     return $node;
+}
+
+// Start with the existing HTTP-only alias handling. Only VAAK's own
+// Person/Service and matching profile Updates get the smaller vocabulary.
+function ap_as2_threads_document(array $doc): array
+{
+    $doc = ap_as2_pleroma_document($doc, true);
+    $actor = &$doc;
+    if (($doc['type'] ?? null) === 'Update') {
+        if (!is_array($doc['object'] ?? null) || ($doc['actor'] ?? null) !== ($doc['object']['id'] ?? null)) {
+            return $doc;
+        }
+        $actor = &$doc['object'];
+    }
+    $name = $actor['preferredUsername'] ?? null;
+    if (!in_array($actor['type'] ?? null, ['Person', 'Service'], true)
+        || !is_string($name) || !preg_match('/^[A-Za-z0-9_]+$/D', $name)
+        || ($actor['id'] ?? null) !== 'https://mkultra.monster/users/' . $name) {
+        return $doc;
+    }
+    static $context = null;
+    $context ??= json_decode(file_get_contents(__DIR__ . '/threads-actor-context.json'), true, 32, JSON_THROW_ON_ERROR);
+    $actor['@context'] = $context;
+    $actor['webfinger'] = $name . '@mkultra.monster';
+    unset($actor['blueskyDid'], $actor['_wafrn_asks'], $actor['_wafrn_allowAsksFrom'], $actor['bot']);
+    return $doc;
 }
 
 /**

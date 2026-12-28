@@ -116,7 +116,7 @@ assemble() {
   for name in ap-maintain.php ap-local-post-plan.php ap-maintain-cache.php ap-actor-retention.php sql/remote-actor-retention.sql ap-tmp-retention.php ap-inbox-retention.php ap-inbox-follow-progress.php ap-inbox-effects.php ap-inbox-push.php ap-dm-push.php ap-bsky-chat-push.php sql/dm-inbound.sql sql/inbox-push.sql sql/inbox-push-retention.sql sql/inbox-spool-retention.sql sql/inbox-recover.sql sql/inbox-shadow-retention.sql ap-retention.php ap-action-queue-worker.php ap-bsky.php ap-bsky-tl-warm.php ap-bsky-notif-poll.php ap-bsky-notif-cli.php ap-bsky-warm-plan.php sql/bsky-warm-owners.sql ap-bsky-observations-cli.php ap-search-fts.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing maintenance file ${name}" >&2; return 1; }
   done
-  for name in ap-fanout-host.php ap-fanout-worker-effects.php ap-fanout-delivery-worker.php; do
+  for name in threads-actor-context.json ap-fanout-host.php ap-fanout-worker-effects.php ap-fanout-delivery-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing fanout file ${name}" >&2; return 1; }
   done
   for name in ap-queue.php ap-queue-publish.php ap-scheduled-posts.php ap-scheduled-blog.php ap-blog.php ap-action-queue.php ap-action-queue-worker.php ap-action-queue-effects.php ap-publish-delivery.php ap-publish-delivery-worker.php ap-publish-delivery-effects.php; do
