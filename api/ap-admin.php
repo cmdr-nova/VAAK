@@ -17383,8 +17383,45 @@ function admin_quote_placeholder_hidden(string $text, array $media): bool
     return $media !== [] && in_array(trim($text), ['📷 Image', '🎬 Video'], true);
 }
 
+/**
+ * Guest pages: true when a quoted Bluesky post's author asked Bluesky apps not
+ * to show them to logged-out viewers (author label `!no-unauthenticated`).
+ * Cache-only; signed-in viewers are never affected.
+ */
+function admin_quote_guest_logged_out_blocked(array $st, array $opts = []): bool
+{
+    if (empty($GLOBALS['vaak_guest_profile']) || !function_exists('ap_bsky_compact_label_list')) {
+        return false;
+    }
+    $post = is_array($st['bsky_post'] ?? null) ? $st['bsky_post'] : null;
+    if ($post === null && function_exists('ap_bsky_at_uri_from_any_url') && function_exists('ap_bsky_post_item_by_uri')) {
+        foreach ([(string) ($st['uri'] ?? ''), (string) ($st['url'] ?? ''), (string) ($opts['url'] ?? '')] as $ref) {
+            $ref = trim($ref);
+            if ($ref === '') continue;
+            $at = ap_bsky_at_uri_from_any_url($ref, false);
+            if ($at === null) continue;
+            $post = ap_bsky_post_item_by_uri($at)['post'] ?? null;
+            break;
+        }
+    }
+    $labels = is_array($post) ? ($post['author']['labels'] ?? null) : null;
+    $labels ??= $st['account']['labels'] ?? null;
+    foreach (ap_bsky_compact_label_list($labels) as $lab) {
+        if (($lab['val'] ?? '') === '!no-unauthenticated') return true;
+    }
+    return false;
+}
+
 function admin_feed_quote_embed_html(array $st, string $returnView, array $opts): string
 {
+    if (function_exists('admin_quote_guest_logged_out_blocked') && admin_quote_guest_logged_out_blocked($st, $opts)) {
+        $link = trim((string) ($opts['url'] ?? ($st['url'] ?? '')));
+        return '<div class="quote-block quote-block--unresolved" style="margin-top:.55rem"><div class="meta" style="margin-top:.35rem">'
+            . (str_starts_with($link, 'https://')
+                ? '<a href="' . h($link) . '" rel="noopener noreferrer" target="_blank">Quoted post on Bluesky</a>'
+                : 'Quoted post on Bluesky')
+            . ' (sign in to see it)</div></div>';
+    }
     if (function_exists('ap_masto_quoted_display_status')) {
         $st = ap_masto_quoted_display_status($st);
     }

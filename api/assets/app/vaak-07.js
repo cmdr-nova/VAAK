@@ -169,7 +169,7 @@
       if (!urls.length) return schedule();
       busy = true;
       const controller = new AbortController();
-      const deadline = setTimeout(() => controller.abort(), 4000);
+      const deadline = setTimeout(() => controller.abort(), 8000);
       try {
         const view = new URLSearchParams(window.location.search).get('view') || 'home';
         const from = ['home','feed','local','mentions','status','foryou'].includes(view) ? view : 'home';
