@@ -109,3 +109,6 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_masto_account_actor_key ON masto_acc
 -- Daily retention looks across owners and needs only soft-deleted rows.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mentions_deleted_retention ON mentions (deleted_at) WHERE deleted_at IS NOT NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_direct_messages_deleted_retention ON direct_messages (deleted_at) WHERE deleted_at IS NOT NULL;
+
+-- Background inbox crash recovery, independent of the pending queue.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_inbox_spool_recovery ON ap_inbox_spool (claimed_at, id) WHERE state = 'processing';

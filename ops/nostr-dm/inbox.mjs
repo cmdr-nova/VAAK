@@ -1,3 +1,4 @@
+import {deviceAlerts} from './alerts.mjs';
 import {connectBunker,BunkerError} from './bunker.mjs';
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
@@ -17,6 +18,10 @@ export function showInbox(button, lifetime) {
     <div class="nd-body" hidden>
       <nav aria-label="Nostr conversations"></nav>
       <section><label>Recipient <input type="text" autocomplete="off" spellcheck="false" placeholder="npub or hex public key" data-key></label>
+      <div data-notify hidden>
+        <button type="button" class="btn btn-ghost" data-alert></button>
+        <small>Checks every two minutes while this inbox is open. Your signer may prompt. Only this device remembers your choices.</small>
+      </div>
       <div class="nd-thread" role="log" aria-label="Nostr messages"></div>
       <textarea rows="3" maxlength="2000" autocomplete="off" placeholder="Private message" aria-label="Private message"></textarea>
       <button type="button" class="btn btn-primary" data-send>Send encrypted</button></section>
@@ -28,11 +33,38 @@ export function showInbox(button, lifetime) {
   const status=text=>{get('[role=status]').textContent=text;};
   const controller=new AbortController(), signal=controller.signal;
   const owner=button.dataset.key;
-  const records=new Map();
+  const records=new Map(), opened=new Map();
   let hidden=new Set(), selected='', ownRelays=[], busy=false;
-  let bunker=null;
+  let bunker=null, alerts=null, timer, authorized=false;
+  const alertButton=get('[data-alert]'), viewer=button.dataset.viewer;
+  try {
+    if ('Notification' in window && navigator.serviceWorker) alerts=deviceAlerts(viewer,owner,localStorage,navigator.locks);
+  } catch { /* Private storage or notifications unavailable. Messaging still works. */ }
+  const visible=peer=>selected===peer && document.visibilityState==='visible' && document.hasFocus();
+  function schedule() {
+    clearTimeout(timer);
+    try {
+      if (signal.aborted || !authorized || !alerts?.active() || Notification.permission!=='granted') return;
+      timer=setTimeout(()=>{
+        try { if (!authorized || !alerts?.active() || Notification.permission!=='granted') return; }
+        catch { return; }
+        if (!signal.aborted && !busy && dialog.open && !draft.value) load.click();
+        else if (!signal.aborted) schedule();
+      },120000);
+    } catch { /* Never poll without a readable opt-in. */ }
+  }
+  alertButton.onclick=()=>run(async()=>{
+    if (!selected || !alerts) return;
+    const peer=selected, enable=!alerts.enabled(peer);
+    if (enable && await Notification.requestPermission()!=='granted') return status('Notifications are disabled in this browser.');
+    if (enable && !(await navigator.serviceWorker.getRegistration('/vaak/'))?.active) return status('Enable browser notifications in VAAK first.');
+    if (signal.aborted || selected!==peer) return;
+    await alerts.set(peer,enable,records.values());
+    paint(); schedule();
+    status(enable?'Private alerts enabled for this conversation.':'Alerts disabled for this conversation.');
+  });
   function dispose() {
-    controller.abort(); bunker?.close(); records.clear(); draft.value=''; dialog.remove();
+    clearTimeout(timer); controller.abort(); bunker?.close(); opened.clear(); records.clear(); draft.value=''; dialog.remove();
     lifetime?.removeEventListener('abort',dispose);
     window.removeEventListener('pagehide',dispose);
   }
@@ -49,13 +81,16 @@ export function showInbox(button, lifetime) {
       if (response.ok) policy=await response.json();
     } catch { /* Fail closed on policy outages. */ }
     if (signal.aborted) return;
-    if (!policy?.ok || (bunker && !policy.bunker) || policy.key!==owner || !Array.isArray(policy.hidden)) {
-      bunker?.close(); bunker=null; selected=''; draft.value=recipient.value=''; compose.hidden=true; records.clear(); history.replaceChildren(); threads.replaceChildren(); get('.nd-body').hidden=true;
+    if (!policy?.ok || (bunker && !policy.bunker) || policy.key!==owner || String(policy.viewer)!==viewer || !Array.isArray(policy.hidden)) {
+      authorized=false; clearTimeout(timer); get('[data-notify]').hidden=true; bunker?.close(); bunker=null; selected=''; draft.value=recipient.value=''; compose.hidden=true; opened.clear(); records.clear(); history.replaceChildren(); threads.replaceChildren(); get('.nd-body').hidden=true;
       return status('The linked account or moderation settings are unavailable. Reopen Messages.');
     }
+    authorized=true;
     const fingerprints=new Set(policy.hidden);
     hidden={has:key=>fingerprints.has(bytesToHex(sha256(new TextEncoder().encode(key))))};
-    for (const [id,m] of records) if (hidden.has(m.peer)) records.delete(id);
+    for (const map of [records,opened]) {
+      for (const [id,m] of map) if (hidden.has(m.peer) || (m.expires && m.expires<=Date.now()/1000)) map.delete(id);
+    }
     if (hidden.has(selected)) { selected=''; recipient.value=''; draft.value=''; }
     paint();
     if (signal.aborted) return;
@@ -73,6 +108,10 @@ export function showInbox(button, lifetime) {
   }
 
   function paint() {
+    try {
+      get('[data-notify]').hidden=!alerts || !selected;
+      if (alerts && selected) alertButton.textContent=alerts.enabled(selected)?'Disable alerts for this chat':'Enable alerts for this chat';
+    } catch { alerts=null; get('[data-notify]').hidden=true; }
     const rows=[...records.values()].sort((a,b)=>a.created_at-b.created_at || a.id.localeCompare(b.id));
     threads.replaceChildren(); history.replaceChildren();
     for (const peer of new Set(rows.map(m=>m.peer).reverse())) {
@@ -96,6 +135,7 @@ export function showInbox(button, lifetime) {
     if (busy || (peer && selected===peer)) return;
     if (draft.value && !confirm('Discard this unsent message?')) return;
     selected=peer; draft.value=''; recipient.value=''; paint();
+    if (alerts && peer) alerts.deliver(records.values(),p=>p===peer,()=>false).catch(()=>{});
     (peer?draft:recipient).focus();
   }
   async function run(fn) {
@@ -112,17 +152,23 @@ export function showInbox(button, lifetime) {
     status('Checking signer and inbox relays…');
     const signer=await access();
     if (!signer) return;
+    schedule();
     ownRelays=await inboxes(owner,signal);
     if (!ownRelays.length) return status('No supported inbox relay found. Set your DM relays in a NIP-17 client first.');
     const events=await query(ownRelays,{kinds:[1059],'#p':[owner],limit:40},
       template=>sign(signer,owner,template),signal);
-    const unique=new Map(events.map(e=>[e.id,e]));
+    // query verifies envelopes. Reuse only in-memory, previously verified
+    // rumors while the same dialog is alive. Never persist decrypted records.
+    const fresh=[], unique=new Map(events.map(e=>[e.id,e]));
+    for (const id of opened.keys()) if (!unique.has(id)) opened.delete(id);
     let failed=0, stopped='';
     for (const outer of [...unique.values()].sort((a,b)=>b.created_at-a.created_at).slice(0,signer===bunker ? 12 : 40)) {
       if (signal.aborted) return;
       try {
-        const m=await openWrap(signer,owner,hidden,outer);
-        if (m && !signal.aborted) records.set(m.id,m);
+        const m=opened.get(outer.id) ?? await openWrap(signer,owner,hidden,outer);
+        if (m && !signal.aborted && !hidden.has(m.peer) && (!m.expires || m.expires>Date.now()/1000)) {
+          opened.set(outer.id,m); records.set(m.id,m); fresh.push(m);
+        }
       } catch (error) {
         if (error instanceof BunkerError) { stopped=error.message; break; }
         failed++;
@@ -132,6 +178,18 @@ export function showInbox(button, lifetime) {
     paint(); get('.nd-body').hidden=false; compose.hidden=false; load.textContent='Refresh';
     status(stopped || (signer===bunker?'Saved bunker · Up to 12 recent envelopes. ':'')+(records.size?'Select a conversation or start a new one.':'No recent one-to-one messages found.')+
       (failed?' Some messages could not be decrypted.':''));
+    if (stopped) clearTimeout(timer);
+    if (alerts && !stopped && Notification.permission==='granted') {
+      try {
+        const eligible=fresh.filter(m=>records.has(m.id) && !hidden.has(m.peer));
+        const registration=await navigator.serviceWorker.getRegistration('/vaak/');
+        await alerts.deliver(eligible,visible,async()=>{
+          if (!registration?.active || !dialog.open || !(await access(true))) return false;
+          return !signal.aborted && eligible.every(m=>records.has(m.id) && !hidden.has(m.peer));
+        },(title,options)=>registration.showNotification(title,options));
+      } catch { if (!signal.aborted) status('Could not confirm this alert. Refresh to retry.'); }
+      schedule();
+    }
   });
   send.onclick=()=>run(async()=>{
     const text=draft.value;

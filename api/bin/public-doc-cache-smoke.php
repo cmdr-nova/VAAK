@@ -316,8 +316,8 @@ $check(str_contains($bsky, 'ap_bsky_session_did($row)'), 'crosspost uses the ses
 $actorWorker = (string) file_get_contents($api . '/ap-bsky-actor-effects.php');
 $check(str_contains($actorWorker, 'ap_bsky_own_posts_backfill_parse($actorRef)'), 'the backfill worker parses the queued session DID');
 $check(str_contains($bsky, 'ap_bsky_session_did(is_array($session) ? $session : null)'), 'notification hydration uses the session DID');
-$jetstream = (string) file_get_contents($api . '/ap-bsky-jetstream-wanted.php');
-$check(str_contains($jetstream, 'SELECT did FROM bsky_sessions'), 'jetstream subscriptions come from linked sessions');
+$jetstream = (string) file_get_contents($api . '/sql/jetstream-observers.sql');
+$check(str_contains($jetstream, 's.did AS did') && str_contains($jetstream, 'FROM bsky_sessions s JOIN ap_users') && str_contains($jetstream, 'u.disabled_at IS NULL'), 'jetstream subscriptions come from linked sessions');
 $check(!str_contains($indexSql, 'password') && !str_contains($indexSql, 'postgres://'), 'index file has no credentials');
 
 final class EventsIndexTxPdo extends PDO

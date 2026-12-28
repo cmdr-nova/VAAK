@@ -48,20 +48,20 @@ try {
 function ap_bsky_follow_mirror_reconcile_all(): array
 {
     $out = ['owners' => 0, 'follow' => 0, 'unfollow' => 0];
+    require_once __DIR__ . '/ap-bsky-warm-plan.php';
+    $db = ap_db();
     try {
-        $ids = ap_db()->query(
-            'SELECT s.owner_user_id FROM bsky_sessions s
-             JOIN ap_users u ON u.id = s.owner_user_id
-             WHERE u.disabled_at IS NULL ORDER BY s.owner_user_id'
-        )->fetchAll(PDO::FETCH_COLUMN);
+        foreach (ap_bsky_active_owners($db, ap_bsky_owner_ceiling($db)) as $id) {
+            // Only discovery moves to Rust. Keep opt-out and manual choices
+            // authoritative in the same reconciliation path used by settings.
+            if (ap_bsky_warm_identity($db, $id) === null) continue;
+            $r = ap_bsky_follow_mirror_reconcile($id);
+            $out['owners']++;
+            $out['follow'] += $r['follow'];
+            $out['unfollow'] += $r['unfollow'];
+        }
     } catch (Throwable $e) {
-        return $out;
-    }
-    foreach ($ids ?: [] as $id) {
-        $r = ap_bsky_follow_mirror_reconcile((int) $id);
-        $out['owners']++;
-        $out['follow'] += $r['follow'];
-        $out['unfollow'] += $r['unfollow'];
+        error_log('[bsky_follow_mirror] scan deferred ' . get_class($e));
     }
     return $out;
 }

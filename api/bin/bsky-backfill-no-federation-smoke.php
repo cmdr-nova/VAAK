@@ -13,7 +13,7 @@ if (!function_exists('reference_load')) {
 $GLOBALS['pdo'] = new PDO('sqlite::memory:');
 $GLOBALS['pdo']->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 $GLOBALS['pdo']->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-$GLOBALS['pdo']->exec('CREATE TABLE bsky_sessions (owner_user_id INTEGER, did TEXT)');
+$GLOBALS['pdo']->exec('CREATE TABLE ap_users (id INTEGER PRIMARY KEY, disabled_at TEXT); INSERT INTO ap_users VALUES (7,NULL),(8,1); CREATE TABLE bsky_sessions (owner_user_id INTEGER, did TEXT)');
 $GLOBALS['pdo']->exec('CREATE TABLE outbox_notes (id TEXT PRIMARY KEY, raw_create_json TEXT)');
 $GLOBALS['pdo']->exec('CREATE TABLE masto_statuses (note_id TEXT, local_id INTEGER)');
 $GLOBALS['pdo']->exec('CREATE TABLE bsky_crossposts (note_id TEXT, owner_user_id INTEGER, bsky_uri TEXT)');
@@ -166,7 +166,7 @@ $ingest = function_source($api . '/ap-bsky-jetstream-effects.php', 'ap_bsky_jets
 backfill_check(str_contains($ingest, 'ap_bsky_jetstream_backfill_own('), 'jetstream ingest backfills own commits');
 
 $pdo = $GLOBALS['pdo'];
-$pdo->exec("INSERT INTO bsky_sessions VALUES (7, 'did:plc:self')");
+$pdo->exec("INSERT INTO bsky_sessions VALUES (7, 'did:plc:self'),(8,'did:plc:self'),(9,'did:plc:self')");
 backfill_check(ap_bsky_jetstream_own_session_owners('did:plc:self') === [7], 'own session DID maps to its owner');
 backfill_check(ap_bsky_jetstream_own_session_owners('did:plc:other') === [], 'another DID is not this session');
 

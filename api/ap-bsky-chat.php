@@ -510,6 +510,11 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
         return ['ok' => false, 'error' => (string) ($res['error'] ?? 'Bluesky chat failed'), 'scope' => $scope];
     };
 
+    // Only incremental, authenticated PostgreSQL sync produces browser alerts.
+    $push = !empty($state['synced_at']) && ($state['did'] ?? '') === $ownDid
+        && ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+    $incoming = $alerts = $dirty = [];
+    require_once __DIR__ . '/ap-bsky-chat-push.php';
     if ($cursor === '') {
         // First run: the conversation list, then remember the newest rev.
         $pageCursor = null;
@@ -530,6 +535,20 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
                 }
                 ap_bsky_chat_upsert_convo($ownerUserId, $convo, $ownDid);
                 $changed++;
+                // An empty inbox has no log cursor. Only consider new arrivals
+                // after a successful baseline for this same linked account.
+                if ($push && count($alerts) < 15 && is_array($convo['lastMessage'] ?? null)) {
+                    $last = $convo['lastMessage'];
+                    $cid = (string) ($convo['id'] ?? '');
+                    if ($cid !== '' && strtotime((string) ($last['sentAt'] ?? '')) > (int) $state['synced_at']) {
+                        $alert = ap_bsky_chat_push_candidate($ownDid, $cid, $convo,
+                            [(string) ($last['id'] ?? '') => $last['sender']['did'] ?? '']);
+                        if ($alert) {
+                            ap_bsky_chat_store_message($ownerUserId, $cid, $last);
+                            $alerts[] = $alert;
+                        }
+                    }
+                }
                 $rev = (string) ($convo['rev'] ?? '');
                 if (strcmp($rev, $maxRev) > 0) {
                     $maxRev = $rev;
@@ -543,7 +562,6 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
         $cursor = $maxRev;
     }
 
-    $dirty = [];
     for ($page = 0; $page < 5 && $cursor !== ''; $page++) {
         $res = ap_bsky_chat_xrpc($ownerUserId, 'chat.bsky.convo.getLog', 'GET', ['cursor' => $cursor]);
         if (empty($res['ok'])) {
@@ -559,6 +577,12 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
             $type = (string) ($log['$type'] ?? '');
             $convoId = (string) ($log['convoId'] ?? '');
             $rev = (string) ($log['rev'] ?? '');
+            // Keep the existing 15-conversation budget without checkpointing
+            // beyond a conversation whose unread state we cannot refresh yet.
+            if ($push && $convoId !== '' && !isset($dirty[$convoId]) && count($dirty) >= 15) {
+                $cursor = $next;
+                break 2;
+            }
             if (strcmp($rev, $next) > 0) {
                 $next = $rev;
             }
@@ -567,7 +591,7 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
             }
             if (str_ends_with($type, '#logLeaveConvo')) {
                 ap_bsky_chat_forget_convo($ownerUserId, $convoId);
-                unset($dirty[$convoId]);
+                unset($dirty[$convoId], $incoming[$convoId]);
                 $changed++;
                 continue;
             }
@@ -575,6 +599,9 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
                 || str_ends_with($type, '#logAddReaction') || str_ends_with($type, '#logRemoveReaction'))
                 && is_array($log['message'] ?? null)) {
                 ap_bsky_chat_store_message($ownerUserId, $convoId, $log['message']);
+                if ($push && str_ends_with($type, '#logCreateMessage')) {
+                    $incoming[$convoId][(string) ($log['message']['id'] ?? '')] = (string) ($log['message']['sender']['did'] ?? '');
+                }
             }
             $dirty[$convoId] = true;
             $changed++;
@@ -593,21 +620,32 @@ function ap_bsky_chat_sync(int $ownerUserId, int $minIntervalSec = AP_BSKY_CHAT_
     foreach (array_slice(array_keys($dirty), 0, 15) as $convoId) {
         $res = ap_bsky_chat_xrpc($ownerUserId, 'chat.bsky.convo.getConvo', 'GET', ['convoId' => $convoId]);
         if (!empty($res['ok']) && is_array($res['json']['convo'] ?? null)) {
-            ap_bsky_chat_upsert_convo($ownerUserId, $res['json']['convo'], $ownDid);
+            $convo = $res['json']['convo'];
+            ap_bsky_chat_upsert_convo($ownerUserId, $convo, $ownDid);
+            if (isset($incoming[$convoId])) {
+                $alert = ap_bsky_chat_push_candidate($ownDid, (string) $convoId, $convo, $incoming[$convoId]);
+                if ($alert) $alerts[] = $alert;
+            }
         } elseif ((int) ($res['status'] ?? 0) === 400 || (int) ($res['status'] ?? 0) === 404) {
             ap_bsky_chat_forget_convo($ownerUserId, $convoId);
+        } elseif (isset($incoming[$convoId])) {
+            return $fail($res);
         }
     }
 
-    ap_bsky_chat_save_state($ownerUserId, [
-        'did' => $ownDid,
-        'log_cursor' => $cursor,
-        'synced_at' => $now,
-        'next_sync_at' => $now + max(2, $minIntervalSec),
-        'failures' => 0,
-        'last_error' => '',
-        'scope_ok' => 1,
-    ]);
+    try {
+        ap_bsky_chat_commit_sync($ownerUserId, [
+            'did' => $ownDid,
+            'log_cursor' => $cursor,
+            'synced_at' => $now,
+            'next_sync_at' => $now + max(2, $minIntervalSec),
+            'failures' => 0,
+            'last_error' => '',
+            'scope_ok' => 1,
+        ], $alerts);
+    } catch (Throwable $e) {
+        return $fail(['error' => 'Bluesky DM delivery checkpoint deferred']);
+    }
     return ['ok' => true, 'changed' => $changed];
 }
 
@@ -785,7 +823,7 @@ function ap_bsky_chat_resolve_recipient(int $ownerUserId, string $to): ?string
 // One cache read and at most one queue call. No chat metadata leaves PHP.
 // The open peer comes first. NX skips pending identities so later list polls
 // can work through the remaining peers even if one relay lookup keeps failing.
-function ap_bsky_chat_load_statuses(array $rows, string $openedDid = ''): void
+function ap_bsky_chat_load_statuses(array $rows, string $openedDid = '', bool $refresh = true): void
 {
     if (!function_exists('ap_redis_client')) return;
     $keys = [];
@@ -812,7 +850,7 @@ function ap_bsky_chat_load_statuses(array $rows, string $openedDid = ''): void
                 && $checked <= $now && $checked > $now - 300) continue;
             $due[$did] = $did === $openedDid ? -1 : ($status === '' ? 0 : $checked);
         }
-        if (!$due) return;
+        if (!$refresh || !$due) return;
         // Do not let five-minute refreshes starve cold rows on a 60-peer page.
         asort($due, SORT_NUMERIC);
         $locks = ['vaak:queue:bsky_actor_warm'];

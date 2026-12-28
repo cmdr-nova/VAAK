@@ -1428,7 +1428,8 @@ $vaakAdminOnlyActions = [
                 $notice = $res['status'];
             } else {
                 $res = ap_blocklist_unsubscribe((int) ($_POST['id'] ?? 0));
-                $notice = sprintf('List removed. %d blocks only it added were lifted.', (int) $res['removed']);
+                if (empty($res['ok'])) $error = $res['status'] ?? 'Could not remove list.';
+                else $notice = sprintf('List removed. %d blocks only it added were lifted.', (int) $res['removed']);
             }
         } catch (Throwable $e) {
             $error = 'Block list action failed.';
@@ -7536,6 +7537,7 @@ if (isset($_GET['ajax']) && in_array((string) $_GET['ajax'], ['dm_thread', 'dm_l
         $dmBskyOn = ap_bsky_chat_ready_for($dmOwnerAjax);
         if ($dmAjax === 'dm_nostr') {
             $dmOut = ap_nostr_dm_policy($dmOwnerAjax);
+            $dmOut['viewer'] = (string) $dmOwnerAjax;
         } elseif ($dmAjax === 'dm_people') {
             $dmPeople = admin_dm_people_search((string) ($_GET['q'] ?? ''), 8);
             if ($dmBskyOn) {
@@ -32703,7 +32705,7 @@ if (!empty($GLOBALS['vaak_profile_shell']) || !empty($GLOBALS['vaak_status_shell
                 ? (string)(ap_nostr_link_for_user((int)$vaakOwnerId)['pubkey'] ?? '') : '';
             if (preg_match('/^[a-f0-9]{64}$/D', $dmNostrKey)): ?>
               <button type="button" class="btn btn-ghost" data-nostr-inbox="<?= h(admin_static_asset_url('nostr-dm.js')) ?>"
-                data-key="<?= h($dmNostrKey) ?>" aria-haspopup="dialog">Nostr inbox</button>
+                data-key="<?= h($dmNostrKey) ?>" data-viewer="<?= (int)$vaakOwnerId ?>" aria-haspopup="dialog">Nostr inbox</button>
             <?php endif; ?>
             <?php if ($dmBskyOn && !$dmBskyScopeOk): ?>
               <div class="dm-bsky-scope meta" id="dm-bsky-scope" role="note">Your Bluesky connection can’t read DMs. <a href="?view=atmosphere">Reconnect Bluesky</a> with your account password, or an app password with “Allow access to your direct messages” ticked.</div>

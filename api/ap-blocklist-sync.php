@@ -56,13 +56,32 @@ function ap_blocklist_subscribe(string $url, string $applyAs): array
         return ['ok' => false, 'error' => 'Use the https:// address of the list file.'];
     }
     try {
+        $guard = ap_db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql'
+            ? ' WHERE pg_try_advisory_xact_lock(174302, hashtext(blocklist_subscriptions.id::text))' : '';
         $st = ap_db()->prepare('INSERT INTO blocklist_subscriptions (url, apply_as, enabled, created_at, last_count)
                                 VALUES (?, ?, 1, ?, 0) ON CONFLICT (url) DO UPDATE SET apply_as = excluded.apply_as, enabled = 1
-                                RETURNING id');
+                                ' . $guard . ' RETURNING id');
         $st->execute([$url, ap_blocklist_apply_as($applyAs), ap_db_now()]);
-        return ['ok' => true, 'id' => (int) $st->fetchColumn()];
+        $id = (int)$st->fetchColumn();
+        return $id ? ['ok'=>true, 'id'=>$id] : ['ok'=>false, 'error'=>'List is syncing. Please retry.'];
     } catch (Throwable $e) {
         return ['ok' => false, 'error' => 'Could not save the list.'];
+    }
+}
+
+// The fetch runs outside this lock. Serialize only writers for one list.
+// Rust reads through a separate connection and must not acquire this lock.
+function ap_blocklist_exclusive(int $id, callable $operation): array
+{
+    $db = ap_db();
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql') return $operation();
+    $lock = $db->prepare('SELECT pg_try_advisory_lock(174302, hashtext(?))');
+    $lock->execute([(string)$id]);
+    if (!$lock->fetchColumn()) return ['ok'=>false, 'status'=>'List is busy. Please retry.', 'removed'=>0];
+    try {
+        return $operation();
+    } finally {
+        $db->prepare('SELECT pg_advisory_unlock(174302, hashtext(?))')->execute([(string)$id]);
     }
 }
 
@@ -72,6 +91,11 @@ function ap_blocklist_subscribe(string $url, string $applyAs): array
  * @return array{ok:bool,removed:int}
  */
 function ap_blocklist_unsubscribe(int $id): array
+{
+    return ap_blocklist_exclusive($id, static fn () => ap_blocklist_unsubscribe_locked($id));
+}
+
+function ap_blocklist_unsubscribe_locked(int $id): array
 {
     $removed = 0;
     $db = ap_db();
@@ -87,20 +111,52 @@ function ap_blocklist_unsubscribe(int $id): array
 /** Forget one list's entry; lift the block when no other list has the domain. */
 function ap_blocklist_drop_entry(int $subId, string $domain): bool
 {
-    $db = ap_db();
-    $db->prepare('DELETE FROM blocklist_subscription_entries WHERE subscription_id = ? AND domain = ?')->execute([$subId, $domain]);
-    $other = $db->prepare('SELECT 1 FROM blocklist_subscription_entries WHERE domain = ? LIMIT 1');
-    $other->execute([$domain]);
-    if ($other->fetchColumn()) {
-        return false;
-    }
-    $row = $db->prepare("SELECT id FROM ap_blocks WHERE scope = 'domain' AND value = ?");
-    $row->execute([$domain]);
-    $blockId = (int) $row->fetchColumn();
-    if ($blockId < 1) {
-        return false;
-    }
-    return !empty(ap_block_remove($blockId)['ok']);
+    $result = ap_domain_control_write($domain, static function (PDO $db) use ($subId, $domain): array {
+        $delete = $db->prepare('DELETE FROM blocklist_subscription_entries WHERE subscription_id=? AND domain=?');
+        $delete->execute([$subId, $domain]);
+        if ($delete->rowCount() !== 1) return ['ok'=>false];
+        $row = $db->prepare("SELECT id, scope, value, kind FROM ap_blocks WHERE scope='domain' AND value=?
+            AND NOT EXISTS (SELECT 1 FROM blocklist_subscription_entries WHERE domain=?)");
+        $row->execute([$domain, $domain]);
+        $block = $row->fetch(PDO::FETCH_ASSOC);
+        return $block ? ap_block_delete_row((int)$block['id'], $block) : ['ok'=>false];
+    });
+    return $result['ok'];
+}
+
+// Treat both Rust and PDO plans as hints. Another list may have added the
+// domain, or a manual replacement or lift may have won since comparison.
+function ap_blocklist_put(int $id, string $domain, string $kind, string $action, string $reason): bool
+{
+    if (ap_block_normalize_domain($domain) !== $domain || !in_array($kind, ['block','mute','suspend'], true)) return false;
+    $result = ap_domain_control_write($domain, static function (PDO $db) use ($id,$domain,$kind,$action,$reason): array {
+        $state = $db->prepare("SELECT
+            (SELECT kind FROM ap_blocks WHERE scope='domain' AND value=?) AS current_kind,
+            (SELECT kind FROM blocklist_subscription_entries WHERE subscription_id=? AND domain=?) AS ours,
+            EXISTS(SELECT 1 FROM blocklist_subscription_entries WHERE domain=?) AS listed");
+        $state->execute([$domain,$id,$domain,$domain]);
+        $live = $state->fetch(PDO::FETCH_ASSOC);
+        $current = $live['current_kind'];
+        $result = ['ok'=>false];
+        if ($live['ours'] !== null) {
+            if ($action !== 'change' || $current === null || $live['ours'] === $kind) return $result;
+        } elseif ($current !== null) {
+            if (!$live['listed'] || $action === 'change') return $result;
+            $kind = $current;
+        } elseif ($action !== 'add' || $live['listed']) {
+            // A missing block with a remaining list entry is a manual lift,
+            // including when a different list has just proposed an addition.
+            return $result;
+        }
+        if ($current === null || $action === 'change') {
+            $result = ap_block_store_normalized('domain', $domain, $kind, $reason);
+        }
+        $db->prepare('INSERT INTO blocklist_subscription_entries (subscription_id, domain, kind, added_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT (subscription_id, domain) DO UPDATE SET kind=excluded.kind')
+            ->execute([$id,$domain,$kind,ap_db_now()]);
+        return $result;
+    });
+    return $result['ok'];
 }
 
 /**
@@ -168,15 +224,8 @@ function ap_blocklist_desired(array $entries, string $applyAs): array
     return $out;
 }
 
-/**
- * Decide what a sync changes. Pure, so the smoke can check it.
- *
- * @param array<string,array{kind:string,comment:string}> $desired
- * @param array<string,string> $ours     domain => kind this list added
- * @param array<string,array{kind:string,listed:bool}> $existing ap_blocks domain rows: kind, and whether any list owns it
- * @return array{add:array<string,array{kind:string,comment:string}>,adopt:array<string,string>,change:array<string,string>,drop:list<string>,held:?string}
- */
-function ap_blocklist_plan(array $desired, array $ours, array $existing, int $lastCount, bool $force): array
+// These safety holds run before either comparison engine reads moderation rows.
+function ap_blocklist_initial_plan(array $desired, int $lastCount, bool $force): array
 {
     $plan = ['add' => [], 'adopt' => [], 'change' => [], 'drop' => [], 'held' => null];
     if (!$force && $lastCount > 0) {
@@ -189,6 +238,21 @@ function ap_blocklist_plan(array $desired, array $ours, array $existing, int $la
             return $plan;
         }
     }
+    return $plan;
+}
+
+/**
+ * Decide what a sync changes. Pure, so the smoke can check it.
+ *
+ * @param array<string,array{kind:string,comment:string}> $desired
+ * @param array<string,string> $ours     domain => kind this list added
+ * @param array<string,array{kind:string,listed:bool}> $existing ap_blocks domain rows: kind, and whether any list owns it
+ * @return array{add:array<string,array{kind:string,comment:string}>,adopt:array<string,string>,change:array<string,string>,drop:list<string>,held:?string}
+ */
+function ap_blocklist_plan(array $desired, array $ours, array $existing, int $lastCount, bool $force): array
+{
+    $plan = ap_blocklist_initial_plan($desired, $lastCount, $force);
+    if ($plan['held'] !== null) return $plan;
     foreach ($desired as $domain => $want) {
         if (isset($ours[$domain])) {
             if ($ours[$domain] !== $want['kind'] && isset($existing[$domain])) {
@@ -213,29 +277,15 @@ function ap_blocklist_plan(array $desired, array $ours, array $existing, int $la
     return $plan;
 }
 
-/** @return array{ok:bool,status:string,added?:int,removed?:int,changed?:int,count?:int} */
-function ap_blocklist_sync(int $id, bool $force = false): array
+function ap_blocklist_compare(PDO $db, int $id, array $desired, int $lastCount, bool $force, bool $scheduled): array
 {
-    $db = ap_db();
-    $st = $db->prepare('SELECT * FROM blocklist_subscriptions WHERE id = ?');
-    $st->execute([$id]);
-    $sub = $st->fetch(PDO::FETCH_ASSOC);
-    if (!is_array($sub)) {
-        return ['ok' => false, 'status' => 'Unknown list.'];
+    $plan = ap_blocklist_initial_plan($desired, $lastCount, $force);
+    if ($plan['held'] !== null) return $plan;
+    if ($scheduled && PHP_SAPI === 'cli') {
+        require_once __DIR__ . '/ap-blocklist-plan-cli.php';
+        $native = ap_blocklist_native_plan($db, $id, $desired);
+        if ($native !== null) return $native;
     }
-    $save = static function (string $status, ?int $count = null) use ($db, $id): void {
-        $db->prepare('UPDATE blocklist_subscriptions SET last_synced_at = ?, last_status = ?, last_count = COALESCE(?, last_count) WHERE id = ?')
-            ->execute([ap_db_now(), mb_substr($status, 0, 300), $count, $id]);
-    };
-    $fetched = ap_blocklist_fetch((string) $sub['url']);
-    if (empty($fetched['ok'])) {
-        $status = 'Could not read the list (' . ($fetched['reason'] ?? 'failed') . ').';
-        $save($status);
-        return ['ok' => false, 'status' => $status];
-    }
-    $host = (string) (parse_url((string) $sub['url'], PHP_URL_HOST) ?: 'block list');
-    $desired = ap_blocklist_desired($fetched['entries'] ?? [], ap_blocklist_apply_as((string) $sub['apply_as']));
-
     $ours = [];
     $e = $db->prepare('SELECT domain, kind FROM blocklist_subscription_entries WHERE subscription_id = ?');
     $e->execute([$id]);
@@ -249,14 +299,60 @@ function ap_blocklist_sync(int $id, bool $force = false): array
         $existing[(string) $r['value']] = ['kind' => (string) $r['kind'], 'listed' => (bool) $r['listed']];
     }
 
-    $plan = ap_blocklist_plan($desired, $ours, $existing, (int) $sub['last_count'], $force);
+    return ap_blocklist_plan($desired, $ours, $existing, $lastCount, $force);
+}
+
+/** @return array{ok:bool,status:string,added?:int,removed?:int,changed?:int,count?:int} */
+function ap_blocklist_sync(int $id, bool $force = false, bool $scheduled = false): array
+{
+    $db = ap_db();
+    $revision = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql' ? ', xmin::text AS revision' : '';
+    $st = $db->prepare("SELECT *$revision FROM blocklist_subscriptions WHERE id = ?");
+    $st->execute([$id]);
+    $sub = $st->fetch(PDO::FETCH_ASSOC);
+    if (!is_array($sub)) {
+        return ['ok' => false, 'status' => 'Unknown list.'];
+    }
+    if ($scheduled && !ap_blocklist_due($sub)) return ['ok'=>false, 'status'=>'Subscription no longer due.'];
+    $save = static function (string $status, ?int $count = null) use ($db, $id, $sub): void {
+        $sql = 'UPDATE blocklist_subscriptions SET last_synced_at = ?, last_status = ?, last_count = COALESCE(?, last_count) WHERE id = ?';
+        $args = [ap_db_now(), mb_substr($status, 0, 300), $count, $id];
+        if (isset($sub['revision'])) {
+            $sql .= ' AND xmin::text = ?';
+            $args[] = $sub['revision'];
+        }
+        $db->prepare($sql)->execute($args);
+    };
+    $fetched = ap_blocklist_fetch((string) $sub['url']);
+    return ap_blocklist_exclusive($id, static function () use ($st,$id,$sub,$save,$fetched,$force,$scheduled,$db): array {
+        $st->execute([$id]);
+        if ($st->fetch(PDO::FETCH_ASSOC) !== $sub) return ['ok'=>false, 'status'=>'Subscription changed.'];
+        return ap_blocklist_apply($db,$id,$sub,$save,$fetched,$force,$scheduled);
+    });
+}
+
+function ap_blocklist_apply(PDO $db, int $id, array $sub, callable $save, array $fetched, bool $force, bool $scheduled): array
+{
+    if (empty($fetched['ok'])) {
+        $status = 'Could not read the list (' . ($fetched['reason'] ?? 'failed') . ').';
+        $save($status);
+        return ['ok' => false, 'status' => $status];
+    }
+    $host = (string) (parse_url((string) $sub['url'], PHP_URL_HOST) ?: 'block list');
+    $desired = ap_blocklist_desired($fetched['entries'] ?? [], ap_blocklist_apply_as((string) $sub['apply_as']));
+
+    try {
+        $plan = ap_blocklist_compare($db, $id, $desired, (int)$sub['last_count'], $force, $scheduled);
+    } catch (Throwable $error) {
+        if (!$scheduled) throw $error;
+        // A failed plan remains due. Do not replay it or starve later subscriptions.
+        error_log('[blocklist-sync] comparison failed for list ' . $id . ': ' . get_class($error));
+        return ['ok'=>false, 'status'=>'Comparison failed.'];
+    }
     if ($plan['held'] !== null) {
         $save($plan['held']);
         return ['ok' => false, 'status' => $plan['held']];
     }
-    $now = ap_db_now();
-    $record = $db->prepare('INSERT INTO blocklist_subscription_entries (subscription_id, domain, kind, added_at) VALUES (?, ?, ?, ?)
-                            ON CONFLICT (subscription_id, domain) DO UPDATE SET kind = excluded.kind');
     $added = 0;
     $left = 0;
     foreach ($plan['add'] as $domain => $want) {
@@ -265,22 +361,14 @@ function ap_blocklist_sync(int $id, bool $force = false): array
             continue;
         }
         $reason = 'Block list ' . $host . ($want['comment'] !== '' ? ': ' . $want['comment'] : '');
-        $res = ap_block_upsert('domain', $domain, $want['kind'], $reason);
-        if (!empty($res['ok'])) {
-            $record->execute([$id, $domain, $want['kind'], $now]);
-            $added++;
-        }
+        if (ap_blocklist_put($id, $domain, $want['kind'], 'add', $reason)) $added++;
     }
     foreach ($plan['adopt'] as $domain => $kind) {
-        $record->execute([$id, $domain, $kind, $now]);
+        ap_blocklist_put($id, $domain, $kind, 'adopt', '');
     }
     $changed = 0;
     foreach ($plan['change'] as $domain => $kind) {
-        $res = ap_block_upsert('domain', $domain, $kind, 'Block list ' . $host);
-        if (!empty($res['ok'])) {
-            $record->execute([$id, $domain, $kind, $now]);
-            $changed++;
-        }
+        if (ap_blocklist_put($id, $domain, $kind, 'change', 'Block list ' . $host)) $changed++;
     }
     $removed = 0;
     foreach ($plan['drop'] as $domain) {
@@ -292,19 +380,19 @@ function ap_blocklist_sync(int $id, bool $force = false): array
     return ['ok' => true, 'status' => $status, 'added' => $added, 'removed' => $removed, 'changed' => $changed, 'count' => count($desired)];
 }
 
+function ap_blocklist_due(array $sub): bool
+{
+    $last = strtotime((string)($sub['last_synced_at'] ?? '')) ?: 0;
+    return !empty($sub['enabled']) && time() - $last >= AP_BLOCKLIST_EVERY_SECS;
+}
+
 /** Sync each enabled list whose last sync is older than 6 hours. */
 function ap_blocklist_sync_due(): int
 {
     $n = 0;
     foreach (ap_blocklist_subscriptions() as $sub) {
-        if (empty($sub['enabled'])) {
-            continue;
-        }
-        $last = strtotime((string) ($sub['last_synced_at'] ?? '')) ?: 0;
-        if (time() - $last < AP_BLOCKLIST_EVERY_SECS) {
-            continue;
-        }
-        ap_blocklist_sync((int) $sub['id']);
+        if (!ap_blocklist_due($sub)) continue;
+        ap_blocklist_sync((int)$sub['id'], false, true);
         $n++;
     }
     return $n;

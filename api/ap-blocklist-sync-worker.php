@@ -29,5 +29,5 @@ if (getenv('VAAK_BLOCKLIST_SYNC') === '0') {
 }
 $n = ap_blocklist_sync_due();
 if ($n > 0) {
-    echo "blocklist-sync: synced {$n} list(s)\n";
+    echo "blocklist-sync: attempted {$n} list(s)\n";
 }

@@ -201,7 +201,7 @@ function ap_listenbrainz_poll(array $row, int $now, callable $get, callable $pau
 }
 
 /** @param array<string,int|string> $update */
-function ap_listenbrainz_store_poll(PDO $db, int $userId, string $username, array $update): void
+function ap_listenbrainz_store_poll(PDO $db, int $userId, string $username, array $update, ?string $revision = null): void
 {
     if ($update === []) {
         return;
@@ -220,25 +220,86 @@ function ap_listenbrainz_store_poll(PDO $db, int $userId, string $username, arra
     $args[] = gmdate('c');
     $args[] = $userId;
     $args[] = $username;
-    // The username guard drops a poll that raced a rename in Settings.
-    $db->prepare('UPDATE ap_listenbrainz_links SET ' . implode(', ', $sets) . ' WHERE owner_user_id = ? AND lb_username = ?')
+    $guard = '';
+    if ($revision !== null) {
+        $guard = ' AND ' . ap_listenbrainz_revision($db, 'ap_listenbrainz_links') . ' = ?
+            AND EXISTS (SELECT 1 FROM ap_users u WHERE u.id=ap_listenbrainz_links.owner_user_id AND u.disabled_at IS NULL)';
+        $args[] = $revision;
+    }
+    $db->prepare('UPDATE ap_listenbrainz_links SET ' . implode(', ', $sets) . ' WHERE owner_user_id = ? AND lb_username = ?' . $guard)
         ->execute($args);
 }
 
-/**
- * Claude handoff: only the PHP parent selects the owner and builds URLs.
- * The child receives sanitized metadata and scheduling inputs. The same
- * paced $get and rename-guarded $store are used by both engines.
- */
-function ap_listenbrainz_rust_batch(array $rows, callable $get, callable $store, callable $clock): ?array
+// Claude: xmin is a short-lived compare-and-swap token for one cron batch.
+// Settings can unlink and relink the same username within a single second.
+function ap_listenbrainz_revision(PDO $db, string $alias): string
 {
+    return $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql' ? "$alias.xmin::text" : "$alias.updated_at";
+}
+
+function ap_listenbrainz_run_due(PDO $db, int $limit, int $now, callable $get, callable $store, callable $pause): string
+{
+    $limit = max(1, min(100, $limit));
+    $version = ap_listenbrainz_revision($db, 'l');
+    $eligible = " FROM ap_listenbrainz_links l JOIN ap_users u ON u.id=l.owner_user_id
+        WHERE l.next_fetch_at <= ? AND u.disabled_at IS NULL AND l.owner_user_id > 0";
+    $read = $db->prepare("SELECT l.owner_user_id, l.lb_username, l.failures, l.last_listened_at, $version AS revision
+        $eligible AND l.owner_user_id=? AND $version=?");
+    $load = static function (array $candidate) use ($read, $now): ?array {
+        $read->execute([$now, $candidate['owner'], $candidate['version']]);
+        return $read->fetch(PDO::FETCH_ASSOC) ?: null;
+    };
+    // Recheck after pacing, including the optional recent-listens request.
+    $cancelled = false;
+    $save = static function (array $row, array $result) use ($store, &$cancelled): void {
+        // A skipped HTTP operation is neither a provider failure nor a retry.
+        if (!$cancelled) $store($row, $result);
+        $cancelled = false;
+    };
+    $fetch = static function (string $path, array $row) use ($pause, $load, $get, &$cancelled): array {
+        $pause();
+        $live = $load(['owner'=>$row['owner_user_id'], 'version'=>$row['revision']]);
+        if (!$live || $live['lb_username'] !== $row['lb_username']) {
+            $cancelled = true;
+            return ['status'=>0, 'json'=>null, 'reset_in'=>0, 'error'=>'link changed'];
+        }
+        return $get($path);
+    };
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql' && !$db->inTransaction()
+        && str_starts_with((string)getenv('AP_DB_DSN'), 'pgsql:') && getenv('VAAK_RUST_LISTENBRAINZ') !== '0') {
+        $ids = $db->query("SELECT pg_backend_pid(), 'ap_listenbrainz_links'::regclass::oid, 'ap_users'::regclass::oid")->fetch(PDO::FETCH_NUM);
+        $args = ['--backend',(string)$ids[0],'--table',(string)$ids[1],'--users',(string)$ids[2],
+            '--now',(string)$now,'--limit',(string)$limit];
+        if (ap_listenbrainz_rust_batch([], $fetch, $save, 'time', $load, $args) !== null) return 'rust';
+    }
+    $plan = $db->prepare("SELECT l.owner_user_id AS owner, $version AS version $eligible
+        ORDER BY l.next_fetch_at,l.owner_user_id LIMIT $limit");
+    $plan->execute([$now]);
+    foreach ($plan->fetchAll(PDO::FETCH_ASSOC) as $candidate) {
+        $row = $load($candidate);
+        if (!$row) continue;
+        $result = ap_listenbrainz_poll($row, time(), static fn ($path) => $fetch($path, $row), static fn () => null);
+        $save($row, $result);
+        if ($result['rate_limited'] > 0) break;
+    }
+    return 'pdo';
+}
+
+// The offline parity adapter supplies rows directly. The timer resolves
+// each candidate locally so Rust never receives a username or provider URL.
+function ap_listenbrainz_rust_batch(array $rows, callable $get, callable $store, callable $clock,
+    ?callable $load = null, array $args = []): ?array
+{
+    $row = null;
     $i = 0;
     $phase = 'next';
-    return ap_rust_worker_exchange('listenbrainz-poll', [], static function (array $msg) use (
-        $rows, $get, $store, $clock, &$i, &$phase
+    return ap_rust_worker_exchange($load ? 'listenbrainz-due' : 'listenbrainz-poll', $args, static function (array $msg) use (
+        $rows, $get, $store, $clock, $load, &$row, &$i, &$phase
     ): string {
         $op = $msg['op'];
-        $row = $rows[$i] ?? null;
+        if ($op === 'next' && $phase === 'next') {
+            $row = $load ? $load($msg) : ($rows[$i] ?? null);
+        }
         if ($op === 'next' && $phase === 'next' && $row === null) return 'null';
         if ($op !== $phase || $row === null) throw new RuntimeException('Unexpected ListenBrainz poll step');
         $name = trim((string) $row['lb_username']);
@@ -257,7 +318,8 @@ function ap_listenbrainz_rust_batch(array $rows, callable $get, callable $store,
             return 'true';
         }
         $path = $op === 'playing-now' ? '/playing-now' : '/listens?count=1';
-        $res = $get('/1/user/' . rawurlencode($name) . $path);
+        $url = '/1/user/' . rawurlencode($name) . $path;
+        $res = $load ? $get($url, $row) : $get($url);
         $payload = $res['json']['payload'] ?? null;
         $valid = is_array($payload);
         $song = $valid ? ap_listenbrainz_parse_listen($payload['listens'][0] ?? null) : null;

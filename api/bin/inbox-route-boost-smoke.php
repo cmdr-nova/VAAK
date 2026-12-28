@@ -213,6 +213,12 @@ foreach ($deferred as $why => $doc) {
 }
 
 $job = json_decode((string) $queue->lIndex('vaak:queue:inbox_webpush', -1), true);
+$check(($job['type'] ?? '') === 'wake', 'Redis carries only a wake signal');
+$notice = $db->prepare("SELECT p.push_type AS type,p.owner_user_id,p.actor_id AS actor,p.source_id AS event_id,m.object_id
+    FROM ap_inbox_push p LEFT JOIN mentions m ON p.source_kind='mention' AND m.id=p.source_id
+    WHERE p.spool_id=?");
+$notice->execute([$job['spool_id']]);
+$job = $notice->fetch(PDO::FETCH_ASSOC);
 $check(is_array($job) && ($job['type'] ?? '') === 'reblog' && str_contains((string) ($job['object_id'] ?? ''), '#reblog-'),
     'the push job is a reblog for the notification row');
 $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__DIR__ . '/inbox-spool-drain.php') . ' --once 2>&1';

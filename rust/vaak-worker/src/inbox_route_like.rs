@@ -16,8 +16,7 @@
 //! - the owner's notification caches are cleared
 //!   (`ap_notification_projection_invalidate_owner`,
 //!   `ap_masto_notifications_unread_invalidate`);
-//! - the phone push stays PHP's: a job goes on the queue Redis list
-//!   `vaak:queue:inbox_webpush`, which `inbox-spool-drain.php` sends.
+//! - commit the phone push with the mention. Redis wakes the PHP sender.
 //!
 //! With `VAAK_INBOX_ROUTE_BOOST=1`, an `Announce` signed by its own actor
 //! (not a relay or follow forward) of a local note goes the same way, plus
@@ -144,7 +143,8 @@ fn note_author(object: &str) -> String {
 /// A notification stored, for the push job and the cache clears.
 struct Stored {
     owner: i64,
-    object_id: String,
+    id: i64,
+    created: String,
 }
 
 struct Applied {
@@ -204,8 +204,7 @@ pub(crate) async fn route(
             if let Some(s) = &stored {
                 crate::notif_invalidate::drop_owner_list_caches(redis, s.owner).await;
                 crate::notif_invalidate::unread_owners(redis, cache_dir, &[s.owner]).await;
-                let push = if it.kind == "reblog" { "reblog" } else { "favourite" };
-                push_job(queue_url, push, &it.actor, s).await;
+                wake_push(queue_url, spool_id).await;
             }
             let notify = event_id.map(|_| kind);
             crate::inbox_route_delete::notes_after_commit(db, key_id, kind, notify, &it.actor, Some(it.object.as_str())).await;
@@ -291,20 +290,20 @@ pub(crate) async fn fanout_jobs(
     }
 }
 
-/// `ap_webpush_notify_event('favourite'|'reblog', …)` is PHP's; hand it the job.
-async fn push_job(queue_url: &str, push: &str, actor: &str, s: &Stored) {
-    let job = serde_json::json!({"type": push, "actor": actor, "object_id": s.object_id, "owner_user_id": s.owner}).to_string();
+/// Wake only. PostgreSQL owns delivery even when Redis is offline.
+pub(crate) async fn wake_push(queue_url: &str, spool_id: i64) {
+    let job = serde_json::json!({"type": "wake", "spool_id": spool_id}).to_string();
     let mut c = match crate::inbox_accept::redis_conn(queue_url).await {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "like push job not queued");
+            tracing::warn!(error = %e, "push wake unavailable");
             return;
         }
     };
     let r: redis::RedisResult<()> =
         redis::pipe().lpush(WEBPUSH_QUEUE, &job).ignore().expire(WEBPUSH_QUEUE, 86_400).ignore().query_async(&mut c).await;
     if let Err(e) = r {
-        tracing::warn!(error = %e, "like push job not queued");
+        tracing::warn!(error = %e, "push wake unavailable");
     }
 }
 
@@ -348,7 +347,7 @@ async fn apply(
             }
         }
         let mtype = doc.get("type").and_then(Value::as_str).unwrap_or(kind);
-        tx.execute(
+        let notice = tx.query_one(
             "INSERT INTO mentions (owner_user_id, owner_actor_id, created_at, activity_id, object_id, actor_id, type, content, in_reply_to,
                                    deleted_at, media_urls, activity_type, spoiler_text, sensitive, ask_actor, ask_question, ask_answer)
              VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, NULL, NULL, $7, '', 0, '', '', '')
@@ -365,14 +364,14 @@ async fn apply(
                ask_answer = COALESCE(excluded.ask_answer, mentions.ask_answer),
                spoiler_text = CASE WHEN excluded.spoiler_text != '' THEN excluded.spoiler_text ELSE mentions.spoiler_text END,
                sensitive = CASE WHEN excluded.sensitive = 1 THEN 1 ELSE mentions.sensitive END,
-               deleted_at = NULL",
+               deleted_at = NULL RETURNING id::bigint, created_at::text",
             &[&owner, &owner_actor, &now, &activity_id, &object_id, &it.actor, &mtype],
         )
         .await?;
         // ap_notification_projection_invalidate_owner: epoch first, then rows.
         crate::notif_invalidate::bump_owner_epoch(redis, owner).await;
         tx.execute("DELETE FROM ap_notification_projection WHERE owner_user_id = $1", &[&owner]).await?;
-        stored = Some(Stored { owner, object_id });
+        stored = Some(Stored { owner, id: notice.get(0), created: notice.get(1) });
     }
     let host = crate::inbox_accept::host_of(&it.actor);
     let bytes = body.len() as i64;
@@ -404,6 +403,16 @@ async fn apply(
         }
     };
     let spool_id = crate::inbox_route_delete::insert_spool_done(&tx, ip, key_id, path, sig_path, kind, text, "local_observe").await?;
+    // A live mention keeps its original timestamp. Don't requeue it after
+    // receipt expiry. The unique key also covers repeats in the same second.
+    if let Some(s) = stored.as_ref().filter(|s| s.created == now) {
+        let push = if it.kind == "reblog" { "reblog" } else { "favourite" };
+        tx.execute(
+            include_str!("../../../api/sql/inbox-push.sql"),
+            &[&spool_id, &s.owner, &"mention", &s.id, &s.created, &it.actor, &push],
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(Applied { spool_id, stored, event_id })
 }

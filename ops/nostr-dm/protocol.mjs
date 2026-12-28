@@ -67,7 +67,10 @@ export async function openWrap(signer, owner, hidden, outer) {
   const peer = msg.pubkey === owner ? to : msg.pubkey;
   return peer === owner || hidden.has(peer) ? null : {peer, ...pick(msg)};
 }
-function pick({id, content, created_at, pubkey}) { return {id, content, created_at, pubkey}; }
+function pick({id, content, created_at, pubkey, tags}) {
+  const deadlines=tags.filter(t=>t[0]==='expiration').map(t=>Number(t[1]));
+  return {id, content, created_at, pubkey, ...(deadlines.length?{expires:Math.min(...deadlines)}:{})};
+}
 
 // Exact WSS destinations shared with ap-csp.php. Never open arbitrary URLs
 // from an untrusted relay or fall back to broadcasting on discovery relays.

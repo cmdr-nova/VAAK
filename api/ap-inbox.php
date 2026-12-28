@@ -2189,7 +2189,7 @@ function ap_inbox_rust_key_mirror(string $keyId, $pem): void
  * @param array<string,mixed> $row
  * @return array{state:string,result:string}
  */
-function ap_inbox_spool_process(array $row): array
+function ap_inbox_spool_process(array $row, ?ApInboxFollowProgress $followProgress = null): array
 {
     $raw = (string) ($row['body'] ?? '');
     $keyId = (string) ($row['key_id'] ?? '');
@@ -2273,7 +2273,7 @@ function ap_inbox_spool_process(array $row): array
     }
     $GLOBALS['ap_inbox_spool_routing'] = true;
     try {
-        $action = ap_route_verified_activity($json, strlen($raw));
+        $action = ap_route_verified_activity($json, strlen($raw), $followProgress);
     } catch (ApInboxSpoolReject $e) {
         return ['state' => 'dropped', 'result' => substr('rejected: ' . $e->getMessage(), 0, 120)];
     } finally {
@@ -2470,7 +2470,7 @@ function ap_as_id($value): ?string
 /**
  * Route a verified activity to the local cmdr_nova handler; always returns an action label.
  */
-function ap_route_verified_activity(array $activity, int $bytes): string
+function ap_route_verified_activity(array $activity, int $bytes, ?ApInboxFollowProgress $followProgress = null): string
 {
     $type = is_string($activity['type'] ?? null) ? $activity['type'] : 'unknown';
     $actorId = ap_as_id($activity['actor'] ?? null);
@@ -2775,14 +2775,14 @@ function ap_route_verified_activity(array $activity, int $bytes): string
         $followTarget = ap_resolve_local_follow_target($activity['object'] ?? null);
         if ($followTarget !== null) {
             ap_request_actor_set((string) $followTarget['actor_key']);
-            $ok = ap_local_accept_and_follow_back($activity);
+            $ok = ap_local_accept_and_follow_back($activity, $followProgress);
             $pendingFollow = $ok
                 && function_exists('ap_profile_get')
                 && !empty(ap_profile_get((string) ($followTarget['actor_key'] ?? ''))['manually_approves']);
             $followAction = $pendingFollow
                 ? 'local_follow_pending'
                 : ($ok ? 'local_accept_followback' : 'local_follow_fail');
-            ap_metrics_record('Follow', $actorId, $objectId, ap_local_actor_id(), $bytes, $followAction, null);
+            $followEventId = ap_metrics_record('Follow', $actorId, $objectId, ap_local_actor_id(), $bytes, $followAction, null);
             // A Follow from someone who already follows (retried delivery, a
             // re-sent Follow after a lost Accept) used to add a second
             // "followed you". Keep the first row and skip the second push.
@@ -2794,28 +2794,26 @@ function ap_route_verified_activity(array $activity, int $bytes): string
                     ap_log('follow_repeat actor=' . ap_short($actorId) . ' (kept first notification)');
                 }
             }
-            if ($ok && !$pendingFollow && !$repeatFollow && is_string($actorId) && $actorId !== '') {
+            if (empty($GLOBALS['ap_inbox_effects']) && $ok && !$pendingFollow && !$repeatFollow && is_string($actorId) && $actorId !== '') {
                 try {
                     require_once __DIR__ . '/ap-webpush.php';
-                    $nid = null;
-                    if (function_exists('ap_masto_notification_id_for_follow_event')) {
-                        $fst = ap_db()->prepare(
-                            "SELECT id, created_at FROM events
-                             WHERE type = 'Follow' AND action_taken = 'local_accept_followback'
-                               AND (actor_id = ? OR actor_id = ?)
-                             ORDER BY id DESC LIMIT 1"
-                        );
-                        $fst->execute([$actorId, rtrim($actorId, '/') . '/']);
-                        $frow = $fst->fetch();
-                        if (is_array($frow)) {
-                            $nid = ap_masto_notification_id_for_follow_event(
-                                (int) $frow['id'],
-                                isset($frow['created_at']) ? (string) $frow['created_at'] : null
-                            );
-                        }
-                    }
+                    // Never borrow a newer row from a different owner or a collapsed Follow.
+                    $fst = ap_db()->prepare(
+                        "SELECT id, created_at FROM events
+                         WHERE id = ? AND type = 'Follow' AND action_taken = 'local_accept_followback'
+                           AND actor_id = ? AND target_actor = ?"
+                    );
+                    $fst->execute([$followEventId, $actorId, ap_local_actor_id()]);
+                    $frow = $fst->fetch();
                     $followOwnerId = (int) ($followTarget['id'] ?? 0);
-                    ap_webpush_notify_event('follow', $actorId, $nid, null, $followOwnerId > 0 ? $followOwnerId : null);
+                    if ($frow && $followOwnerId > 0) {
+                        if (!function_exists('ap_masto_notification_id_for_follow_event')) {
+                            require_once __DIR__ . '/ap-r2.php';
+                            require_once __DIR__ . '/ap-masto-entities.php';
+                        }
+                        $nid = ap_masto_notification_id_for_follow_event((int) $frow['id'], $frow['created_at']);
+                        ap_webpush_notify_event('follow', $actorId, $nid, null, $followOwnerId);
+                    }
                 } catch (Throwable $e) {
                     error_log('[ap-webpush] follow hook: ' . $e->getMessage());
                 }
@@ -3962,8 +3960,48 @@ function ap_visibility_from_activity(array $activity): string
     return ap_visibility_from_to_cc($to, $cc);
 }
 
+/** Private addressing is stricter than timeline relevance. A link or another
+ * person's handle must never select an inbox. Explicit audiences take priority. */
+function ap_dm_addressed_to(array $activity, string $actor): bool
+{
+    $actor = rtrim($actor, '/');
+    if ($actor === '') return false;
+    $audience = ap_audience_values($activity);
+    foreach ($audience as $id) {
+        if (rtrim($id, '/') === $actor) return true;
+    }
+    if ($audience) return false;
+    $object = is_array($activity['object'] ?? null) ? $activity['object'] : [];
+    $key = basename($actor);
+    $host = (string) parse_url($actor, PHP_URL_HOST);
+    if ($host === '' || !preg_match('/^[a-z0-9_]+$/iD', $key)) return false;
+    $handle = strtolower($key . '@' . $host);
+    $tagged = false;
+    foreach ([$activity, $object] as $part) {
+        $tags = $part['tag'] ?? [];
+        if (!is_array($tags)) continue;
+        foreach (isset($tags['type']) ? [$tags] : $tags as $tag) {
+            if (!is_array($tag) || ($tag['type'] ?? '') !== 'Mention') continue;
+            $tagged = true;
+            $href = ap_as_id($tag['href'] ?? null);
+            if ($href !== null) {
+                if (rtrim($href, '/') === $actor) return true;
+                continue;
+            }
+            $name = strtolower(trim((string) ($tag['name'] ?? '')));
+            if (in_array($name, ['@'.strtolower($key), '@'.$handle, 'acct:'.$handle], true)) return true;
+        }
+    }
+    if ($tagged) return false;
+    $content = $object['content'] ?? $activity['content'] ?? '';
+    if (!is_string($content)) return false;
+    $plain = html_entity_decode(strip_tags($content), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    return (bool) preg_match('/(?:^|[\s(])@' . preg_quote($key, '/') . '(?:@' . preg_quote($host, '/')
+        . ')?(?=$|[\s,!?;:)]|\.(?:\s|$))/iu', $plain);
+}
+
 /**
- * True when this is a direct message to @cmdr_nova (no Public, not followers-only).
+ * True when this is a direct message to the bound local actor (no Public, not followers-only).
  * Mastodon DMs: Create Note with to=[recipient] and no as:Public.
  * Poll votes look similar but are NOT DMs (see ap_activity_extract_poll_vote).
  */
@@ -4014,7 +4052,7 @@ function ap_activity_is_direct_message(array $activity): bool
     // local URL in an activity, but a private post can link to a VAAK blog page
     // while being addressed to somebody else. DMs require an actual audience,
     // Mention tag, or content mention for this local actor.
-    if (!$addressesLocal && !ap_activity_addresses_local_actor($activity, $localActor)) {
+    if (!$addressesLocal && !ap_dm_addressed_to($activity, $localActor)) {
         return false;
     }
     // Prefer Note-like objects
@@ -4199,7 +4237,11 @@ function ap_dm_ingest_activity(array $activity): array
         $published = $activity['published'];
     }
     $owner = ap_inbox_recipient_owner($activity);
+    if (!ap_dm_addressed_to($activity, (string) $owner['owner_actor_id'])) {
+        return ['ok' => false, 'error' => 'DM recipient mismatch'];
+    }
     return ap_dm_store([
+        'dm_update' => ($activity['type'] ?? '') === 'Update',
         'activity_id' => ap_as_id($activity),
         'object_id' => $objectId,
         'peer_actor_id' => $actorId,
@@ -5086,7 +5128,7 @@ function ap_inbox_bootstrap_request_actor(): void
  * Accept Follow of the request-local actor.
  * Auto follow-back is opt-in per profile (actor_profile.auto_follow_back), default off.
  */
-function ap_local_accept_and_follow_back(array $activity): bool
+function ap_local_accept_and_follow_back(array $activity, ?ApInboxFollowProgress $followProgress = null): bool
 {
     $localId = ap_local_actor_id();
     $localKeyId = ap_local_key_id();
@@ -5134,23 +5176,33 @@ function ap_local_accept_and_follow_back(array $activity): bool
         ? $followerDoc['preferredUsername'] : null;
 
     $localKey = (string) (ap_request_actor_get()['key'] ?? 'cmdr_nova');
-    $followId = ap_as_id($activity) ?: ($follower . '#follows/' . $localKey . '/' . bin2hex(random_bytes(6)));
+    $incomingId = ap_as_id($activity);
     $profile = function_exists('ap_profile_get') ? ap_profile_get($localKey) : [];
-    if (!empty($profile['manually_approves'])) {
-        $stored = function_exists('ap_follow_request_upsert')
-            ? ap_follow_request_upsert($localId, $follower, $personalInbox, $sharedInbox, $username, $followId)
-            : false;
+    $manual = !empty($profile['manually_approves']);
+    $store = static function (string $followId) use ($manual, $localId, $follower, $personalInbox, $sharedInbox, $username): bool {
+        if ($manual) {
+            return function_exists('ap_follow_request_upsert')
+                && ap_follow_request_upsert($localId, $follower, $personalInbox, $sharedInbox, $username, $followId);
+        }
+        ap_follower_upsert($follower, $personalInbox, $sharedInbox, $username, $localId);
+        return true;
+    };
+    if ($followProgress) {
+        $followId = $followProgress->store($localId, $follower, $incomingId, $manual, $store);
+        $stored = true;
+    } else {
+        $followId = $incomingId ?: $follower . '#follows/' . $localKey . '/' . bin2hex(random_bytes(6));
+        $stored = $store($followId);
+    }
+    if ($manual) {
         ap_log('local_follow_pending follower=' . ap_short($follower) . ' stored=' . ($stored ? '1' : '0') . ' actor=' . ap_short($localId));
         return $stored;
     }
 
-    // Record follower immediately so fan-out works even if Accept delivery flaps
-    ap_follower_upsert($follower, $personalInbox, $sharedInbox, $username, $localId);
-
     // Always use a plain URI string for Follow.object — never an array
     $accept = [
         '@context' => 'https://www.w3.org/ns/activitystreams',
-        'id' => $localId . '/accepts/' . bin2hex(random_bytes(10)),
+        'id' => $localId . '/accepts/' . ($followProgress?->suffix('accept') ?? bin2hex(random_bytes(10))),
         'type' => 'Accept',
         'actor' => $localId,
         'object' => [
@@ -5162,10 +5214,12 @@ function ap_local_accept_and_follow_back(array $activity): bool
         'to' => [$follower],
     ];
     // Accept → personal inbox first (Pleroma/Akkoma/Bridgy); then sharedInbox.
-    $okAccept = ap_deliver_signed_json($personalInbox, $accept, $localKeyId, $localPriv, 5.0);
-    if (!$okAccept && $sharedInbox && $sharedInbox !== $personalInbox) {
-        $okAccept = ap_deliver_signed_json($sharedInbox, $accept, $localKeyId, $localPriv, 5.0);
-    }
+    $sendAccept = static function () use ($personalInbox, $sharedInbox, $accept, $localKeyId, $localPriv): bool {
+        return ap_deliver_signed_json($personalInbox, $accept, $localKeyId, $localPriv, 5.0)
+            || ($sharedInbox && $sharedInbox !== $personalInbox
+                && ap_deliver_signed_json($sharedInbox, $accept, $localKeyId, $localPriv, 5.0));
+    };
+    $okAccept = $followProgress ? $followProgress->deliver('accept', $sendAccept) : $sendAccept();
 
     // Bridgy Fed gateway bot: Accept is enough; skip follow-back noise if already following
     $isBridgyGateway = (bool) preg_match('#^https://([a-z0-9-]+\.)?brid\.gy/#i', $follower)
@@ -5183,8 +5237,12 @@ function ap_local_accept_and_follow_back(array $activity): bool
     if ($isBridgyGateway) {
         $backLabel = 'skipped_bridgy';
     } elseif ($doFollowBack) {
-        $back = ap_follow_remote_actor($follower, true);
-        $okBack = !empty($back['ok']) || !empty($back['already']);
+        $sendBack = static function () use ($localId, $follower, $followProgress): bool {
+            $id = $followProgress ? $localId . '/follows/' . $followProgress->suffix('back') : null;
+            $back = ap_follow_remote_actor($follower, true, $id);
+            return !empty($back['ok']) || !empty($back['already']);
+        };
+        $okBack = $followProgress ? $followProgress->deliver('back', $sendBack) : $sendBack();
         $backLabel = $okBack ? 'ok' : 'fail';
     }
 
@@ -5707,8 +5765,7 @@ function ap_unfollow_remote_actor(
     string $actorId,
     ?string $followActivityId = null,
     ?string $stableUndoId = null,
-    ?array $ident = null,
-    bool $forceDeliver = false
+    ?array $ident = null
 ): array {
     $rawInput = trim($actorId);
     $resolved = ap_resolve_actor_ref($rawInput);
@@ -5753,7 +5810,7 @@ function ap_unfollow_remote_actor(
             break;
         }
     }
-    if (!$isFollowing && !$forceDeliver) {
+    if (!$isFollowing) {
         foreach (array_keys($wantAliases) as $a) {
             ap_following_remove($a, $localId);
             if (function_exists('ap_follow_request_remove')
@@ -5763,11 +5820,6 @@ function ap_unfollow_remote_actor(
         }
         return ['ok' => true, 'already' => true];
     }
-    if (!$isFollowing && $forceDeliver) {
-        // Local row already gone (e.g. server-block side effects); still notify remote.
-        $targetId = array_key_first($wantAliases) ?: $targetId;
-    }
-
     // Same-instance: drop both following + follower rows; skip remote Undo.
     if (preg_match('#^https://mkultra\.monster/users/([A-Za-z0-9_]+)$#', $targetId)) {
         ap_following_remove($targetId, $localId);
@@ -5787,7 +5839,6 @@ function ap_unfollow_remote_actor(
 
     // The durable interaction worker must not mark an unfollow complete until
     // the remote Undo has been accepted. Keep local graph state for retry.
-    // forceDeliver (server-block fan-out) may target a freshly domain-blocked host.
     if (!$inbox || !str_starts_with($inbox, 'https://')) {
         // Still clear local following when we cannot deliver.
         foreach (array_keys($wantAliases) as $a) {
@@ -5795,7 +5846,7 @@ function ap_unfollow_remote_actor(
         }
         return ['ok' => false, 'error' => 'Remote inbox unavailable for Follow undo'];
     }
-    if (!$forceDeliver && ap_is_blocked_inbox($inbox)) {
+    if (ap_is_blocked_inbox($inbox)) {
         foreach (array_keys($wantAliases) as $a) {
             ap_following_remove($a, $localId);
         }
@@ -5910,98 +5961,6 @@ function ap_local_actors_for_instance_block_fanout(string $targetActorId, ?PDO $
         // nothing to undo
     }
     return array_keys($out);
-}
-
-/**
- * Background Undo(Follow) fan-out for pairs collected before a server block.
- * Job shape: { pairs: list<{local:string,target:string}>, created_at: string }
- *
- * @param list<array{local:string,target:string}> $pairs
- * @return array{ok:bool,queued:bool,attempted:int,delivered:int}
- */
-function ap_instance_unfollow_pairs_background(array $pairs): array
-{
-    $clean = [];
-    foreach ($pairs as $pair) {
-        if (!is_array($pair)) {
-            continue;
-        }
-        $local = rtrim(trim((string) ($pair['local'] ?? '')), '/');
-        $target = rtrim(trim((string) ($pair['target'] ?? '')), '/');
-        if ($local === '' || $target === ''
-            || !str_starts_with($local, 'https://mkultra.monster/users/')
-            || !str_starts_with($target, 'https://')) {
-            continue;
-        }
-        // Bluesky follows are severed via ap_bsky_unfollow_actor, not AP Undo.
-        if (str_contains(strtolower($target), 'bsky.app/profile/') || str_starts_with($target, 'did:')) {
-            continue;
-        }
-        $clean[] = ['local' => $local, 'target' => $target];
-    }
-    if ($clean === []) {
-        return ['ok' => true, 'queued' => false, 'attempted' => 0, 'delivered' => 0];
-    }
-    if (PHP_SAPI === 'cli' && defined('AP_INSTANCE_BLOCK_WORKER')) {
-        return ap_instance_unfollow_pairs($clean);
-    }
-    $dir = '/tmp/ap-instance-unfollow-jobs';
-    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-        return ap_instance_unfollow_pairs($clean);
-    }
-    $file = $dir . '/' . bin2hex(random_bytes(8)) . '.json';
-    $job = ['pairs' => $clean, 'created_at' => gmdate('c')];
-    if (@file_put_contents($file, json_encode($job, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) === false) {
-        return ap_instance_unfollow_pairs($clean);
-    }
-    @chmod($file, 0600);
-    $php = function_exists('ap_php_cli_binary') ? ap_php_cli_binary() : 'php';
-    $worker = __DIR__ . '/ap-instance-unfollow-worker.php';
-    if (!is_file($worker)) {
-        @unlink($file);
-        return ap_instance_unfollow_pairs($clean);
-    }
-    $cmd = escapeshellarg($php) . ' ' . escapeshellarg($worker) . ' ' . escapeshellarg($file)
-        . ' >>/tmp/vaak-instance-unfollow.log 2>&1 &';
-    @exec($cmd);
-    return ['ok' => true, 'queued' => true, 'attempted' => count($clean), 'delivered' => 0];
-}
-
-/**
- * @param list<array{local:string,target:string}> $pairs
- * @return array{ok:bool,queued:bool,attempted:int,delivered:int}
- */
-function ap_instance_unfollow_pairs(array $pairs): array
-{
-    $attempted = 0;
-    $delivered = 0;
-    foreach ($pairs as $pair) {
-        if (!is_array($pair)) {
-            continue;
-        }
-        $local = rtrim(trim((string) ($pair['local'] ?? '')), '/');
-        $target = rtrim(trim((string) ($pair['target'] ?? '')), '/');
-        if ($local === '' || $target === '') {
-            continue;
-        }
-        $ident = ap_identity_for_local_actor($local);
-        if ($ident === null) {
-            // Still drop local row if keys are missing.
-            if (function_exists('ap_following_remove')) {
-                ap_following_remove($target, $local);
-            }
-            continue;
-        }
-        $attempted++;
-        $res = ap_unfollow_remote_actor($target, null, null, $ident, true);
-        if (!empty($res['ok'])) {
-            $delivered++;
-        } elseif (function_exists('ap_following_remove')) {
-            // Ensure VAAK following list is clean even if Undo delivery failed.
-            ap_following_remove($target, $local);
-        }
-    }
-    return ['ok' => true, 'queued' => false, 'attempted' => $attempted, 'delivered' => $delivered];
 }
 
 /**
@@ -6678,7 +6637,38 @@ function ap_local_observe(array $activity): void
         }
 
         if (!$skipMentionStore) {
-            ap_mention_store([
+            $pushType = null;
+            if (is_string($actorId) && $actorId !== '' && !$mentionRowExisted) {
+                $sat = strtolower((string) $storeActivityType);
+                $tLow = strtolower((string) $type);
+                if (in_array($sat, ['like', 'emojireact'], true) || in_array($tLow, ['like', 'emojireact'], true)) {
+                    $pushType = 'favourite';
+                } elseif (($sat === 'announce' || $tLow === 'announce')
+                    && is_string($objectId) && str_starts_with(rtrim($objectId, '/'), rtrim($localActor, '/') . '/notes/')) {
+                    $pushType = 'reblog';
+                } elseif ($sat === 'quote' || $sat === 'quotepost') {
+                    $pushType = 'quote';
+                } elseif (in_array($tLow, ['create', 'update'], true)) {
+                    if (!function_exists('ap_masto_mention_notif_type')) {
+                        require_once __DIR__ . '/ap-r2.php';
+                        require_once __DIR__ . '/ap-masto-entities.php';
+                    }
+                    if (function_exists('ap_masto_mention_notif_type')) {
+                        $pushType = ap_masto_mention_notif_type([
+                            'activity_type' => $storeActivityType,
+                            'type' => $objType,
+                            'object_id' => $storeObjectId,
+                            'actor_id' => $actorId,
+                            'content' => $content,
+                            'in_reply_to' => $inReplyTo,
+                            'owner_user_id' => (int) ($recipient['owner_user_id'] ?? 0),
+                            'owner_actor_id' => (string) ($recipient['owner_actor_id'] ?? $localActor),
+                        ]);
+                    }
+                }
+            }
+            $wroteMention = ap_mention_store([
+                'inbox_push' => $pushType,
                 'activity_id' => ap_as_id($activity),
                 'object_id' => $storeObjectId,
                 'actor_id' => $actorId,
@@ -6696,37 +6686,9 @@ function ap_local_observe(array $activity): void
                 'owner_actor_id' => (string) ($recipient['owner_actor_id'] ?? ''),
             ]);
             // Ice Cubes Web Push (best-effort; never block inbox)
-            if (is_string($actorId) && $actorId !== '' && !$mentionRowExisted) {
+            if (empty($GLOBALS['ap_inbox_effects']) && $wroteMention && is_string($actorId) && $actorId !== '' && !$mentionRowExisted) {
                 try {
                     require_once __DIR__ . '/ap-webpush.php';
-                    $pushType = null;
-                    $sat = strtolower((string) $storeActivityType);
-                    $tLow = strtolower((string) $type);
-                    if (in_array($sat, ['like', 'emojireact'], true) || in_array($tLow, ['like', 'emojireact'], true)) {
-                        $pushType = 'favourite';
-                    } elseif (($sat === 'announce' || $tLow === 'announce')
-                        && is_string($objectId) && str_starts_with(rtrim($objectId, '/'), rtrim($localActor, '/') . '/notes/')) {
-                        $pushType = 'reblog';
-                    } elseif ($sat === 'quote' || $sat === 'quotepost') {
-                        $pushType = 'quote';
-                    } elseif (in_array($tLow, ['create', 'update'], true)) {
-                        if (!function_exists('ap_masto_mention_notif_type')) {
-                            require_once __DIR__ . '/ap-r2.php';
-                            require_once __DIR__ . '/ap-masto-entities.php';
-                        }
-                        if (function_exists('ap_masto_mention_notif_type')) {
-                            $pushType = ap_masto_mention_notif_type([
-                                'activity_type' => $storeActivityType,
-                                'type' => $objType,
-                                'object_id' => $storeObjectId,
-                                'actor_id' => $actorId,
-                                'content' => $content,
-                                'in_reply_to' => $inReplyTo,
-                                'owner_user_id' => (int) ($recipient['owner_user_id'] ?? 0),
-                                'owner_actor_id' => (string) ($recipient['owner_actor_id'] ?? $localActor),
-                            ]);
-                        }
-                    }
                     if (is_string($pushType) && $pushType !== '') {
                         $nid = null;
                         if (!function_exists('ap_masto_notification_id_for_mention')) {
@@ -8147,7 +8109,8 @@ function ap_publish_notify_local_reply_participants(array $create, string $actor
             // the row but do not push the same reply twice.
             $alreadyStored = function_exists('ap_mention_row_live')
                 && ap_mention_row_live($uid, $noteId, (string) ($create['id'] ?? ''));
-            ap_mention_store([
+            $wroteMention = ap_mention_store([
+                'inbox_push' => $alreadyStored ? null : 'mention',
                 'activity_id' => (string) ($create['id'] ?? ''),
                 'object_id' => $noteId,
                 'actor_id' => $author,
@@ -8160,6 +8123,7 @@ function ap_publish_notify_local_reply_participants(array $create, string $actor
                 'owner_user_id' => $uid,
                 'owner_actor_id' => $recipient,
             ]);
+            if (!$wroteMention || !empty($GLOBALS['ap_inbox_effects'])) continue;
             if (!$alreadyStored && function_exists('ap_webpush_notify_event')) {
                 try {
                     $replyNid = null;
