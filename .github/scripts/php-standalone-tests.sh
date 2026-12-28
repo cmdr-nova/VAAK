@@ -188,6 +188,7 @@ php_tests=(
   api/bin/home-bsky-index-smoke.php
   api/bin/bsky-feed-pin-uri-smoke.php
   api/bin/bsky-pin-split-root-smoke.php
+  api/bin/bsky-link-card-smoke.php
   api/bin/bsky-profile-snapshot-smoke.php
   api/bin/signal-bsky-actor-smoke.php
   api/bin/home-signal-batch-smoke.php

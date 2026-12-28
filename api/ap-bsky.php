@@ -15006,7 +15006,8 @@ function ap_bsky_build_segment(
     ?string $fediverseId = null,
     ?array $quoteRef = null,
     ?array $video = null,
-    array $extraRecord = []
+    array $extraRecord = [],
+    ?array $externalEmbed = null
 ): array {
     if ($text !== '' && function_exists('ap_collapse_duplicate_leading_mentions')) {
         $text = ap_collapse_duplicate_leading_mentions($text);
@@ -15093,8 +15094,164 @@ function ap_bsky_build_segment(
         $record['embed'] = $mediaEmbed;
     } elseif ($quoteEmbed !== null) {
         $record['embed'] = $quoteEmbed;
+    } elseif (is_array($externalEmbed) && ($externalEmbed['$type'] ?? '') === 'app.bsky.embed.external') {
+        // Bluesky takes one embed per post: a link card only when the post has
+        // no media and no quote, like the Bluesky app itself.
+        $record['embed'] = $externalEmbed;
     }
     return $record;
+}
+
+/** Bluesky's app.bsky.embed.external thumb blob limit (lexicon maxSize). */
+const AP_BSKY_LINK_CARD_THUMB_MAX_BYTES = 1000000;
+
+/**
+ * The first link in a mirrored post that should get a Bluesky link card, or
+ * null. Reply-fallback and quote links are left out: they point at posts,
+ * and Bluesky would show them as a card for a status page.
+ *
+ * @param list<string> $skip URLs that are not the post's own link
+ */
+function ap_bsky_link_card_url(string $plainText, array $skip = []): ?string
+{
+    if ($plainText === '') {
+        return null;
+    }
+    if (!function_exists('ap_link_preview_extract_all_urls')) {
+        require_once __DIR__ . '/ap-link-preview.php';
+    }
+    $skipNorm = [];
+    foreach ($skip as $u) {
+        if (is_string($u) && $u !== '') {
+            $skipNorm[ap_link_preview_canonicalize_url(ap_link_preview_normalize_url($u))] = true;
+        }
+    }
+    foreach (ap_link_preview_extract_all_urls($plainText) as $url) {
+        if (isset($skipNorm[$url])) {
+            continue;
+        }
+        $host = strtolower((string) (parse_url($url, PHP_URL_HOST) ?: ''));
+        if ($host === 'bsky.app' || str_ends_with($host, '.brid.gy')) {
+            continue;
+        }
+        return $url;
+    }
+    return null;
+}
+
+/**
+ * Shrink a card image under Bluesky's thumb limit (JPEG, longest side 1200px,
+ * then smaller steps). Returns null when GD is missing or it still won't fit.
+ *
+ * @return array{bytes:string,mime:string}|null
+ */
+function ap_bsky_link_card_thumb_fit(string $bytes, string $mime): ?array
+{
+    if (strlen($bytes) <= AP_BSKY_LINK_CARD_THUMB_MAX_BYTES) {
+        return ['bytes' => $bytes, 'mime' => $mime];
+    }
+    if (!function_exists('imagecreatefromstring') || !function_exists('imagejpeg')) {
+        return null;
+    }
+    $im = @imagecreatefromstring($bytes);
+    if ($im === false) {
+        return null;
+    }
+    $w = imagesx($im);
+    $h = imagesy($im);
+    foreach ([1200, 900, 640] as $edge) {
+        $scale = min(1.0, $edge / max($w, $h, 1));
+        $nw = max(1, (int) round($w * $scale));
+        $nh = max(1, (int) round($h * $scale));
+        $dst = imagecreatetruecolor($nw, $nh);
+        if ($dst === false) {
+            break;
+        }
+        imagefilledrectangle($dst, 0, 0, $nw, $nh, imagecolorallocate($dst, 0, 0, 0));
+        imagecopyresampled($dst, $im, 0, 0, 0, 0, $nw, $nh, $w, $h);
+        ob_start();
+        imagejpeg($dst, null, 80);
+        $out = (string) ob_get_clean();
+        imagedestroy($dst);
+        if ($out !== '' && strlen($out) <= AP_BSKY_LINK_CARD_THUMB_MAX_BYTES) {
+            imagedestroy($im);
+            return ['bytes' => $out, 'mime' => 'image/jpeg'];
+        }
+    }
+    imagedestroy($im);
+    return null;
+}
+
+/**
+ * Build an app.bsky.embed.external link card from VAAK's link preview cache
+ * (the same card Mastodon apps see). Fetches the page only when $allowFetch
+ * (background worker); web publishes use the cache warmed at compose time.
+ * A thumb that fails to download or upload leaves a card without a picture;
+ * no step here can fail the mirror itself.
+ *
+ * @param list<string> $skip
+ * @return array<string,mixed>|null
+ */
+function ap_bsky_link_card_embed(
+    string $plainText,
+    array $skip,
+    bool $allowFetch,
+    bool $withThumb,
+    string $pds,
+    string &$access,
+    int $ownerUserId
+): ?array {
+    try {
+        $url = ap_bsky_link_card_url($plainText, $skip);
+        if ($url === null || ap_bsky_budget_exceeded()) {
+            return null;
+        }
+        $card = ap_link_preview_for_url($url, $allowFetch);
+        if (!is_array($card)) {
+            return null;
+        }
+        $title = trim((string) ($card['title'] ?? ''));
+        $desc = trim((string) ($card['description'] ?? ''));
+        if ($title === '' && $desc === '') {
+            return null;
+        }
+        $clip = static fn(string $v, int $n): string => mb_strlen($v) > $n ? rtrim(mb_substr($v, 0, $n - 1)) . '…' : $v;
+        // Prefer the page's own canonical address (og:url keeps the trailing
+        // slash the extractor trims) when it stays on the same site.
+        $uri = $url;
+        $ogUrl = (string) ($card['url'] ?? '');
+        if (str_starts_with($ogUrl, 'https://')
+            && strtolower((string) parse_url($ogUrl, PHP_URL_HOST)) === strtolower((string) parse_url($url, PHP_URL_HOST))) {
+            $uri = $ogUrl;
+        }
+        $external = [
+            'uri' => $uri,
+            'title' => $clip(ap_fix_utf8($title), 300),
+            'description' => $clip(ap_fix_utf8($desc), 1000),
+        ];
+        $image = (string) ($card['image'] ?? '');
+        if ($withThumb && $image !== '' && str_starts_with($image, 'https://') && !ap_bsky_budget_exceeded()) {
+            $img = ap_bsky_fetch_image_bytes($image);
+            $fit = !empty($img['ok']) ? ap_bsky_link_card_thumb_fit((string) $img['bytes'], (string) $img['mime']) : null;
+            if ($fit !== null) {
+                $up = ap_bsky_upload_blob($pds, $access, $fit['bytes'], $fit['mime']);
+                if (empty($up['ok']) && (($up['status'] ?? 0) === 401)) {
+                    $tok = ap_bsky_access_token($ownerUserId, true, 4);
+                    if (!empty($tok['ok'])) {
+                        $access = (string) $tok['access'];
+                        $up = ap_bsky_upload_blob($pds, $access, $fit['bytes'], $fit['mime']);
+                    }
+                }
+                if (!empty($up['ok']) && is_array($up['blob'] ?? null)) {
+                    $external['thumb'] = $up['blob'];
+                }
+            }
+        }
+        return ['$type' => 'app.bsky.embed.external', 'external' => $external];
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] link card skipped: ' . $e->getMessage());
+        return null;
+    }
 }
 
 /** Write only the reserved key, including unrestricted posts. */
@@ -15682,6 +15839,21 @@ function ap_bsky_crosspost_status_inner(
         return ['ok' => true, 'skipped' => true, 'error' => 'Nothing to cross-post'];
     }
 
+    // Link card for the first post when nothing else fills its one embed slot.
+    // A CW post keeps the card's words but not its picture.
+    $externalEmbed = null;
+    if ($images === [] && $videoEmbed === null && $quoteRef === null) {
+        $externalEmbed = ap_bsky_link_card_embed(
+            $plainText,
+            array_values(array_filter([$replyFallbackLink, $quoteObjectId], 'is_string')),
+            $isCli,
+            trim($spoilerText) === '',
+            $pds,
+            $access,
+            $ownerUserId
+        );
+    }
+
     $segments = $plainText !== '' ? ap_bsky_split_thread_text($plainText) : [''];
     if ($segments === []) {
         $segments = [''];
@@ -15700,7 +15872,7 @@ function ap_bsky_crosspost_status_inner(
         $first = $i === 0;
         $record = ap_bsky_build_segment($segment, $first ? $replyRef : null, $first ? $images : [],
             gmdate('c', $start + 2*$i), $first ? $fediverseId : null, $first ? $quoteRef : null,
-            $first ? $videoEmbed : null, $first ? $extraRootRecord : []);
+            $first ? $videoEmbed : null, $first ? $extraRootRecord : [], $first ? $externalEmbed : null);
         $key = ap_action_queue_make_tid(random_int(0, 1023));
         $nested = !$first || $replyRef !== null;
         $gates = ap_post_policy_bsky_records("at://$did/app.bsky.feed.post/$key", $policy, $nested);
