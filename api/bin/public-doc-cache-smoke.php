@@ -101,6 +101,36 @@ $_SERVER['HTTP_USER_AGENT'] = 'Wafrn/1.0';
 $publicKey = ap_public_doc_cache_key('https://mkultra.monster/users/cmdr_nova');
 unset($_SERVER['HTTP_USER_AGENT']);
 $check($pleromaKey !== $publicKey, 'Pleroma and public actor documents do not share a cache entry');
+$id = ap_public_doc_local_actor_id('cmdr_nova');
+$localActor = [
+    'type'=>'Service', 'id'=>$id, 'preferredUsername'=>'cmdr_nova', 'bot'=>true,
+    'publicKey'=>['owner'=>$id,'id'=>$id.'#main-key','publicKeyPem'=>'fixture'],
+    'inbox'=>$id.'/inbox', 'endpoints'=>['sharedInbox'=>'https://mkultra.monster/inbox'],
+    'alsoKnownAs'=>['at://did:plc:example','https://old.example/users/test'],
+    '_wafrn_asks'=>'2','_wafrn_allowAsksFrom'=>'mutuals','movedTo'=>'https://new.example/user',
+    'manuallyApprovesFollowers'=>true,'discoverable'=>false,'indexable'=>false,
+    'interactionPolicy'=>['canFeature'=>['automaticApproval'=>[$id],'manualApproval'=>[]]],
+    'attachment'=>[['type'=>'PropertyValue','name'=>'Link','value'=>'example']],
+];
+$_SERVER['HTTP_USER_AGENT'] = 'facebookexternalua/1.1';
+$threadsKey = ap_public_doc_cache_key($id);
+$check($threadsKey !== $publicKey && $threadsKey !== $pleromaKey, 'Threads has its own actor key');
+$check(ap_public_doc_cache_key($noteId) === ap_public_doc_cache_key($noteId,true), 'no extra note variant');
+$check(ap_public_doc_cache_key($id.'/featured') === ap_public_doc_cache_key($id.'/featured',true), 'no extra collection variant');
+$threads = ap_as2_threads_document($localActor);
+$check($threads['webfinger'] === 'cmdr_nova@mkultra.monster', 'canonical WebFinger account');
+$check($threads['alsoKnownAs'] === ['https://old.example/users/test'], 'HTTP alias survives');
+$check(!array_intersect(['bot','blueskyDid','_wafrn_asks','_wafrn_allowAsksFrom'],array_keys($threads)), 'no extra actor extensions');
+foreach (['id','type','publicKey','inbox','endpoints','movedTo','manuallyApprovesFollowers','discoverable','indexable','interactionPolicy','attachment'] as $field) {
+    $check($threads[$field] === $localActor[$field], 'preserved actor '.$field);
+}
+$check(isset($threads['@context'][2]['PropertyValue'],$threads['@context'][2]['automaticApproval']), 'explicit JSON-LD definitions');
+$update = ['type'=>'Update','actor'=>$id,'object'=>$localActor,'to'=>[$id.'/followers']];
+$check(ap_as2_threads_document($update) === array_replace($update,['object'=>$threads]), 'Update matches GET and retains audience');
+$check(ap_as2_threads_document($threads) === $threads, 'normalization is idempotent');
+$_SERVER['HTTP_USER_AGENT'] = 'facebookexternalhit/1.1';
+$check(ap_public_doc_cache_key($id) === $publicKey, 'Facebook preview remains public');
+unset($_SERVER['HTTP_USER_AGENT']);
 $actorAgain = ap_as2_pleroma_document($actor);
 $check($actorAgain === $actor, 'actor alias normalizer is idempotent');
 

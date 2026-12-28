@@ -120,12 +120,28 @@ $cases = [
     ],
 ];
 
+$local = 'https://mkultra.monster/users/val_test';
+$person = [
+    '@context'=>['https://www.w3.org/ns/activitystreams','https://gotosocial.org/ns'],
+    'type'=>'Person', 'id'=>$local, 'preferredUsername'=>'val_test',
+    'publicKey'=>['id'=>$local.'#main-key','owner'=>$local,'publicKeyPem'=>'fixture'],
+    'alsoKnownAs'=>['at://did:plc:example','https://old.example/users/test'],
+    'bot'=>false, '_wafrn_asks'=>'2', '_wafrn_allowAsksFrom'=>'mutuals',
+    'discoverable'=>false, 'indexable'=>false, 'manuallyApprovesFollowers'=>true,
+    'interactionPolicy'=>['canFeature'=>['automaticApproval'=>[$local],'manualApproval'=>[]]],
+    'attachment'=>[['type'=>'PropertyValue','name'=>'Website','value'=>'https://example.test']],
+];
+$cases['threads-person'] = $person;
+$cases['threads-service'] = array_replace($person,['type'=>'Service','bot'=>true,'movedTo'=>'https://new.example/user']);
+$cases['threads-update'] = ['type'=>'Update','actor'=>$local,'object'=>$person,'to'=>[$local.'/followers']];
+$cases['threads-other-owner'] = array_replace($cases['threads-update'],['actor'=>$local.'2']);
+$cases['threads-note'] = ['type'=>'Note','id'=>$noteId,'alsoKnownAs'=>[$at]];
 $out = [];
 foreach ($cases as $id => $input) {
     $out[] = [
         'id' => $id,
         'input' => $input,
-        'output' => ap_as2_pleroma_document($input),
+        'output' => str_starts_with($id, 'threads-') ? ap_as2_threads_document($input) : ap_as2_pleroma_document($input),
     ];
 }
 

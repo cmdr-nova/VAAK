@@ -96,6 +96,10 @@ fn threads_follow(activity: &Value) -> Option<ThreadsFollow<'_>> {
 
 pub(crate) fn post_body(host: &str, activity: &Value) -> Result<(Vec<u8>, bool)> {
     if crate::ap_public_doc::is_threads_host(host) {
+        if activity["type"] == "Update" {
+            let doc = crate::ap_public_doc::threads_document(activity);
+            return Ok((serde_json::to_vec(&doc)?, false));
+        }
         if let Some(follow) = threads_follow(activity) {
             return Ok((serde_json::to_vec(&follow)?, true));
         }

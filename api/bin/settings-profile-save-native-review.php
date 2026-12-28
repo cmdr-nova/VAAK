@@ -143,7 +143,7 @@ foreach (['admin_tl_redis_key', 'admin_tl_owner_index_key', 'admin_tl_cache_clea
 eval(str_replace("'/var/lib/mkultra/ap/admin-tl-cache'", var_export($tlDir, true), declaration($adminSource, 'admin_tl_cache_dir')));
 foreach (['ap_timeline_cache_invalidate_owner', 'ap_timeline_ranked_redis_key', 'ap_timeline_home_hydrate_redis_key', 'ap_timeline_home_hydrate_invalidate_owner'] as $fn) eval(declaration($dbSource, $fn));
 eval(str_replace('dirname(__DIR__)', var_export($site, true), declaration($dbSource, 'ap_profile_export_public_cache')));
-foreach (['ap_public_doc_cache_key', 'ap_public_doc_local_actor_id', 'ap_public_doc_cache_forget', 'ap_public_doc_invalidate_actor'] as $fn) eval(declaration($docSource, $fn));
+foreach (['ap_public_doc_variant_key', 'ap_public_doc_threads_actor_request', 'ap_public_doc_is_pleroma_fetcher', 'ap_public_doc_cache_key', 'ap_public_doc_local_actor_id', 'ap_public_doc_cache_forget', 'ap_public_doc_invalidate_actor'] as $fn) eval(declaration($docSource, $fn));
 eval(preg_replace('/^function ap_profile_after_save\(/', 'function genuine_profile_after_save(', declaration($dbSource, 'ap_profile_after_save')));
 $redis = ap_redis_client('cache');
 if (!$redis) { fwrite(STDERR, "Redis at $redisDsn is required\n"); exit(2); }
@@ -189,7 +189,11 @@ function seed_caches(): void {
         foreach ([15, 50, 240, 99] as $limit) $redis->set(ap_timeline_home_hydrate_redis_key($owner, $limit), 'hydrate');
         $redis->set('vaak:trends:policy-epoch:v1:' . $owner, '4');
     }
-    foreach (['val', 'cmdr_nova', 'other'] as $key) $redis->set(ap_public_doc_cache_key(ap_public_doc_local_actor_id($key)), 'doc');
+    foreach (['val', 'cmdr_nova', 'other'] as $key) {
+        foreach (['public','pleroma','threads'] as $variant) {
+            $redis->set(ap_public_doc_variant_key(ap_public_doc_local_actor_id($key), $variant), 'doc');
+        }
+    }
     // A pre-save snapshot: any successful save must delete it.
     $redis->set('vaak:profile:v1:' . hash('sha256', 'val'), json_encode(['actor_key' => 'val', 'name' => 'Old val', 'summary' => '<p>old</p>']));
     @mkdir($tlDir, 0755, true); @mkdir($site . '/assets/data', 0755, true);

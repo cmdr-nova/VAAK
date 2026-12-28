@@ -42,6 +42,45 @@ pub(crate) fn pleroma_document_with(value: &Value, strip_actor_aliases: bool) ->
     }
 }
 
+/// The same local actor vocabulary as PHP's ap_as2_threads_document.
+/// Keep profile updates bound to their actor. Notes retain their own context.
+pub(crate) fn threads_document(value: &Value) -> Value {
+    let mut doc = pleroma_document_with(value, true);
+    let actor = if doc["type"] == "Update" {
+        if doc["actor"] != doc["object"]["id"] || !doc["object"].is_object() {
+            return doc;
+        }
+        &mut doc["object"]
+    } else {
+        &mut doc
+    };
+    if !matches!(actor["type"].as_str(), Some("Person" | "Service")) {
+        return doc;
+    }
+    let Some(name) = actor["preferredUsername"].as_str() else {
+        return doc;
+    };
+    if name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || actor["id"] != format!("https://mkultra.monster/users/{name}")
+    {
+        return doc;
+    }
+    let webfinger = format!("{name}@mkultra.monster");
+    static CONTEXT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    actor["@context"] = CONTEXT.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../api/threads-actor-context.json"))
+            .expect("bundled Threads actor context")
+    }).clone();
+    actor["webfinger"] = Value::String(webfinger);
+    if let Some(fields) = actor.as_object_mut() {
+        for field in ["blueskyDid", "_wafrn_asks", "_wafrn_allowAsksFrom", "bot"] {
+            fields.remove(field);
+        }
+    }
+    doc
+}
+
 fn normalize_object(map: &Map<String, Value>, strip: bool) -> Map<String, Value> {
     let mut node = map.clone();
     if node.contains_key("url") {

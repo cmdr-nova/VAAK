@@ -62,6 +62,7 @@ fn produce(producer: &str, cases: &[InputCase]) -> Result<Vec<Value>> {
             "profile-bsky-chrome" => profile_bsky_chrome(&case.input)?,
             "profile-guest-actions" => profile_guest_actions(&case.input)?,
             "wafrn-crosspost" => crate::wafrn_crosspost::replay(&case.input),
+            "ap-public-doc" if case.id.starts_with("threads-") => crate::ap_public_doc::threads_document(&case.input),
             "ap-public-doc" => crate::ap_public_doc::pleroma_document(&case.input),
             other => bail!("unknown producer {other}"),
         };

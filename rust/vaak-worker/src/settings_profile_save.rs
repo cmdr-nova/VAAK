@@ -146,8 +146,17 @@ async fn after_save(cfg:&crate::config::Config,db:&tokio_postgres::Client,actor_
   }
  }
  let doc=format!("https://mkultra.monster/users/{}",rawurlencode(&php_trim(actor_key).to_ascii_lowercase()));
- let _:i64=redis::cmd("DEL").arg(format!("vaak:apdoc:v1:{}",sha256(php_trim(&doc).trim_end_matches('/')))).query_async(&mut cache).await?;
+ // Match ap_public_doc_cache_forget in one Redis round trip for this owner.
+ let mut invalidate=redis::cmd("DEL");
+ for key in actor_cache_keys(&doc){invalidate.arg(key);}
+ let _:i64=invalidate.query_async(&mut cache).await?;
  Ok(true)
+}
+fn actor_cache_keys(doc: &str) -> [String; 3] {
+    let id = php_trim(doc).trim_end_matches('/');
+    ["public", "pleroma", "threads"].map(|variant| {
+        format!("vaak:apdoc:v2:{}", sha256(&format!("{id}\n{variant}")))
+    })
 }
 /// ap_profile_export_public_cache payload for the homepage, from the row just
 /// written. None when ap_fix_utf8 could repair the stored name or bio.
@@ -561,6 +570,15 @@ fn attachment_json(items:&[Item])->String{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn profile_edits_expire_all_php_actor_variants() {
+    assert_eq!(actor_cache_keys("https://mkultra.monster/users/val_test/"), [
+        "vaak:apdoc:v2:8e414d45398f2df2b8f5cadca4882481b3bcfe4fefc9415fac9ded54302c5ae2",
+        "vaak:apdoc:v2:9d4fd79a60b5ff2aaa92555772034c8bb4d97e89218aa8435747433a9b8c8c06",
+        "vaak:apdoc:v2:9e7a0b9913586facf035592f6cd1c1bc24247098882b60c204518ed680914ec2"
+    ]);
+ }
+
  #[test]fn strip_tags_keeps_allowed_tags_only(){
   let allow=Some("<p><br><br/><a><code><strong><em><b><i><ul><ol><li>");
   for (input,want) in [("<p>Hi <span class=\"x\">there</span></p>","<p>Hi there</p>"),("a<br/>b<BR>c","a<br/>b<BR>c"),("x < y","x < y"),("<!-- c -->ok","ok"),("<?php echo 1; ?>ok","ok"),("<a href=\"x>y\">t</a>","<a href=\"xy\">t</a>"),("<script>alert(1)</script>","alert(1)"),("tail <b","tail "),("a\0b","ab")]{

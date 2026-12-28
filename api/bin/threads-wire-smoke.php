@@ -30,13 +30,18 @@ function wire_check(bool $ok, string $label): void {
 $key = openssl_pkey_new(['private_key_type'=>OPENSSL_KEYTYPE_RSA, 'private_key_bits'=>2048]);
 openssl_pkey_export($key, $pem);
 $public = openssl_pkey_get_details($key)['key'];
-$actor = 'https://local.example/users/test';
+$actor = 'https://mkultra.monster/users/test';
 $object = 'https://threads.net/ap/users/42/';
 $as = 'https://www.w3.org/ns/activitystreams';
 $follow = ['@context'=>[$as,'https://w3id.org/security/v1'], 'id'=>$actor.'/follows/queue-42-1',
     'type'=>'Follow', 'actor'=>$actor, 'object'=>$object, 'to'=>[$object]];
 $minimal = ['@context'=>$as,'id'=>$follow['id'],'type'=>'Follow','actor'=>$actor,'object'=>$object];
+$update = ['@context'=>$as,'type'=>'Update','actor'=>$actor,'object'=>[
+    'id'=>$actor,'preferredUsername'=>'test','type'=>'Person','blueskyDid'=>'did:plc:fixture',
+    'manuallyApprovesFollowers'=>true,'alsoKnownAs'=>['https://example.org/test','at://did:plc:fixture']]];
 foreach ([
+    ['threads.net','/ap/inbox/',$update,false],
+    ['evilthreads.net','/inbox',$update,false],
     ['threads.net','/ap/users/42/inbox/',$follow,true],
     ['www.threads.com','/ap/inbox/?x=1&path=%2Ffoo',$follow,true],
     ['evilthreads.net','/inbox',$follow,false],
@@ -54,7 +59,13 @@ foreach ([
         [$name,$value] = explode(':',$line,2);
         $headers[strtolower($name)] = trim($value);
     }
-    wire_check($body === json_encode($compat ? $minimal : $activity, JSON_UNESCAPED_SLASHES), 'wire JSON');
+    if ($activity === $update && $host === 'threads.net') {
+        $profile = json_decode($body,true,512,JSON_THROW_ON_ERROR)['object'];
+        wire_check($profile['webfinger']==='test@mkultra.monster' && !isset($profile['blueskyDid'])
+            && $profile['manuallyApprovesFollowers'] && $profile['alsoKnownAs']===['https://example.org/test'], 'Threads profile Update');
+    } else {
+        wire_check($body === json_encode($compat ? $minimal : $activity, JSON_UNESCAPED_SLASHES), 'wire JSON');
+    }
     wire_check($headers['host'] === $host && $headers['content-type'] === 'application/activity+json', 'host and media type');
     wire_check($headers['digest'] === 'SHA-256='.base64_encode(hash('sha256',$body,true)), 'exact body digest');
     wire_check((int)$headers['content-length'] === strlen($body), 'body length');
@@ -65,7 +76,7 @@ foreach ([
     $lines = array_map(fn($name) => $name.': '.$headers[$name], explode(' ',$fields));
     $sig = base64_decode(substr($headers['signature'],strlen($prefix),-1),true);
     wire_check(openssl_verify(implode("\n",$lines),$sig,$public,OPENSSL_ALGO_SHA256) === 1, 'signature verifies');
-    if ($worker && $compat) {
+    if ($worker && ($compat || $activity === $update)) {
         // Feed the ephemeral fixture directly to the same code used by Rust fan-out.
         $proc = proc_open([$worker,'parity-replay','--producer','ap-sign','--input','/dev/stdin'],
             [['pipe','r'],['pipe','w'],STDERR],$pipes);
@@ -77,6 +88,17 @@ foreach ([
         fclose($pipes[1]);
         wire_check(proc_close($proc)===0, 'Rust replay');
         $out = json_decode($reply,true,512,JSON_THROW_ON_ERROR)['cases'][0]['output'];
+        if ($activity === $update) {
+            // Object key order may differ. Verify each signature over its own serialized bytes.
+            wire_check(json_decode($out['body'],true) == json_decode($body,true), 'same Rust Update');
+            $digest = 'SHA-256='.base64_encode(hash('sha256',$out['body'],true));
+            wire_check($out['digest']===$digest && str_starts_with($out['signature'],$prefix), 'Rust Update digest and fields');
+            $headers['digest'] = $digest;
+            $lines = array_map(fn($name) => $name.': '.$headers[$name], explode(' ',$fields));
+            $sig = base64_decode(substr($out['signature'],strlen($prefix),-1),true);
+            wire_check(openssl_verify(implode("\n",$lines),$sig,$public,OPENSSL_ALGO_SHA256) === 1, 'Rust Update signature');
+            continue;
+        }
         wire_check($out['body']===$body && $out['digest']===$headers['digest'], 'same Rust body and digest');
         wire_check($out['signature']===$headers['signature'], 'same Rust signature');
     }

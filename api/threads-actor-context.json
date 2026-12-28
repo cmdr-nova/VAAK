@@ -1,0 +1,24 @@
+[
+  "https://www.w3.org/ns/activitystreams",
+  "https://w3id.org/security/v1",
+  {
+    "webfinger": {"@id":"https://purl.archive.org/socialweb/webfinger#webfinger","@type":"http://www.w3.org/2001/XMLSchema#string"},
+    "manuallyApprovesFollowers": "as:manuallyApprovesFollowers",
+    "alsoKnownAs": {"@id":"as:alsoKnownAs","@type":"@id"},
+    "movedTo": {"@id":"as:movedTo","@type":"@id"},
+    "toot": "http://joinmastodon.org/ns#",
+    "discoverable": "toot:discoverable",
+    "indexable": "toot:indexable",
+    "suspended": "toot:suspended",
+    "featured": {"@id":"toot:featured","@type":"@id"},
+    "schema": "http://schema.org#",
+    "PropertyValue": "schema:PropertyValue",
+    "value": "schema:value",
+    "gts": "https://gotosocial.org/ns#",
+    "interactionPolicy": {"@id":"gts:interactionPolicy","@type":"@id"},
+    "canFeature": {"@id":"https://w3id.org/fep/7aa9#canFeature","@type":"@id"},
+    "automaticApproval": {"@id":"gts:automaticApproval","@type":"@id"},
+    "manualApproval": {"@id":"gts:manualApproval","@type":"@id"},
+    "featuredCollections": {"@id":"https://w3id.org/fep/7aa9#featuredCollections","@type":"@id"}
+  }
+]
