@@ -340,7 +340,7 @@ async fn load_guest_raw_page(db:&Client,selected_rows:Vec<(usize,Value)>)->Resul
   for row in db.query("SELECT DISTINCT ON (rtrim(answer_note_id,'/')) rtrim(answer_note_id,'/'), jsonb_build_object('question',question,'asker_actor',asker_actor,'answer_note_id',answer_note_id) FROM ap_asks WHERE rtrim(answer_note_id,'/')=ANY($1::text[]) ORDER BY rtrim(answer_note_id,'/'), id DESC",&[&notes]).await?{asks.insert(row.get::<_,String>(0),row.get(1));}
   for row in db.query("SELECT DISTINCT ON (rtrim(object_id,'/')) rtrim(object_id,'/'), COALESCE(ask_actor,''), COALESCE(ask_question,''), COALESCE(ask_answer,'') FROM mentions WHERE deleted_at IS NULL AND ask_question<>'' AND rtrim(object_id,'/')=ANY($1::text[]) ORDER BY rtrim(object_id,'/'), id DESC",&[&notes]).await?{mention_asks.insert(row.get::<_,String>(0),serde_json::json!({"asker_actor":row.get::<_,String>(1),"question":row.get::<_,String>(2),"answer":row.get::<_,String>(3)}));}
  }
- let bsky=load_bsky_quotes(db,&quote_keys).await?;
+ let bsky=load_bsky_quotes(db,&quote_keys,true).await?;
  Ok((rows,media,bsky,crate::profile_guest_facts::GuestFactMemo{polls,asks,mention_asks}))
 }
 pub(crate) async fn admit_guest_raw_with_dns(db:&Client,session:&GuestProfileSession,selection:crate::profile_source::SelectedProfilePage,dns:&dyn crate::direct_preview::PreviewDns)->Result<GuestRawProfileCards>{
@@ -553,14 +553,18 @@ pub(crate) fn prewarm_complete_profile_regexes(){
 
 /// Both single-card and guest-page reads use one indexed query. Preserve the
 /// requested URL as the outer key so same-rkey quotes cannot overwrite a peer.
-async fn load_bsky_quotes(db: &Client, urls: &[String]) -> Result<std::collections::HashMap<String, (String, String, String)>> {
+/// Marks a cached Bluesky quote whose author asked not to be shown to
+/// logged-out viewers (`!no-unauthenticated`): guests get the link only.
+const GUEST_HIDDEN_QUOTE: &str = "\u{0}vaak-guest-hidden";
+async fn load_bsky_quotes(db: &Client, urls: &[String], guest: bool) -> Result<std::collections::HashMap<String, (String, String, String)>> {
     let (actors, mut keys): (Vec<_>, Vec<_>) = urls.iter().filter_map(|url| crate::bsky_post_identity::parts(url)).unzip();
     keys.sort();
     keys.dedup();
     if keys.is_empty() {
         return Ok(Default::default());
     }
-    let rows = db.query("SELECT bsky_uri, left(COALESCE(text,''),2000), COALESCE(author_handle,''), COALESCE(embed_json::text,'')
+    let rows = db.query("SELECT bsky_uri, left(COALESCE(text,''),2000), COALESCE(author_handle,''), COALESCE(embed_json::text,''),
+        COALESCE(raw_json::text,'') LIKE '%!no-unauthenticated%'
         FROM bsky_posts WHERE split_part(bsky_uri, '/app.bsky.feed.post/', 2)=ANY($1::text[])
         AND (lower(author_handle)=ANY($2) OR split_part(bsky_uri,'/',3)=ANY($2))", &[&keys, &actors]).await;
     let mut owners = crate::bsky_post_identity::Owners::default();
@@ -570,6 +574,10 @@ async fn load_bsky_quotes(db: &Client, urls: &[String]) -> Result<std::collectio
             let uri: String = row.get(0);
             let handle: String = row.get(2);
             owners.observe(&uri, &handle);
+            if guest && row.get::<_, bool>(4) {
+                posts.insert(uri, (String::new(), String::new(), GUEST_HIDDEN_QUOTE.to_owned()));
+                continue;
+            }
             posts.insert(uri, (row.get::<_, String>(1), handle, row.get::<_, String>(3)));
         },
         Err(error) if matches!(error.code(), Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)
@@ -591,15 +599,16 @@ fn bsky_embed_media(embed:&Value)->Vec<Value>{
  walk(embed,&mut media);media
 }
 /// Cache-only Bluesky quote. A missing table or row is a stub, never an AppView fetch.
-async fn cached_bsky_quote_facts(db:&Client,url:&str,preloaded:Option<&std::collections::HashMap<String,(String,String,String)>>)->Result<Option<crate::profile_raw::RawQuoteFacts>>{
+async fn cached_bsky_quote_facts(db:&Client,url:&str,preloaded:Option<&std::collections::HashMap<String,(String,String,String)>>,guest:bool)->Result<Option<crate::profile_raw::RawQuoteFacts>>{
  let single;
  let quotes = if let Some(page) = preloaded {
      page
  } else {
-     single = load_bsky_quotes(db, &[url.to_owned()]).await?;
+     single = load_bsky_quotes(db, &[url.to_owned()], guest).await?;
      &single
  };
  let Some((text,handle,embed_raw))=quotes.get(url)else{return Ok(None)};
+ if embed_raw==GUEST_HIDDEN_QUOTE{return Ok(Some(stub_quote_facts("",url,Vec::new(),"")))}
  let embed:Value=serde_json::from_str(embed_raw).unwrap_or(Value::Null);
  let media=if embed.is_null(){Vec::new()}else{bsky_embed_media(&embed)};
  if crate::library::card::php_trim(text).is_empty()&&handle.is_empty()&&media.is_empty(){return Ok(None)}
@@ -615,10 +624,10 @@ fn embedded_stub_facts(intent:&RawQuoteIntent)->crate::profile_raw::RawQuoteFact
  let acct=doc.get("attributedTo").and_then(Value::as_str).unwrap_or("");
  stub_quote_facts(&text,&intent.url,embedded_quote_media(doc),acct)
 }
-async fn external_quote_facts(db:&Client,intent:&RawQuoteIntent,preloaded:Option<&std::collections::HashMap<String,(String,String,String)>>)->Result<crate::profile_raw::RawQuoteFacts>{
+async fn external_quote_facts(db:&Client,intent:&RawQuoteIntent,preloaded:Option<&std::collections::HashMap<String,(String,String,String)>>,guest:bool)->Result<crate::profile_raw::RawQuoteFacts>{
  if intent.tombstone{return Ok(stub_quote_facts("Quoted post unavailable",&intent.url,Vec::new(),""))}
  if crate::profile_materialize::quote_target_is_bluesky(&intent.url)||intent.url.starts_with("at://"){
-  if let Some(cached)=cached_bsky_quote_facts(db,&intent.url,preloaded).await?{return Ok(cached)}
+  if let Some(cached)=cached_bsky_quote_facts(db,&intent.url,preloaded,guest).await?{return Ok(cached)}
  }
  Ok(embedded_stub_facts(intent))
 }
@@ -646,14 +655,14 @@ async fn prepare_raw_quote(db:&Client,viewer:&crate::profile_materialize::Profil
  if roots.len()!=1{bail!("PHP fallback: raw quote parent changed before child assembly")}
  let target=intent.url.as_str();
  if intent.tombstone||crate::profile_materialize::local_key(target).is_none()||crate::profile_materialize::quote_target_is_bluesky(target){
-  let quote=crate::profile_bridge::timed(crate::profile_bridge::Stage::QuoteExternal,external_quote_facts(db,intent,bsky)).await?;
+  let quote=crate::profile_bridge::timed(crate::profile_bridge::Stage::QuoteExternal,external_quote_facts(db,intent,bsky,owner==0)).await?;
   let html=mentioner.render(db,owner,&quote,facts).await?;
   return Ok((html,crate::profile_materialize::ProjectedQuoteTarget::absent(intent.url.clone()),Vec::new()));
  }
  let mut product=crate::profile_bridge::timed(crate::profile_bridge::Stage::QuoteMaterialize,crate::profile_materialize::materialize_quote_target(db,viewer,target)).await?;let mut mapping_changes=Vec::new();
  let Some(child)=product.status().cloned()else{
   crate::profile_bridge::timed(crate::profile_bridge::Stage::QuoteCurrent,product.require_current(db)).await?;
-  let quote=crate::profile_bridge::timed(crate::profile_bridge::Stage::QuoteExternal,external_quote_facts(db,intent,bsky)).await?;
+  let quote=crate::profile_bridge::timed(crate::profile_bridge::Stage::QuoteExternal,external_quote_facts(db,intent,bsky,owner==0)).await?;
   let html=mentioner.render(db,owner,&quote,facts).await?;
   return Ok((html,product,Vec::new()));
  };
