@@ -6963,6 +6963,25 @@ function ap_fetch_actor_doc(string $actorId): ?array
     return null;
 }
 
+// Claude: only reshape our standard one-recipient Follow on its way to
+// Threads. Preserve its exact activity ID for retries, Accept and Undo.
+function ap_threads_follow_body(string $host, array $activity): ?array
+{
+    if (($activity['type'] ?? null) !== 'Follow' || !ap_as2_is_threads_host($host)
+        || count($activity) !== 6 || !array_key_exists('@context', $activity)
+        || !is_string($activity['id'] ?? null) || !is_string($activity['actor'] ?? null)
+        || !is_string($activity['object'] ?? null) || ($activity['to'] ?? null) !== [$activity['object']]
+        || parse_url($activity['object'], PHP_URL_SCHEME) !== 'https'
+        || !ap_as2_is_threads_host((string)parse_url($activity['object'], PHP_URL_HOST))) {
+        return null;
+    }
+    return [
+        '@context' => 'https://www.w3.org/ns/activitystreams',
+        'id' => $activity['id'], 'type' => 'Follow',
+        'actor' => $activity['actor'], 'object' => $activity['object'],
+    ];
+}
+
 function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId, string $privPath, float $timeoutSec = 10.0): bool
 {
     $GLOBALS['ap_delivery_last_error'] = '';
@@ -6986,7 +7005,10 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
         $path .= '?' . $parts['query'];
     }
 
-    if (function_exists('ap_as2_pleroma_document')) {
+    $threadsFollow = ap_threads_follow_body($host, $activity);
+    if ($threadsFollow !== null) {
+        $activity = $threadsFollow;
+    } elseif (function_exists('ap_as2_pleroma_document')) {
         // Keep at:// on alsoKnownAs for Wafrn and Bridgy. Pleroma GETs strip it,
         // and so do deliveries to Threads (see ap_as2_delivery_strips_actor_aliases).
         $activity = ap_as2_pleroma_document($activity, ap_as2_delivery_strips_actor_aliases($host));
@@ -7015,10 +7037,15 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
     $digest = 'SHA-256=' . base64_encode(hash('sha256', $body, true));
     $contentType = 'application/activity+json';
     $contentLength = (string) strlen($body);
-    // Mastodon draft-cavage POST signing: (request-target) host date digest.
-    // Do NOT sign content-length/content-type — Threads returned 500s with our
-    // prior content-length signature set, and Akkoma is happier without CT.
-    $signing = "(request-target): post {$path}\nhost: {$host}\ndate: {$date}\ndigest: {$digest}";
+    // Match Mastodon's draft-cavage covered headers for Threads Follows.
+    // Content-Length stays unsigned. Preserve every other delivery profile.
+    if ($threadsFollow !== null) {
+        $covered = 'host date content-type digest (request-target)';
+        $signing = "host: {$host}\ndate: {$date}\ncontent-type: {$contentType}\ndigest: {$digest}\n(request-target): post {$path}";
+    } else {
+        $covered = '(request-target) host date digest';
+        $signing = "(request-target): post {$path}\nhost: {$host}\ndate: {$date}\ndigest: {$digest}";
+    }
     $sigRaw = '';
     if (!openssl_sign($signing, $sigRaw, $priv, OPENSSL_ALGO_SHA256)) {
         $GLOBALS['ap_delivery_last_error'] = 'Activity signature generation failed';
@@ -7026,8 +7053,9 @@ function ap_deliver_signed_json(string $inboxUrl, array $activity, string $keyId
         return false;
     }
     $sigHeader = sprintf(
-        'keyId="%s",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="%s"',
+        'keyId="%s",algorithm="rsa-sha256",headers="%s",signature="%s"',
         $keyId,
+        $covered,
         base64_encode($sigRaw)
     );
 

@@ -2,8 +2,8 @@
 //!
 //! Draft-cavage rsa-sha256 like `ap_signed_get_ex` (GET: `(request-target)
 //! host date`) and `ap_deliver_signed_json` (POST: `(request-target) host date
-//! digest`; content-type and content-length stay unsigned for Threads and
-//! Akkoma). RSA PKCS#1 v1.5 is deterministic, so the same key, keyId and
+//! digest` by default, with a Mastodon-style exception for Threads Follows).
+//! RSA PKCS#1 v1.5 is deterministic, so the same key, keyId and
 //! signing string give PHP's exact Signature header.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -52,10 +52,59 @@ impl Signer {
     }
 
     /// Signature header for a POST, as `ap_deliver_signed_json`.
-    pub(crate) fn post_signature(&self, host: &str, path: &str, date: &str, digest: &str) -> Result<String> {
-        let signature = self.sign(&post_signing_string(host, path, date, digest))?;
-        Ok(format!(r#"keyId="{}",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="{signature}""#, self.key_id))
+    pub(crate) fn post_signature(&self, host: &str, path: &str, date: &str, digest: &str, threads_follow: bool) -> Result<String> {
+        let (headers, base) = if threads_follow {
+            ("host date content-type digest (request-target)",
+             format!("host: {host}\ndate: {date}\ncontent-type: application/activity+json\ndigest: {digest}\n(request-target): post {path}"))
+        } else {
+            ("(request-target) host date digest", post_signing_string(host, path, date, digest))
+        };
+        let signature = self.sign(&base)?;
+        Ok(format!(r#"keyId="{}",algorithm="rsa-sha256",headers="{headers}",signature="{signature}""#, self.key_id))
     }
+}
+
+// Match the PHP adapter at the transport boundary. Never rewrite an embedded
+// Follow (Undo/Accept), widen an audience, or regenerate the queue ID.
+#[derive(serde::Serialize)]
+struct ThreadsFollow<'a> {
+    #[serde(rename = "@context")]
+    context: &'static str,
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    actor: &'a str,
+    object: &'a str,
+}
+
+fn threads_follow(activity: &Value) -> Option<ThreadsFollow<'_>> {
+    let to = activity["to"].as_array()?;
+    if activity["type"] != "Follow" || activity.as_object()?.len() != 6
+        || activity.get("@context").is_none() || to.len() != 1 || to[0] != activity["object"] {
+        return None;
+    }
+    let object = activity["object"].as_str()?;
+    let url = reqwest::Url::parse(object).ok()?;
+    if url.scheme() != "https" || !crate::ap_public_doc::is_threads_host(url.host_str()?) {
+        return None;
+    }
+    Some(ThreadsFollow {
+        context: "https://www.w3.org/ns/activitystreams", id: activity["id"].as_str()?,
+        kind: "Follow", actor: activity["actor"].as_str()?, object,
+    })
+}
+
+pub(crate) fn post_body(host: &str, activity: &Value) -> Result<(Vec<u8>, bool)> {
+    if crate::ap_public_doc::is_threads_host(host) {
+        if let Some(follow) = threads_follow(activity) {
+            return Ok((serde_json::to_vec(&follow)?, true));
+        }
+    }
+    let doc = crate::ap_public_doc::pleroma_document_with(
+        activity,
+        crate::ap_public_doc::delivery_strips_actor_aliases(host),
+    );
+    Ok((serde_json::to_vec(&doc)?, false))
 }
 
 pub(crate) fn get_signing_string(host: &str, path: &str, date: &str) -> String {
@@ -124,8 +173,16 @@ pub(crate) fn replay(input: &Value) -> Result<Value> {
     let (host, target) = host_and_target(url).context("url is not https")?;
     Ok(match input["method"].as_str() {
         Some("post") => {
-            let digest = body_digest(input["body"].as_str().unwrap_or_default().as_bytes());
-            json!({"signature": signer.post_signature(&host, &target, date, &digest)?, "digest": digest})
+            let (body, threads) = match input.get("activity") {
+                Some(activity) => post_body(&host, activity)?,
+                None => (input["body"].as_str().unwrap_or_default().as_bytes().to_vec(), false),
+            };
+            let digest = body_digest(&body);
+            let mut out = json!({"signature": signer.post_signature(&host, &target, date, &digest, threads)?, "digest": digest});
+            if input.get("activity").is_some() {
+                out["body"] = Value::String(String::from_utf8(body)?);
+            }
+            out
         }
         _ => json!({"signature": signer.get_signature(&host, &target, date)?}),
     })
@@ -134,6 +191,25 @@ pub(crate) fn replay(input: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_direct_threads_follows_use_the_compact_body() {
+        let target = "https://threads.net/ap/users/42/";
+        let mut follow = json!({
+            "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+            "id": "https://local.test/follows/1", "type": "Follow",
+            "actor": "https://local.test/users/a", "object": target, "to": [target]
+        });
+        assert!(post_body("threads.net", &follow).unwrap().1);
+        assert!(!post_body("evilthreads.net", &follow).unwrap().1);
+        let undo = json!({"type": "Undo", "object": follow});
+        assert!(!post_body("threads.net", &undo).unwrap().1);
+        follow["to"] = json!([target, "https://other.test/a"]);
+        assert!(!post_body("threads.net", &follow).unwrap().1);
+        follow["object"] = json!("https://other.test/a");
+        follow["to"] = json!([follow["object"]]);
+        assert!(!post_body("threads.net", &follow).unwrap().1);
+    }
 
     #[test]
     fn signing_strings_match_php() {

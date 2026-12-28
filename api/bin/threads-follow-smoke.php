@@ -6,7 +6,7 @@ putenv('VAAK_REDIS_ENABLED=0');
 require __DIR__.'/migration-reference-functions.php';
 reference_load(dirname(__DIR__).'/ap-public-doc.php', ['ap_as2_is_threads_host']);
 reference_load(dirname(__DIR__).'/ap-inbox.php', [
-    'ap_resolve_actor_ref', 'ap_follow_remote_actor', 'ap_as_id',
+    'ap_resolve_actor_ref', 'ap_follow_remote_actor', 'ap_as_id', 'ap_threads_follow_body',
     'ap_resolve_personal_inbox_from_actor_doc', 'ap_resolve_inbox_from_actor_doc',
 ]);
 $checks = 0;
@@ -65,6 +65,9 @@ $res = ap_follow_remote_actor('@a_b@threads.com',false);
 verify_threads(!$res['ok'] && !$saved && count($sent)===2, 'failed deliveries do not create follows');
 verify_threads(str_contains($res['error'],'HTTP 500') && !str_contains($res['error'],'private'), 'safe failure');
 verify_threads($sent[0][1] === $sent[1][1] && $sent[0][1]['object']==='https://threads.net/ap/users/42/', 'same follow and canonical id');
+$compact = ap_threads_follow_body('threads.net', $sent[0][1]);
+verify_threads($compact === ['@context'=>'https://www.w3.org/ns/activitystreams', 'id'=>$sent[0][1]['id'],
+    'type'=>'Follow', 'actor'=>ap_local_actor_id(), 'object'=>$sent[0][1]['object']], 'actual Follow fits Threads wire profile');
 $accept = true;
 $res = ap_follow_remote_actor('https://www.threads.com/@a_b',false);
 verify_threads($res['ok'] && count($sent)===3 && count($saved)===1 && $saved[0][2]==='pending', 'delivery only establishes pending');

@@ -71,6 +71,7 @@ cleanup() {
 trap cleanup EXIT
 
 VAAK_WORKER_BIN="$worker_bin" "$runner" api/bin/wafrn-catalog-smoke.php
+VAAK_WORKER_BIN="$worker_bin" "$runner" api/bin/threads-wire-smoke.php
 
 export AP_DB_DSN="pgsql:host=${PGHOST};port=${PGPORT};dbname=${db};user=${PGUSER}"
 export VAAK_REDIS_DSN="$redis_dsn"
