@@ -92,6 +92,24 @@ function ap_public_doc_is_shared_visibility(string $visibility): bool
     return $visibility === '' || $visibility === 'public' || $visibility === 'unlisted';
 }
 
+// Claude: Meta's signed actor GET asks only for profiled JSON-LD. Mastodon
+// returns Activity JSON for that exact range. Do not override a mixed Accept
+// (especially explicit q=0), ordinary JSON-LD, or any non-actor response.
+// Header selection stays at the HTTP boundary, after the PHP/Rust body cache.
+function ap_public_doc_threads_actor_headers(string $id, string $accept, string $etag): array
+{
+    if (!ap_public_doc_threads_actor_request($id)
+        || !preg_match('~^application/ld\+json\s*;\s*profile\s*=\s*"https://www\.w3\.org/ns/activitystreams"$~iD', trim($accept))) {
+        return [];
+    }
+    return [
+        'Content-Type: application/activity+json; charset=utf-8',
+        'Cache-Control: private, no-store',
+        'Vary: Accept, User-Agent, Signature',
+        'ETag: W/' . $etag,
+    ];
+}
+
 function ap_public_doc_content_type(string $accept): string
 {
     if (str_contains(strtolower($accept), 'application/activity+json')) {
@@ -265,7 +283,7 @@ function ap_public_doc_respond_if_cached(string $cacheId, string $accept): bool
     if ($hit === null) {
         return false;
     }
-    ap_public_doc_write($hit['body'], $accept, $hit['etag'], $hit['last_modified'], true, ap_public_doc_is_pleroma_fetcher());
+    ap_public_doc_write($hit['body'], $accept, $hit['etag'], $hit['last_modified'], true, ap_public_doc_is_pleroma_fetcher(), $cacheId);
     return true;
 }
 
@@ -415,10 +433,10 @@ function ap_public_doc_emit(array $doc, string $accept, string $cacheId, bool $s
     if ($shared && $cacheId !== '') {
         ap_public_doc_cache_put($cacheId, $body, $etag, $lastModified);
     }
-    ap_public_doc_write($body, $accept, $etag, $lastModified, $shared, $pleroma);
+    ap_public_doc_write($body, $accept, $etag, $lastModified, $shared, $pleroma, $cacheId);
 }
 
-function ap_public_doc_write(string $body, string $accept, string $etag, string $lastModified, bool $shared, bool $pleromaVariant = false): void
+function ap_public_doc_write(string $body, string $accept, string $etag, string $lastModified, bool $shared, bool $pleromaVariant, string $cacheId): void
 {
     $status = $shared
         ? ap_public_doc_conditional_status(
@@ -431,21 +449,30 @@ function ap_public_doc_write(string $body, string $accept, string $etag, string 
     if ($status === 304) {
         http_response_code(304);
     }
-    header('Content-Type: ' . ap_public_doc_content_type($accept));
-    // Even the public copy must vary. Otherwise a cache primed by a regular
-    // client can serve at:// aliases to Threads before PHP sees the request.
-    header('Vary: Accept, User-Agent');
-    if ($shared && $pleromaVariant) {
-        // Private so a shared cache cannot store this copy and hand it to Wafrn.
-        header('Cache-Control: private, max-age=' . AP_PUBLIC_DOC_MAX_AGE);
-    } elseif ($shared) {
-        header('Cache-Control: public, max-age=' . AP_PUBLIC_DOC_MAX_AGE);
-        header('ETag: ' . $etag);
-        if ($lastModified !== '') {
-            header('Last-Modified: ' . $lastModified);
+    $threadsHeaders = $shared && $pleromaVariant
+        ? ap_public_doc_threads_actor_headers($cacheId, $accept, $etag)
+        : [];
+    if ($threadsHeaders) {
+        foreach ($threadsHeaders as $line) {
+            header($line);
         }
     } else {
-        header('Cache-Control: no-cache, max-age=0, must-revalidate');
+        header('Content-Type: ' . ap_public_doc_content_type($accept));
+        // Even the public copy must vary. Otherwise a cache primed by a regular
+        // client can serve at:// aliases to Threads before PHP sees the request.
+        header('Vary: Accept, User-Agent');
+        if ($shared && $pleromaVariant) {
+            // Private so a shared cache cannot store this copy and hand it to Wafrn.
+            header('Cache-Control: private, max-age=' . AP_PUBLIC_DOC_MAX_AGE);
+        } elseif ($shared) {
+            header('Cache-Control: public, max-age=' . AP_PUBLIC_DOC_MAX_AGE);
+            header('ETag: ' . $etag);
+            if ($lastModified !== '') {
+                header('Last-Modified: ' . $lastModified);
+            }
+        } else {
+            header('Cache-Control: no-cache, max-age=0, must-revalidate');
+        }
     }
     $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
     if ($status === 304 || $method === 'HEAD') {
