@@ -4,14 +4,14 @@ const vm = require('node:vm');
 const js = require('fs').readFileSync(__dirname+'/../assets/app/vaak-07.js','utf8');
 const src = js.slice(js.indexOf('  function watchInlineQuotes()'),js.indexOf('  const BOOST_HYDRATE_SELECTOR'));
 let now = 0, observe, resume, tick, response = [], requests = 0, replacements = 0;
-const boot = {quoteViewer:7};
+const boot = {s07:[false,"",7]};
 const document = {
   hidden:false,
   addEventListener(name,cb){resume=cb;},
   createElement(){return {content:{firstElementChild:{classList:{contains:n=>n==='quote-block'}}}};}
 };
 const ctx = {
-  document, window:{VAAK_BOOT:boot,IntersectionObserver:true,AbortController,location:{search:'?view=local'}},
+  VAAK_BOOT:boot, document, window:{VAAK_BOOT:boot,IntersectionObserver:true,AbortController,location:{search:'?view=local'}},
   Date:{now:()=>now}, URLSearchParams, AbortController, clearTimeout(){},
   setTimeout(cb,ms){if (cb.name==='check') tick=async()=>{now+=ms; await cb();};},
   IntersectionObserver:class {
@@ -65,7 +65,7 @@ function show(links) {
   assert.ok(links[2].isConnected);
   show([link(3)]);
   response=['<div class="quote-block"></div>'];
-  boot.quoteViewer=8;
+  boot.s07[2]=8;
   await tick();
   assert.equal(replacements,2);
   console.log('Inline quotes browser queue PASS');

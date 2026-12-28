@@ -40407,7 +40407,7 @@ if (!empty($GLOBALS['vaak_profile_shell'])) {
 <script src="<?= h(admin_static_asset_url('app/vaak-05.js')) ?>"></script>
 <script src="<?= h(admin_static_asset_url('app/vaak-06.js')) ?>"></script>
 
-<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.quoteViewer=<?= ap_feature_enabled('inline_quotes') ? (int)$vaakOwnerId : 0 ?>;VAAK_BOOT.s07=[<?= json_encode(getenv('VAAK_TIMELINE_SSE') === '1') ?>,<?= json_encode(admin_avatar_cache_prefix()) ?>];</script>
+<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s07=[<?= json_encode(getenv('VAAK_TIMELINE_SSE') === '1') ?>,<?= json_encode(admin_avatar_cache_prefix()) ?>,<?= ap_feature_enabled('inline_quotes') ? (int)$vaakOwnerId : 0 ?>];</script>
 <script src="<?= h(admin_static_asset_url('app/vaak-07.js')) ?>"></script>
 
 <script src="<?= h(admin_static_asset_url('app/vaak-08.js')) ?>"></script>

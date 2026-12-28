@@ -129,7 +129,7 @@
   // Claude: only ask about visible, unresolved quotes. The background warmer
   // owns network I/O. Never replace the parent post or its interaction state.
   function watchInlineQuotes() {
-    const viewer = window.VAAK_BOOT?.quoteViewer;
+    const viewer = VAAK_BOOT.s07[2];
     if (!viewer || !window.IntersectionObserver || !window.AbortController) return () => {};
     const visible = new Set();
     const state = new WeakMap();
@@ -184,7 +184,7 @@
           const html = cards[urls.indexOf(a.dataset.quoteWait)];
           const block = a.closest('.quote-block');
           if (!block || !a.isConnected || !html || typeof html !== 'string' ||
-              window.VAAK_BOOT.quoteViewer !== viewer || block.contains(document.activeElement)) continue;
+              VAAK_BOOT.s07[2] !== viewer || block.contains(document.activeElement)) continue;
           const wrap = document.createElement('template');
           wrap.innerHTML = html.trim();
           const card = wrap.content.firstElementChild;
