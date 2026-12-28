@@ -175,6 +175,42 @@ function ap_publish_html_to_plain(string $html): string
 }
 
 /**
+ * Blog shares deliver to fediverse followers inline in ap_site_publish_note,
+ * so they never passed through the publish delivery queue, which is where the
+ * Bluesky mirror runs. Queue the note with the fediverse leg marked done: the
+ * worker then runs only the Bluesky mirror, with its usual retries and stall
+ * alerts. The mirror reads masto_statuses.spoiler_text, which is empty for
+ * these teasers, so the Bluesky copy has no "CW: <title>" prefix even though
+ * the ActivityPub Note keeps the title as its summary.
+ */
+function ap_site_publish_queue_bsky_mirror(string $noteId, int $localId): void
+{
+    try {
+        $owner = function_exists('ap_db_owner_user_id_for_actor')
+            ? ap_db_owner_user_id_for_actor(AP_PUBLISH_ACTOR) : 0;
+        if ($owner < 1) {
+            return;
+        }
+        require_once __DIR__ . '/ap-publish-delivery.php';
+        $queued = ap_publish_delivery_enqueue($owner, $noteId, [
+            'visibility' => 'public',
+            'local_id' => $localId,
+            'fedi_done' => true,
+        ]);
+        if ($queued) {
+            ap_publish_delivery_wake_async();
+            if (function_exists('ap_log')) {
+                ap_log("site_syndicate bsky_mirror queued note=$noteId local_id=$localId");
+            }
+        }
+    } catch (Throwable $e) {
+        // The post is already saved and federated; a missed mirror must not
+        // turn the site publish into a failure the CMS would retry.
+        error_log('[ap-site-publish] Bluesky mirror not queued: ' . $e->getMessage());
+    }
+}
+
+/**
  * @param list<string> $tags
  * @return array{ok:bool,error?:string,note_id?:string,create_id?:string,delivered?:int,duplicate?:bool}
  */
@@ -383,7 +419,7 @@ function ap_site_publish_note(
     if ($plain === '') {
         $plain = $title !== '' ? $title : '(shared post)';
     }
-    ap_masto_status_register($noteId, $createId, $published, $plain);
+    $localId = ap_masto_status_register($noteId, $createId, $published, $plain);
 
     // Followers only, like ap_deliver_public_activity: Mastodon rejects a
     // Create from an author nobody on that server follows.
@@ -408,6 +444,10 @@ function ap_site_publish_note(
         'INSERT INTO site_syndications (url, note_id, create_id, kind, title, published_at) VALUES (?, ?, ?, ?, ?, ?)'
     );
     $ins->execute([$url, $noteId, $createId, $kind, $title, $published]);
+
+    if ($outboxKind === 'blog') {
+        ap_site_publish_queue_bsky_mirror($noteId, $localId);
+    }
 
     ap_metrics_record('Create', AP_PUBLISH_ACTOR, $noteId, null, strlen($contentHtml), 'site_syndicate_' . $kind, $title);
     if (function_exists('ap_log')) {
