@@ -12,6 +12,13 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.181.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.181.0) - 2026-12-28
+
+### ✨ Features
+* Improve Threads discovery and follow recovery, add Phyrian retry backoff by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/656
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.180.0...v0.181.0
+
 ## [0.180.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.180.0) - 2026-12-28
 
 ### ✨ Features
