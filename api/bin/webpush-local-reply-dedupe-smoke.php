@@ -22,6 +22,15 @@ $check = static function (bool $ok, string $why) use (&$n): void {
     $n++;
 };
 
+// Ice Cubes glues "🔊 quoted" straight onto quote bodies; give it a separator.
+$ice = ['endpoint' => 'https://icecubesrelay.fly.dev/push/abc/def'];
+$web = ['endpoint' => 'https://web.push.apple.com/QXYZ'];
+$check(ap_webpush_body_for_subscription($ice, 'quote', 'post text') === ': post text', 'Ice Cubes quote body gets a separator');
+$check(ap_webpush_body_for_subscription($web, 'quote', 'post text') === 'post text', 'other clients keep the quote body as is');
+$check(ap_webpush_body_for_subscription($ice, 'mention', 'post text') === 'post text', 'Ice Cubes mention body unchanged');
+$check(ap_webpush_body_for_subscription($ice, 'reblog', 'post text') === 'post text', 'Ice Cubes boost body unchanged');
+$check(ap_webpush_body_for_subscription($ice, 'quote', '') === '', 'empty quote body stays empty');
+
 // Push body text.
 $check(ap_webpush_plain_body('<p>Haha, Cmdr, you&#039;re a master</p>') === "Haha, Cmdr, you're a master", 'numeric entity decoded');
 $check(ap_webpush_plain_body('Tom &amp; Jerry &quot;hi&quot;') === 'Tom & Jerry "hi"', 'named entities decoded');
