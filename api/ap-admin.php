@@ -17414,7 +17414,7 @@ function admin_quote_guest_logged_out_blocked(array $st, array $opts = []): bool
 
 function admin_feed_quote_embed_html(array $st, string $returnView, array $opts): string
 {
-    if (admin_quote_guest_logged_out_blocked($st, $opts)) {
+    if (function_exists('admin_quote_guest_logged_out_blocked') && admin_quote_guest_logged_out_blocked($st, $opts)) {
         $link = trim((string) ($opts['url'] ?? ($st['url'] ?? '')));
         return '<div class="quote-block quote-block--unresolved" style="margin-top:.55rem"><div class="meta" style="margin-top:.35rem">'
             . (str_starts_with($link, 'https://')
