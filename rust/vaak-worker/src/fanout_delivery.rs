@@ -733,11 +733,7 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
         return fail("Inbox host is unavailable or not public", "host_unavailable");
     };
     let v4: Vec<SocketAddr> = addrs.iter().filter(|ip| matches!(ip, IpAddr::V4(_))).map(|ip| SocketAddr::new(*ip, 443)).collect();
-    let doc = crate::ap_public_doc::pleroma_document_with(
-        activity,
-        crate::ap_public_doc::delivery_strips_actor_aliases(&host),
-    );
-    let Ok(body) = serde_json::to_vec(&doc) else {
+    let Ok((body, threads_follow)) = crate::ap_sign::post_body(&host, activity) else {
         return fail("Activity JSON encoding failed", "encode_failed");
     };
     let signer = match state.signer(priv_path, key_id) {
@@ -746,7 +742,7 @@ async fn deliver(state: &State, inbox: &str, activity: &Value, key_id: &str, pri
     };
     let date = http_date(now_unix());
     let digest = body_digest(&body);
-    let Ok(signature) = signer.post_signature(&host, &target, &date, &digest) else {
+    let Ok(signature) = signer.post_signature(&host, &target, &date, &digest, threads_follow) else {
         return fail("Activity signature generation failed", "sign_failed");
     };
     if v4.is_empty() {

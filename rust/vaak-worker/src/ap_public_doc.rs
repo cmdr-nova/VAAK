@@ -23,6 +23,10 @@ pub(crate) fn pleroma_document(value: &Value) -> Value {
 /// `ap_as2_delivery_strips_actor_aliases`: only Threads gets http(s)-only
 /// actor aliases on delivery. Wafrn and Bridgy read the at:// alias.
 pub(crate) fn delivery_strips_actor_aliases(host: &str) -> bool {
+    is_threads_host(host)
+}
+
+pub(crate) fn is_threads_host(host: &str) -> bool {
     matches!(
         host.trim().to_ascii_lowercase().as_str(),
         "threads.net" | "www.threads.net" | "threads.com" | "www.threads.com"
