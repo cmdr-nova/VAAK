@@ -33,7 +33,7 @@ const MAX_PER_HOST: i64 = 240;
 const NEG_TTL: i64 = 900;
 /// AP_INBOX_RUST_KEY_MIRROR_TTL.
 const MIRROR_TTL: i64 = 86_400;
-const MAX_BYTES: usize = 262_144;
+pub(crate) const MAX_BYTES: usize = 262_144;
 const THREADS_HOSTS: [&str; 4] = ["threads.net", "www.threads.net", "threads.com", "www.threads.com"];
 
 pub fn enabled() -> bool {
@@ -200,13 +200,13 @@ async fn budget_take(redis: &mut redis::aio::ConnectionManager, key_id: &str) ->
     Ok(true)
 }
 
-struct Fetched {
-    status: u16,
-    body: Option<Vec<u8>>,
+pub(crate) struct Fetched {
+    pub(crate) status: u16,
+    pub(crate) body: Option<Vec<u8>>,
 }
 
 /// `ap_signed_get_ex` with `ap_http_curl_get_ex`'s limits.
-async fn signed_get(signer: &Signer, url: &str, addrs: &[IpAddr]) -> Result<Fetched> {
+pub(crate) async fn signed_get(signer: &Signer, url: &str, addrs: &[IpAddr]) -> Result<Fetched> {
     let (host, target) = host_and_target(url).ok_or_else(|| anyhow::anyhow!("not https"))?;
     let date = http_date(chrono::Utc::now().timestamp());
     let signature = signer.get_signature(&host, &target, &date)?;
@@ -256,7 +256,7 @@ pub(crate) fn actor_key_paths(actor_key: &str, dir: &str) -> Option<(String, Str
 
 /// The fetch signer: the personal inbox's account when given, else the
 /// instance owner.
-fn signer(as_actor: Option<&str>) -> Option<Signer> {
+pub(crate) fn signer(as_actor: Option<&str>) -> Option<Signer> {
     if let Some(key) = as_actor {
         let dir = std::env::var("VAAK_AP_KEY_DIR").unwrap_or_else(|_| "/etc/mkultra/ap-inbox".to_string());
         let (path, key_id) = actor_key_paths(key, &dir)?;

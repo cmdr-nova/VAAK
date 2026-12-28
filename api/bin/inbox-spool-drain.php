@@ -224,6 +224,10 @@ function inbox_drain_follow_shadow_note(PDO $db, int $id, string $rust, string $
  */
 function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, string $state, string $php, string $body, string $keyId = ''): void
 {
+    if (str_starts_with($rustStored, 'origin ')) {
+        inbox_drain_create_origin_note($db, $id, substr($rustStored, 7), $state, $php, $body);
+        return;
+    }
     $parts = explode(' ', $rustStored, 2);
     $rust = $parts[0];
     $fields = isset($parts[1]) ? json_decode($parts[1], true) : null;
@@ -304,6 +308,105 @@ function inbox_drain_create_shadow_note(PDO $db, int $id, string $rustStored, st
             if ($gate === 'ok') {
                 // What PHP did with the deliveries the switch would take.
                 $redis->hIncrBy($key, 'gate_ok:' . ($field === 'agree' && $fieldsField !== null ? $fieldsField : $field), 1);
+            }
+        }
+        $redis->expire($key, 14 * 86400);
+    } catch (Throwable $e) {
+        // Shadow stats only.
+    }
+}
+
+/**
+ * Cutover F8 relay shadow (VAAK_INBOX_ROUTE_RELAY_SHADOW, see
+ * rust/vaak-worker/src/inbox_route_relay.rs): Rust refetched a relay-forwarded
+ * Create from its origin before spooling it, as
+ * ap_inbox_refetch_forwarded_create does here, and predicted the result for
+ * that copy: forward_dropped, or log / local_observe /
+ * private_firehose_skipped (a log with row fields carries the switch gate
+ * verdict). The origin copy is what PHP routed too, so the row fields are
+ * compared without the relayed-body allowances. unknown_* (a slow origin) and
+ * unpredicted carry no prediction. A post PHP could not fetch while its host
+ * circuit was open, and drops for other reasons (a blocked actor, a relay no
+ * longer accepted), count as skipped. Stats: origin_agree / origin_disagree /
+ * origin_skipped (each also per result), origin_fields_*, origin_gate:*.
+ */
+function inbox_drain_create_origin_note(PDO $db, int $id, string $rustStored, string $state, string $php, string $body): void
+{
+    $parts = explode(' ', $rustStored, 2);
+    $rust = preg_replace('/[^a-z_]/', '', $parts[0]) ?: 'bad';
+    $fields = isset($parts[1]) ? json_decode($parts[1], true) : null;
+    $gate = is_array($fields) && is_string($fields['e'] ?? null)
+        ? (preg_replace('/[^a-z_]/', '', $fields['e']) ?: 'bad') : null;
+    $field = 'skipped';
+    $fieldsField = null;
+    $diff = [];
+    $why = '';
+    $doc = json_decode($body, true);
+    $objectId = is_array($doc) ? ap_as_id($doc['object'] ?? null) : null;
+    try {
+        if ($rust === 'forward_dropped') {
+            if ($state === 'dropped' && $php === 'forward_dropped') {
+                $field = 'agree';
+            } elseif ($state === 'done') {
+                $field = 'disagree';
+                $why = 'php_routed';
+            }
+        } elseif (in_array($rust, ['log', 'local_observe', 'private_firehose_skipped'], true)) {
+            if ($state === 'done' && $php !== $rust) {
+                $field = 'disagree';
+                $why = 'result';
+            } elseif ($state === 'done') {
+                $st = $rust === 'private_firehose_skipped'
+                    ? $db->prepare("SELECT 1 FROM events WHERE type = 'Create' AND object_id = ? AND action_taken = 'private_firehose_skipped' LIMIT 1")
+                    : $db->prepare("SELECT 1 FROM events WHERE type = 'Create' AND object_id = ? LIMIT 1");
+                $st->execute([(string) $objectId]);
+                if (!is_string($objectId) || $objectId === '' || $st->fetchColumn() === false) {
+                    $field = 'disagree';
+                    $why = 'event_missing';
+                } else {
+                    $field = 'agree';
+                    if (is_array($fields)) {
+                        [$fieldsField, $diff] = inbox_drain_create_fields_compare($db, $objectId, $fields);
+                    }
+                }
+            } elseif ($state === 'dropped' && $php === 'forward_dropped') {
+                // Rust got a copy and PHP did not. An open circuit on the
+                // host refuses PHP's fetch without trying; anything else is a
+                // real difference in the fetch.
+                $host = strtolower((string) parse_url((string) $objectId, PHP_URL_HOST));
+                if ($host === '' || ap_remote_fetch_circuit_open($host) <= time()) {
+                    $field = 'disagree';
+                    $why = 'php_fetch';
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        $field = 'skipped';
+    }
+    if ($field === 'disagree') {
+        ap_log(sprintf('route_shadow_origin_disagree id=%d rust=%s php=%s why=%s', $id, $rust, $php, $why));
+    }
+    if ($fieldsField === 'fields_disagree') {
+        ap_log(sprintf('route_shadow_origin_fields_disagree id=%d rust=%s fields=%s%s', $id, $rust, implode(',', $diff), $gate === 'ok' ? ' gate=ok' : ''));
+    }
+    $redis = function_exists('ap_redis_client') ? ap_redis_client() : null;
+    if (!$redis) {
+        return;
+    }
+    try {
+        $key = 'vaak:inbox_route_shadow:stats:v1';
+        $redis->hIncrBy($key, 'origin_' . $field, 1);
+        $redis->hIncrBy($key, 'origin_' . $field . ':create_' . $rust, 1);
+        if ($fieldsField !== null) {
+            $redis->hIncrBy($key, 'origin_' . $fieldsField . ':create_' . $rust, 1);
+            foreach ($diff as $name) {
+                $redis->hIncrBy($key, 'origin_fields_diff:create_' . $name, 1);
+            }
+        }
+        if ($gate !== null) {
+            $redis->hIncrBy($key, 'origin_gate:create_' . $gate, 1);
+            if ($gate === 'ok') {
+                $redis->hIncrBy($key, 'origin_gate_ok:' . ($field === 'agree' && $fieldsField !== null ? $fieldsField : $field), 1);
             }
         }
         $redis->expire($key, 14 * 86400);
