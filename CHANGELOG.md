@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.182.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.182.0) - 2026-12-28
+
+### ✨ Features
+* Shadow the origin refetch of relay-forwarded Creates in Rust by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/661
+### ⚡ Performance
+* Mastodon API search: mark stages for the slow log by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/660
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.181.3...v0.182.0
+
 ## [0.181.3](https://github.com/cmdr-nova/VAAK/releases/tag/v0.181.3) - 2026-12-28
 
 ### ✨ Features
