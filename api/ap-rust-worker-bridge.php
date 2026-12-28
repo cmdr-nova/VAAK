@@ -11,10 +11,12 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
 {
     $flag = match ($command) {
         'follow-fallback-plan' => 'VAAK_RUST_FOLLOW_FALLBACK',
-        'listenbrainz-poll' => 'VAAK_RUST_LISTENBRAINZ',
+        'listenbrainz-poll', 'listenbrainz-due' => 'VAAK_RUST_LISTENBRAINZ',
+        'blocklist-plan' => 'VAAK_RUST_BLOCKLIST_PLAN',
         'actor-prune' => 'VAAK_RUST_ACTOR_PRUNE',
         'session-prune' => 'VAAK_RUST_SESSION_PRUNE',
         'tmp-prune' => 'VAAK_RUST_TMP_PRUNE',
+        'inbox-recover' => 'VAAK_RUST_INBOX_RECOVERY',
         'inbox-prune' => 'VAAK_RUST_INBOX_PRUNE',
         'emoji-prune' => 'VAAK_RUST_EMOJI_PRUNE',
         'notification-projection-prune' => 'VAAK_RUST_NOTIFICATION_PROJECTION_PRUNE',
@@ -29,6 +31,8 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
         'preview-prune' => 'VAAK_RUST_PREVIEW_PRUNE',
         'bsky-observation-refresh' => 'VAAK_RUST_BSKY_OBSERVATIONS',
         'bsky-cache-prune' => 'VAAK_RUST_BSKY_CACHE_PRUNE',
+        'bsky-owner-page' => 'VAAK_RUST_BSKY_OWNER_PAGE',
+        'bsky-warm-plan' => 'VAAK_RUST_BSKY_WARM_PLAN',
         'bsky-followed-cache' => 'VAAK_RUST_BSKY_FOLLOWED_CACHE',
         'bsky-gone-plan' => 'VAAK_RUST_BSKY_GONE_PLAN',
         'poll-tally-plan' => 'VAAK_RUST_POLL_TALLY_PLAN',
@@ -38,9 +42,11 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
         'action-drain' => 'VAAK_RUST_ACTION_DRAIN',
         'publish-queue' => 'VAAK_RUST_PUBLISH_QUEUE',
         'scheduled-blog' => 'VAAK_RUST_SCHEDULED_BLOG',
+        'local-post-plan' => 'VAAK_RUST_LOCAL_POST_PLAN',
         'scheduled-posts' => 'VAAK_RUST_SCHEDULED_POSTS',
         'media-warm-queue' => 'VAAK_RUST_MEDIA_WARM',
         'actor-refresh' => 'VAAK_RUST_ACTOR_REFRESH',
+        'jetstream-wanted' => 'VAAK_RUST_JETSTREAM_WANTED',
         'jetstream-ingest' => 'VAAK_RUST_JETSTREAM_INGEST',
     };
     $bin = getenv('VAAK_WORKER_BIN') ?: '/usr/local/bin/vaak-worker';

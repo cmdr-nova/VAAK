@@ -311,48 +311,50 @@ function ap_webpush_alert_enabled(array $sub, string $type): bool
     };
 }
 
+function ap_webpush_active_subscriptions(int $ownerUserId, string $type, ?ApInboxPush $job): array
+{
+    // Only this account's OAuth tokens. Legacy NULL user_id rows = cmdr_nova.
+    $browserOnly = $job?->browserOnly() ?? false;
+    $legacy = $type !== 'dm' && $ownerUserId === (function_exists('ap_db_cmdr_nova_user_id') ? (int) ap_db_cmdr_nova_user_id() : 1);
+    $st = ap_db()->prepare(
+        'SELECT s.* FROM push_subscriptions s
+         INNER JOIN oauth_tokens t ON t.id = s.token_id
+         WHERE t.revoked_at IS NULL AND (t.user_id = ?' . ($legacy ? ' OR t.user_id IS NULL' : '') . ')'
+         . ($browserOnly ? ' AND t.client_id = ?' : '')
+    );
+    $st->execute($browserOnly ? [$ownerUserId,AP_WEBPUSH_VAAK_WEB_CLIENT_ID] : [$ownerUserId]);
+    $subs = $st->fetchAll() ?: [];
+    if (!$job) return $subs;
+    return array_filter($subs, static fn ($sub) => $job->eligible($sub) && ap_webpush_alert_enabled($sub, $type));
+}
+
 /**
  * Best-effort push to active subscriptions for ONE recipient account.
  * Never broadcast to every Ice Cubes login on the instance (ghost badges).
  *
  * @param array{type:string,notification_id:string|int,title:string,body?:string,icon?:string,owner_user_id?:int} $event
  */
-function ap_webpush_dispatch(array $event): void
+function ap_webpush_dispatch(array $event, ?ApInboxPush $job = null): bool
 {
     try {
         ap_webpush_migrate();
         $type = (string) ($event['type'] ?? '');
         if ($type === '') {
-            return;
+            return true;
         }
         $ownerUserId = (int) ($event['owner_user_id'] ?? 0);
         if ($ownerUserId < 1) {
             // Fail closed — missing owner used to fan out to every token on the server.
             error_log('[ap-webpush] dispatch skipped: missing owner_user_id type=' . $type);
-            return;
+            return true;
         }
         $vapid = ap_webpush_vapid_keys();
         if ($vapid === null || !is_readable(AP_WEBPUSH_AUTOLOAD)) {
-            return;
+            return false;
         }
         require_once AP_WEBPUSH_AUTOLOAD;
-
-        // Only this account's OAuth tokens. Legacy NULL user_id rows = cmdr_nova.
-        $cmdrId = function_exists('ap_db_cmdr_nova_user_id') ? ap_db_cmdr_nova_user_id() : 1;
-        $st = ap_db()->prepare(
-            'SELECT s.* FROM push_subscriptions s
-             INNER JOIN oauth_tokens t ON t.id = s.token_id
-             WHERE t.revoked_at IS NULL
-               AND (
-                 t.user_id = ?
-                 OR (t.user_id IS NULL AND ? = ?)
-               )'
-        );
-        $st->execute([$ownerUserId, $ownerUserId, $cmdrId]);
-        $subs = $st->fetchAll() ?: [];
-        if (!$subs) {
-            return;
-        }
+        $subs = ap_webpush_active_subscriptions($ownerUserId, $type, $job);
+        if (!$subs) return true;
 
         $auth = [
             'VAPID' => [
@@ -365,63 +367,101 @@ function ap_webpush_dispatch(array $event): void
         $webPush->setReuseVAPIDHeaders(true);
         $webPush->setAutomaticPadding(true);
 
-        $notifId = $event['notification_id'];
-        // Ice Cubes decodes notification_id as Int — send numeric JSON
-        $notifIdNum = is_numeric($notifId) ? (int) $notifId : (int) sprintf('%u', crc32((string) $notifId));
+        return ap_webpush_send_subscriptions($webPush, $event, $subs, $job);
+    } catch (Throwable $e) {
+        error_log('[ap-webpush] dispatch: ' . get_class($e));
+        return false;
+    }
+}
 
-        foreach ($subs as $sub) {
-            if (!is_array($sub) || !ap_webpush_alert_enabled($sub, $type)) {
-                continue;
-            }
-            $payload = json_encode([
-                'access_token' => (string) $sub['access_token'],
-                'preferred_locale' => 'en',
-                'notification_id' => $notifIdNum,
-                'notification_type' => ($type === 'quote' || $type === 'dm') ? 'mention' : $type,
-                'icon' => (string) ($event['icon'] ?? 'https://mkultra.monster/img/avatar/default.jpg'),
-                'title' => (string) ($event['title'] ?? 'Nova'),
-                'body' => (string) ($event['body'] ?? ''),
-            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-            if (!is_string($payload)) {
-                continue;
-            }
-            $encoding = (string) ($sub['content_encoding'] ?? 'aesgcm');
-            if ($encoding !== 'aes128gcm') {
-                $encoding = 'aesgcm';
-            }
+/** Dispatch only after the owner, active tokens and moderation checks above. */
+function ap_webpush_send_subscriptions(object $webPush, array $event, array $subs, ?ApInboxPush $job = null): bool
+{
+    $type = (string) $event['type'];
+    $ownerUserId = (int) $event['owner_user_id'];
+    $notifId = $event['notification_id'];
+    if ($type === 'dm') {
+        // Keep private data out of device previews even for legacy callers.
+        $event['title'] = 'New private message';
+        $event['body'] = $event['icon'] = '';
+    }
+    // Ice Cubes decodes notification_id as Int — send numeric JSON
+    $notifIdNum = is_numeric($notifId) ? (int) $notifId : (int) sprintf('%u', crc32((string) $notifId));
+
+    // One receipt per owner, notification and endpoint, even with multiple tokens.
+    // Outside the spool there is no receipt lookup or additional database work.
+    $effects = $job ?? $GLOBALS['ap_inbox_effects'] ?? null;
+    $complete = true;
+    $sent = $effects?->receipts() ?? [];
+    $queued = [];
+    $tokens = [];
+    foreach ($subs as $sub) {
+        if (!is_array($sub) || !ap_webpush_alert_enabled($sub, $type)) {
+            continue;
+        }
+        if ($effects) {
+            $endpoint = (string) $sub['endpoint'];
+            $key = ApInboxEffects::key('push', $ownerUserId, $type, (string) $notifId, $endpoint);
+            if (isset($sent[$key]) || isset($queued[$endpoint])) continue;
+        }
+        $payload = json_encode($job?->browserOnly() ? [
+            'title'=>'New private message', 'notification_type'=>'dm', 'notification_id'=>$notifId,
+        ] : [
+            'access_token' => (string) $sub['access_token'],
+            'preferred_locale' => 'en',
+            'notification_id' => $notifIdNum,
+            'notification_type' => ($type === 'quote' || $type === 'dm') ? 'mention' : $type,
+            'icon' => (string) ($event['icon'] ?? 'https://mkultra.monster/img/avatar/default.jpg'),
+            'title' => (string) ($event['title'] ?? 'Nova'),
+            'body' => (string) ($event['body'] ?? ''),
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($payload)) {
+            continue;
+        }
+        $encoding = (string) ($sub['content_encoding'] ?? 'aesgcm');
+        if ($encoding !== 'aes128gcm') {
+            $encoding = 'aesgcm';
+        }
+        try {
             $subscription = \Minishlink\WebPush\Subscription::create([
                 'endpoint' => (string) $sub['endpoint'],
                 'publicKey' => (string) $sub['p256dh'],
                 'authToken' => (string) $sub['auth_key'],
                 'contentEncoding' => $encoding,
             ]);
-            try {
-                $webPush->queueNotification($subscription, $payload);
-            } catch (Throwable $e) {
-                error_log('[ap-webpush] queue: ' . $e->getMessage());
-            }
+            $webPush->queueNotification($subscription, $payload);
+            if ($effects) $queued[$endpoint] = $key;
+            $tokens[(string) $sub['endpoint']] = (int) ($sub['token_id'] ?? 0);
+        } catch (Throwable $e) {
+            $complete = false;
+            error_log('[ap-webpush] queue: ' . get_class($e));
         }
-
-        foreach ($webPush->flush() as $report) {
-            /** @var \Minishlink\WebPush\MessageSentReport $report */
-            if (!$report->isSuccess()) {
-                $code = $report->getResponse() ? $report->getResponse()->getStatusCode() : 0;
-                // Gone / Not Found → drop subscription
-                if (in_array($code, [404, 410], true)) {
-                    $endpoint = $report->getEndpoint();
-                    try {
-                        ap_db()->prepare('DELETE FROM push_subscriptions WHERE endpoint = ?')
-                            ->execute([$endpoint]);
-                    } catch (Throwable $e) {
-                        // ignore
-                    }
-                }
-                error_log('[ap-webpush] send fail ' . $code . ' ' . $report->getReason());
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-webpush] dispatch: ' . $e->getMessage());
     }
+
+    foreach ($webPush->flush() as $report) {
+        /** @var \Minishlink\WebPush\MessageSentReport $report */
+        $endpoint = $report->getEndpoint();
+        $key = $queued[$endpoint] ?? null;
+        unset($queued[$endpoint]);
+        if ($effects && $report->isSuccess()) {
+            if ($key !== null) $effects->record([$key => true]);
+        } elseif (!$report->isSuccess()) {
+            $code = $report->getResponse() ? $report->getResponse()->getStatusCode() : 0;
+            // Gone / Not Found → drop subscription
+            if (in_array($code, [404, 410], true)) {
+                if ($job && $key !== null) $job->record([$key => true]);
+                try {
+                    ap_db()->prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND token_id = ?')
+                        ->execute([$endpoint, $tokens[$endpoint] ?? 0]);
+                } catch (Throwable $e) {
+                    // ignore
+                }
+            }
+            if (!in_array($code, [404, 410], true)) $complete = false;
+            error_log('[ap-webpush] send fail ' . $code);
+        }
+    }
+    return $complete && !$queued;
 }
 
 /**
@@ -449,8 +489,9 @@ function ap_webpush_notify_event(
     string $actorId,
     ?string $notifId = null,
     ?string $body = null,
-    ?int $ownerUserId = null
-): void {
+    ?int $ownerUserId = null,
+    ?ApInboxPush $job = null
+): bool {
     try {
         if ($ownerUserId === null || $ownerUserId < 1) {
             // Prefer explicit request/token actor → their ap_users row
@@ -476,12 +517,21 @@ function ap_webpush_notify_event(
         }
         if ($ownerUserId < 1) {
             error_log('[ap-webpush] notify_event skipped: no owner type=' . $type);
-            return;
+            return true;
+        }
+        // Private delivery was authorized against the live DM by ApInboxPush.
+        // Never resolve a profile, expose the sender or put a preview on a lock screen.
+        if ($type === 'dm' && $job) {
+            if (!$notifId) return true;
+            return ap_webpush_dispatch([
+                'type'=>'dm', 'notification_id'=>$notifId, 'title'=>'New private message',
+                'body'=>'', 'icon'=>'', 'owner_user_id'=>$ownerUserId,
+            ], $job);
         }
         // Muted or blocked notifiers (personal or server-wide) never buzz the phone.
         if ($actorId !== '' && function_exists('ap_search_actor_hidden')
             && ap_search_actor_hidden($actorId, $ownerUserId)) {
-            return;
+            return true;
         }
 
         // Soft-load helpers used for titles/avatars (inbox may not have pulled them in yet)
@@ -555,18 +605,19 @@ function ap_webpush_notify_event(
                 : '';
         }
         if ($notifId === '') {
-            return;
+            return true;
         }
-        ap_webpush_dispatch([
+        return ap_webpush_dispatch([
             'type' => $type,
             'notification_id' => $notifId,
             'title' => $title,
             'body' => $bodyText,
             'icon' => $icon,
             'owner_user_id' => $ownerUserId,
-        ]);
+        ], $job);
     } catch (Throwable $e) {
-        error_log('[ap-webpush] notify_event: ' . $e->getMessage());
+        error_log('[ap-webpush] notify_event: ' . get_class($e));
+        return false;
     }
 }
 

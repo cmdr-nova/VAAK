@@ -154,6 +154,12 @@ $check((int) $r['events'][0]['bytes'] === strlen($r['body']), 'the events row co
 $check($r['caches_gone'] && $p['caches_gone'], "both clear the account's notification caches{$dump}");
 $check($r['push_jobs'] === 1 && $p['push_jobs'] === 0, "Rust hands the phone push to PHP{$dump}");
 $job = json_decode((string) $queue->lIndex('vaak:queue:inbox_webpush', 0), true) ?: [];
+$check(($job['type'] ?? '') === 'wake', 'Redis carries only a wake signal');
+$notice = $db->prepare("SELECT p.push_type AS type,p.owner_user_id,p.actor_id AS actor,p.source_id AS event_id,m.object_id
+    FROM ap_inbox_push p LEFT JOIN mentions m ON p.source_kind='mention' AND m.id=p.source_id
+    WHERE p.spool_id=?");
+$notice->execute([$job['spool_id']]);
+$job = $notice->fetch(PDO::FETCH_ASSOC);
 $check(($job['type'] ?? '') === 'follow' && (int) ($job['owner_user_id'] ?? 0) === $open
     && (string) ($job['event_id'] ?? '') === (string) $r['event_ids'][0], 'the push job names the follow event and its owner');
 

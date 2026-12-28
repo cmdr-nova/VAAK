@@ -16,7 +16,7 @@
 //!   shared inbox once instead;
 //! - the `Follow` events row (`local_accept_followback`, target the account)
 //!   and `ap_metrics_record`'s cache clears for the account's owner;
-//! - the phone push stays PHP's: a `follow` job on `vaak:queue:inbox_webpush`.
+//! - commit the phone push with the Follow. Redis wakes the PHP sender.
 //!
 //! It defers to PHP (spooled as before, with the shadow prediction) for a
 //! manually approved account, auto follow-back, a repeat Follow from an
@@ -240,12 +240,12 @@ pub(crate) async fn route(
     )
     .await;
     match applied {
-        Ok((spool_id, event_id, now)) => {
+        Ok(spool_id) => {
             crate::notif_invalidate::drop_owner_list_caches(redis, acct.owner).await;
             crate::notif_invalidate::unread_owners(redis, cache_dir, &[acct.owner]).await;
             let accept_id = accept.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
             wake_delivery(queue_url, redis, &accept_id).await;
-            push_job(queue_url, &p.actor, event_id, &now, acct.owner).await;
+            crate::inbox_route_like::wake_push(queue_url, spool_id).await;
             crate::inbox_route_delete::notes_after_commit(db, key_id, kind, Some(kind), &p.actor, object_id.as_deref()).await;
             let line = format!(
                 "local_follow follower={} accept=queued followback=skipped_opt_out actor={} owner={}",
@@ -272,20 +272,6 @@ async fn wake_delivery(queue_url: &str, redis: &mut redis::aio::ConnectionManage
         redis::pipe().incr("vaak:metric:queue_push", 1).ignore().expire("vaak:metric:queue_push", 604_800).ignore().query_async(redis).await;
 }
 
-/// `ap_webpush_notify_event('follow', …)` is PHP's; hand it the job.
-async fn push_job(queue_url: &str, actor: &str, event_id: i64, created_at: &str, owner: i64) {
-    let job = json!({"type": "follow", "actor": actor, "event_id": event_id, "created_at": created_at, "owner_user_id": owner}).to_string();
-    let Ok(mut c) = crate::inbox_accept::redis_conn(queue_url).await else {
-        tracing::warn!("follow push job not queued");
-        return;
-    };
-    let q = crate::inbox_route_like::WEBPUSH_QUEUE;
-    let r: redis::RedisResult<()> = redis::pipe().lpush(q, &job).ignore().expire(q, 86_400).ignore().query_async(&mut c).await;
-    if let Err(e) = r {
-        tracing::warn!(error = %e, "follow push job not queued");
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     db: &mut Client,
@@ -306,7 +292,7 @@ async fn apply(
     sig_path: &str,
     kind: &str,
     body: &[u8],
-) -> Result<(i64, i64, String)> {
+) -> Result<i64> {
     let text = std::str::from_utf8(body)?;
     let now = crate::fanout_delivery::iso(crate::inbox_route_delete::now_unix());
     let host = crate::inbox_accept::host_of(follower);
@@ -355,8 +341,13 @@ async fn apply(
     crate::notif_invalidate::bump_owner_epoch(redis, acct.owner).await;
     tx.execute("DELETE FROM ap_notification_projection WHERE owner_user_id = $1", &[&acct.owner]).await?;
     let spool_id = crate::inbox_route_delete::insert_spool_done(&tx, ip, key_id, path, sig_path, kind, text, "local_accept_followback").await?;
+    tx.execute(
+        include_str!("../../../api/sql/inbox-push.sql"),
+        &[&spool_id, &acct.owner, &"event", &event_id, &now, &raw_actor, &"follow"],
+    )
+    .await?;
     tx.commit().await?;
-    Ok((spool_id, event_id, now))
+    Ok(spool_id)
 }
 
 #[cfg(test)]

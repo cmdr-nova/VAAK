@@ -123,6 +123,7 @@ function vaak_migrate_deploy_sql_files(string $apiRoot): array
         '20261028_nostr_notifs_postgres.sql',
         '20261028_nostr_archive_postgres.sql',
         '20261029_inbox_spool_postgres.sql',
+        '20261227_inbox_push_postgres.sql',
         '20261030_nostr_bunkers_postgres.sql',
         '20261102_bsky_chat_postgres.sql',
         '20261102_bsky_chat_reactions_postgres.sql',
@@ -797,6 +798,11 @@ function vaak_migrate_cpu_index_specs(): array
             'table' => 'oauth_tokens',
             'create' => 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_oauth_tokens_expired_retention ON oauth_tokens (expires_at) WHERE revoked_at IS NULL AND expires_at IS NOT NULL',
             'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_oauth_tokens_expired_retention',
+        ],
+        'idx_ap_inbox_spool_recovery' => [
+            'table' => 'ap_inbox_spool',
+            'create' => "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ap_inbox_spool_recovery ON ap_inbox_spool (claimed_at, id) WHERE state = 'processing'",
+            'drop' => 'DROP INDEX CONCURRENTLY IF EXISTS idx_ap_inbox_spool_recovery',
         ],
         'idx_remote_actors_retention' => [
             'table' => 'remote_actors',
@@ -1477,6 +1483,17 @@ function vaak_migrate_main(array $argv): void
             foreach (vaak_migrate_apply_additive_sql($lock, $sqlFile) as $table) {
                 $applied[] = $table;
             }
+        }
+
+        // Owner-only, nullable metadata. Avoid ALTER's exclusive lock on repeat deployments.
+        if (!$lock->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+            AND table_name='ap_inbox_spool' AND column_name='follow_progress'")->fetchColumn()) {
+            $lock->exec("ALTER TABLE ap_inbox_spool ADD COLUMN IF NOT EXISTS follow_progress jsonb");
+        }
+
+        if (!$lock->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+            AND table_name='ap_inbox_spool' AND column_name='delivery_receipts'")->fetchColumn()) {
+            $lock->exec("ALTER TABLE ap_inbox_spool ADD COLUMN IF NOT EXISTS delivery_receipts jsonb");
         }
 
         // Existing installations may use a runtime role without ALTER. Fresh tables

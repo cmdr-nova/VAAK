@@ -74,11 +74,11 @@ $check(ap_actor_as2_document('alice','fixture-public-key')['type']==='Person','r
 // Seven-day retention query executes only against opted-in own namespaces.
 $db->exec("CREATE TABLE masto_statuses (local_id INTEGER,note_id TEXT,published TEXT);
  INSERT INTO masto_statuses VALUES (1,'https://mkultra.monster/users/alice/notes/old','2026-10-01'),(2,'https://mkultra.monster/users/alice/notes/new','2026-10-09'),(3,'https://mkultra.monster/users/bob/notes/old','2026-10-01');");
-if (!preg_match('/SELECT local_id, note_id FROM masto_statuses.*?LIMIT 50/s', (string)file_get_contents(dirname(__DIR__) . '/ap-maintain.php'), $retentionSql)) throw new RuntimeException('retention SQL missing');
-$st=$db->prepare($retentionSql[0]);
-$st->execute(['https://mkultra.monster/users/alice/notes/','https://mkultra.monster/users/alice/notes/','2026-10-03']);
-$check($st->fetchAll(PDO::FETCH_COLUMN)===[1],'retention age and owner');
+require_once dirname(__DIR__).'/ap-local-post-plan.php';
+$db->exec("UPDATE actor_profile SET auto_delete_posts_7d=1 WHERE actor_key='alice'");
+$now = strtotime('2026-10-10T00:00:00Z');
+$check(iterator_to_array(ap_local_post_candidates($db,$now))===['alice'=>[1]],'retention age and owner');
 $db->exec("INSERT INTO masto_statuses VALUES (4,'https://mkultra.monster/users/alice_1/notes/old','2026-10-01'),(5,'https://mkultra.monster/users/alicex1/notes/old','2026-10-01');");
-$st->execute(['https://mkultra.monster/users/alice_1/notes/','https://mkultra.monster/users/alice_1/notes/','2026-10-03']);
-$check($st->fetchAll(PDO::FETCH_COLUMN)===[4],'retention underscore is literal');
+$db->exec("INSERT INTO actor_profile(actor_key,auto_delete_posts_7d) VALUES ('alice_1',1)");
+$check(iterator_to_array(ap_local_post_candidates($db,$now))===['alice'=>[1],'alice_1'=>[4]],'retention underscore is literal');
 echo "settings-behavior: PASS ($count checks; isolated SQLite, no network)\n";

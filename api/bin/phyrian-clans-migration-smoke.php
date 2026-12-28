@@ -53,6 +53,7 @@ $check(
         '20261028_nostr_notifs_postgres.sql',
         '20261028_nostr_archive_postgres.sql',
         '20261029_inbox_spool_postgres.sql',
+        '20261227_inbox_push_postgres.sql',
         '20261030_nostr_bunkers_postgres.sql',
         '20261102_bsky_chat_postgres.sql',
         '20261102_bsky_chat_reactions_postgres.sql',

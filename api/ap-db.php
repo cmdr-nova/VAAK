@@ -5956,7 +5956,8 @@ function ap_metrics_record(
     string $spoilerText = '',
     bool $sensitive = false,
     string $visibility = 'public'
-): void {
+): ?int {
+    $effects = $GLOBALS['ap_inbox_effects'] ?? null;
     try {
         $host = null;
         if ($actorId) {
@@ -6073,7 +6074,7 @@ function ap_metrics_record(
                         // non-fatal
                     }
                 }
-                return;
+                return null;
             }
         }
         $when = ap_db_now();
@@ -6084,50 +6085,31 @@ function ap_metrics_record(
                 // keep now
             }
         }
-        $insertedId = 0;
-        try {
-            $stmt = ap_db()->prepare(
-                'INSERT INTO events (created_at, type, actor_id, object_id, target_actor, host, bytes, action_taken, summary, media_urls, in_reply_to, spoiler_text, sensitive, visibility)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            );
-            $stmt->execute([
-                $when,
-                $type,
-                $actorId,
-                $objectId,
-                $targetActor,
-                $host,
-                $bytes,
-                $actionTaken,
-                $summary,
-                $mediaJson,
-                $replyTo,
-                $spoilerText,
-                $sensitive ? 1 : 0,
-                $visibility,
-            ]);
-            $insertedId = ap_db_last_insert_id('events');
-        } catch (Throwable $e) {
-            // Fallback if visibility column not migrated yet
-            $stmt = ap_db()->prepare(
-                'INSERT INTO events (created_at, type, actor_id, object_id, target_actor, host, bytes, action_taken, summary, media_urls, in_reply_to, spoiler_text, sensitive)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            );
-            $stmt->execute([
-                $when,
-                $type,
-                $actorId,
-                $objectId,
-                $targetActor,
-                $host,
-                $bytes,
-                $actionTaken,
-                $summary,
-                $mediaJson,
-                $replyTo,
-                $spoilerText,
-                $sensitive ? 1 : 0,
-            ]);
+        $params = [$when, $type, $actorId, $objectId, $targetActor, $host, $bytes, $actionTaken,
+            $summary, $mediaJson, $replyTo, $spoilerText, $sensitive ? 1 : 0];
+        $columns = 'created_at, type, actor_id, object_id, target_actor, host, bytes, action_taken, summary, media_urls, in_reply_to, spoiler_text, sensitive';
+        $insert = "INSERT INTO events ($columns, visibility) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        if ($effects) {
+            $key = ApInboxEffects::key('event', $type, $actorId, $objectId, $targetActor, $actionTaken);
+            [$insertedId, $fresh] = $effects->write($key, static function () use ($insert, $params, $visibility, $effects, $type, $actionTaken, $targetActor, $actorId, $when): int {
+                $stmt = ap_db()->prepare($insert . ' RETURNING id');
+                $stmt->execute([...$params, $visibility]);
+                $id = (int) $stmt->fetchColumn();
+                if ($type === 'Follow' && $actionTaken === 'local_accept_followback') {
+                    $owner = ap_db_owner_user_id_for_actor($targetActor);
+                    if ($owner > 0) $effects->enqueue($owner, 'event', $id, $when, (string) $actorId, 'follow');
+                }
+                return $id;
+            });
+            if (!$fresh) return $insertedId;
+        } else {
+            try {
+                ap_db()->prepare($insert)->execute([...$params, $visibility]);
+            } catch (Throwable $e) {
+                // Legacy databases without visibility.
+                ap_db()->prepare("INSERT INTO events ($columns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                    ->execute($params);
+            }
             $insertedId = ap_db_last_insert_id('events');
         }
         if ($insertedId > 0 && function_exists('ap_search_fts_index_event_row')) {
@@ -6183,9 +6165,12 @@ function ap_metrics_record(
                 }
             }
         }
+        return $insertedId;
     } catch (Throwable $e) {
+        if ($effects && !isset($insertedId)) throw $e;
         error_log('[ap-db] metrics_record: ' . $e->getMessage());
     }
+    return $insertedId ?? null;
 }
 
 /**
@@ -6763,7 +6748,7 @@ function ap_mention_row_live(int $ownerUserId, string $objectId, string $activit
     }
 }
 
-function ap_mention_store(array $row): void
+function ap_mention_store(array $row): bool
 {
     // Text + optional remote media URLs (https only). Never stores media bytes.
     // Keep paragraph and line breaks when flattening HTML. Without them a
@@ -6780,7 +6765,7 @@ function ap_mention_store(array $row): void
     }
     $objectId = $row['object_id'] ?? null;
     if (!$objectId) {
-        return;
+        return false;
     }
     $ownerUserId = (int) ($row['owner_user_id'] ?? 0);
     if ($ownerUserId < 1) {
@@ -6839,6 +6824,7 @@ function ap_mention_store(array $row): void
         }
     }
     $db = ap_db();
+    $effects = $GLOBALS['ap_inbox_effects'] ?? null;
     $stmt = $db->prepare(
         'INSERT INTO mentions (owner_user_id, owner_actor_id, created_at, activity_id, object_id, actor_id, type, content, in_reply_to, deleted_at, media_urls, activity_type, spoiler_text, sensitive, ask_actor, ask_question, ask_answer)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
@@ -6861,7 +6847,7 @@ function ap_mention_store(array $row): void
            sensitive = CASE
              WHEN excluded.sensitive = 1 THEN 1
              ELSE mentions.sensitive END,
-           deleted_at = NULL'
+           deleted_at = NULL' . ($effects ? ' RETURNING id, created_at' : '')
     );
     $createdAt = ap_db_now();
     $incomingCreated = trim((string) ($row['created_at'] ?? ''));
@@ -6869,7 +6855,7 @@ function ap_mention_store(array $row): void
         // Prefer the remote event time (Bluesky indexedAt) on first insert.
         $createdAt = $incomingCreated;
     }
-    $stmt->execute([
+    $params = [
         $ownerUserId,
         $ownerActorId,
         $createdAt,
@@ -6886,7 +6872,22 @@ function ap_mention_store(array $row): void
         (string) ($row['ask_actor'] ?? ''),
         (string) ($row['ask_question'] ?? ''),
         (string) ($row['ask_answer'] ?? ''),
-    ]);
+    ];
+    if ($effects) {
+        $key = ApInboxEffects::key('mention', $ownerUserId, $activityId ?: $objectId);
+        [, $fresh] = $effects->write($key, static function () use ($stmt, $params, $effects, $row, $ownerUserId): int {
+            $stmt->execute($params);
+            [$id, $created] = $stmt->fetch(PDO::FETCH_NUM);
+            if (!empty($row['inbox_push'])) {
+                $effects->enqueue($ownerUserId, 'mention', (int) $id, $created, (string) $row['actor_id'], $row['inbox_push']);
+            }
+            return (int) $id;
+        });
+        // A dismissal or Undo after the first commit must survive replay.
+        if (!$fresh) return false;
+    } else {
+        $stmt->execute($params);
+    }
     // Local AP like/boost won the race: drop the Bluesky twin echo from the
     // same linked identity so Mentions does not show both faces for one action.
     $storeActor = rtrim((string) ($row['actor_id'] ?? ''), '/');
@@ -6940,6 +6941,7 @@ function ap_mention_store(array $row): void
             ]);
         }
     }
+    return true;
 }
 
 /**
@@ -10970,6 +10972,28 @@ function ap_actor_moderation_refs_match(?string $a, ?string $b): bool
     return false;
 }
 
+// Claude: both manual domain controls and subscription writes use this boundary.
+// Lock even absent domains, then read current ownership in a fresh statement.
+// Never invalidate shared caches or send Undo(Follow) before commit.
+function ap_domain_control_write(string $domain, callable $write): array
+{
+    $db = ap_db();
+    if ($db->inTransaction()) throw new LogicException('Domain control requires its own transaction');
+    $db->beginTransaction();
+    try {
+        if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
+            $db->prepare('SELECT pg_advisory_xact_lock(174301, hashtext(?))')->execute([$domain]);
+        }
+        $result = $write($db);
+        if (!$db->inTransaction() || !$db->commit()) throw new RuntimeException('Domain control commit failed');
+    } catch (Throwable $error) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $error;
+    }
+    if (!empty($result['ok']) && isset($result['scope'])) ap_block_cache_clear();
+    return $result;
+}
+
 /**
  * @return array{ok:bool,error?:string,id?:int,scope?:string,value?:string,side_effects?:array}
  */
@@ -10990,6 +11014,23 @@ function ap_block_upsert(string $scope, string $value, string $kind = 'block', ?
         }
         $value = $norm;
     }
+    if ($scope === 'domain') {
+        return ap_domain_control_write($value, static function (PDO $db) use ($value, $kind, $reason): array {
+            // An explicit manual replacement takes ownership from every list.
+            $hasLists = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql'
+                ? $db->query("SELECT to_regclass('blocklist_subscription_entries') IS NOT NULL")->fetchColumn()
+                : $db->query("SELECT 1 FROM sqlite_master WHERE name='blocklist_subscription_entries'")->fetchColumn();
+            if ($hasLists) $db->prepare('DELETE FROM blocklist_subscription_entries WHERE domain=?')->execute([$value]);
+            return ap_block_store_normalized('domain', $value, $kind, $reason);
+        });
+    }
+    return ap_domain_control_write('actor:' . $value, static fn () =>
+        ap_block_store_normalized($scope, $value, $kind, $reason));
+}
+
+// Domain callers already hold the per-domain transaction lock.
+function ap_block_store_normalized(string $scope, string $value, string $kind, ?string $reason): array
+{
     $reason = $reason !== null ? mb_substr(trim(ap_fix_utf8($reason)), 0, 500) : null;
     if ($reason === '') {
         $reason = null;
@@ -11005,7 +11046,6 @@ function ap_block_upsert(string $scope, string $value, string $kind = 'block', ?
            updated_at = excluded.updated_at'
     );
     $stmt->execute([$now, $now, $scope, $value, $kind, $reason, 'admin']);
-    ap_block_cache_clear();
     $side = ap_block_apply_side_effects($scope, $value, $kind);
     $idRow = $db->prepare('SELECT id FROM ap_blocks WHERE scope = ? AND value = ?');
     $idRow->execute([$scope, $value]);
@@ -11041,12 +11081,24 @@ function ap_block_remove(int $id): array
     }
     $scope = (string) ($row['scope'] ?? '');
     $value = (string) ($row['value'] ?? '');
+    if ($scope === 'domain') {
+        // Keep subscription entries as manual lifts until the source drops them.
+        return ap_domain_control_write($value, static fn () => ap_block_delete_row($id, $row));
+    }
+    return ap_block_delete_row($id, $row);
+}
+
+function ap_block_delete_row(int $id, array $row): array
+{
+    $db = ap_db();
+    $scope = (string)$row['scope'];
+    $value = (string)$row['value'];
     $del = $db->prepare('DELETE FROM ap_blocks WHERE id = ?');
     $del->execute([$id]);
     if ($del->rowCount() < 1) {
         return ['ok' => false, 'error' => 'Block not found'];
     }
-    ap_block_cache_clear();
+    if ($scope !== 'domain') ap_block_cache_clear();
     $restored = ap_block_undo_side_effects($scope, $value);
     $out = [
         'ok' => true,
@@ -11227,9 +11279,97 @@ function ap_is_blocked_inbox(?string $inboxUrl): bool
     return is_string($host) && ap_is_blocked_host(strtolower($host));
 }
 
+// Claude: DELETE RETURNING is the source of truth, including rows that arrived
+// during planning. A single PostgreSQL statement owns the delete and durable
+// intent. Never call the normal enqueue helper here (it opens a transaction).
+function ap_block_sever_following(PDO $db, string $where, array $args, bool $skipUndo): array
+{
+    $delete = "DELETE FROM following WHERE $where";
+    if ($skipUndo) {
+        $st = $db->prepare($delete);
+        $st->execute($args);
+        return [$st->rowCount(), 0];
+    }
+    $replaceIntent = "
+            ON CONFLICT (owner_user_id,platform,action_kind,target_key) DO UPDATE SET
+                desired_state=0,revision=ap_action_queue.revision+1,payload_json=excluded.payload_json,
+                confirmed_state=NULL,status='pending',attempts=0,max_attempts=12,
+                next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at,
+                claimed_at=NULL,last_error=NULL,last_error_host=NULL,last_error_code=NULL,
+                receipt_json=NULL,result_json=NULL";
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
+        // SQLite diagnostics cannot use a writable CTE. Consume DELETE RETURNING
+        // inside the caller's transaction and exercise the same queue contract.
+        if (!$db->inTransaction()) throw new LogicException('Unfollow requires a transaction');
+        $st = $db->prepare($delete . ' RETURNING owner_actor_id, actor_id, follow_activity_id');
+        $st->execute($args);
+        $removed = $st->fetchAll(PDO::FETCH_NUM);
+        $st->closeCursor();
+        $queue = $db->prepare("INSERT INTO ap_action_queue (owner_user_id,platform,action_kind,target_key,
+            desired_state,revision,payload_json,status,attempts,max_attempts,next_attempt_at,created_at,updated_at)
+            SELECT id,'fedi','follow',?,0,1,?,'pending',0,12,?,?,? FROM ap_users
+            WHERE actor_id=? AND actor_id='https://mkultra.monster/users/' || actor_key
+            $replaceIntent");
+        $now = gmdate('c');
+        $queued = 0;
+        $unique = [];
+        foreach ($removed as [$local,$target,$follow]) {
+            $local = rtrim($local,'/');
+            $target = rtrim($target,'/');
+            if (preg_match('~^https://mkultra[.]monster/users/[A-Za-z0-9_]+$~D',$target)) {
+                ap_follower_remove($local,$target);
+                ap_follow_request_remove($target,$local);
+                continue;
+            }
+            if (!str_starts_with($target,'https://') || str_starts_with($target,'https://mkultra.monster/users/')
+                || stripos($target,'bsky.app/profile/') !== false || stripos($target,'did:') !== false) continue;
+            $unique[$local][$target] = max($unique[$local][$target] ?? null, $follow);
+        }
+        foreach ($unique as $local => $targets) {
+            foreach ($targets as $target => $follow) {
+                $payload = json_encode(['moderation_undo'=>$local,'follow_id'=>$follow], JSON_THROW_ON_ERROR);
+                $queue->execute([$target,$payload,$now,$now,$now,$local]);
+                $queued += $queue->rowCount();
+            }
+        }
+        return [count($removed),$queued];
+    }
+    $sql = "WITH removed AS ($delete RETURNING rtrim(owner_actor_id,'/') AS owner_uri,
+                rtrim(actor_id,'/') AS target, follow_activity_id AS follow_id),
+        local_edges AS (
+            SELECT * FROM removed WHERE target ~ '^https://mkultra[.]monster/users/[A-Za-z0-9_]+$'
+        ), local_followers AS (
+            DELETE FROM followers f USING local_edges e
+            WHERE f.owner_actor_id=e.target AND f.actor_id IN (e.owner_uri,e.owner_uri||'/')
+        ), local_requests AS (
+            DELETE FROM ap_follow_requests r USING local_edges e
+            WHERE r.owner_actor_id IN (e.target,e.target||'/') AND r.actor_id IN (e.owner_uri,e.owner_uri||'/')
+                AND r.status='pending'
+        ), intents AS (
+            SELECT DISTINCT ON (u.id,r.target) u.id,r.target,r.owner_uri,r.follow_id
+            FROM removed r JOIN ap_users u ON u.actor_id=r.owner_uri
+            WHERE r.owner_uri='https://mkultra.monster/users/' || u.actor_key
+              AND r.target LIKE 'https://%' AND r.target NOT LIKE 'https://mkultra.monster/users/%'
+              AND lower(r.target) NOT LIKE '%bsky.app/profile/%' AND lower(r.target) NOT LIKE '%did:%'
+            ORDER BY u.id,r.target,r.follow_id DESC NULLS LAST
+        ), stamp AS (SELECT CAST(? AS text) AS ts), queued AS (
+            INSERT INTO ap_action_queue (owner_user_id,platform,action_kind,target_key,desired_state,
+                revision,payload_json,status,attempts,max_attempts,next_attempt_at,created_at,updated_at)
+            SELECT id,'fedi','follow',target,0,1,
+                json_build_object('moderation_undo',owner_uri,'follow_id',follow_id)::text,
+                'pending',0,12,ts,ts,ts FROM intents CROSS JOIN stamp ORDER BY id,target
+            $replaceIntent
+            RETURNING id
+        ) SELECT (SELECT count(*) FROM removed), (SELECT count(*) FROM queued)";
+    $st = $db->prepare($sql);
+    $st->execute([...$args,gmdate('c')]);
+    [$removed,$queued] = $st->fetch(PDO::FETCH_NUM);
+    return [(int)$removed,(int)$queued];
+}
+
 /**
  * Remove local follow relationships and hide mentions for a new block.
- * For block/suspend (not mute): collect following pairs first, delete locally for
+ * For block/suspend (not mute): atomically delete local follows for
  * everyone on VAAK, then queue Undo(Follow) fan-out for Fediverse targets.
  * Bluesky server blocks skip AP Undo (admin dual personal path unfollows on Bluesky).
  *
@@ -11242,10 +11382,7 @@ function ap_block_apply_side_effects(string $scope, string $value, string $kind 
     $following = 0;
     $mentions = 0;
     $unfollowQueued = 0;
-    $unfollowPairs = 0;
     $now = ap_db_now();
-    $pairs = [];
-
     $isBskyTarget = $scope === 'actor' && (
         str_contains(strtolower($value), 'bsky.app/profile/')
         || str_starts_with($value, 'did:')
@@ -11254,28 +11391,12 @@ function ap_block_apply_side_effects(string $scope, string $value, string $kind 
     if ($scope === 'domain') {
         if ($kind !== 'mute') {
             $subdomains = '%.' . strtr($value, ['!' => '!!', '_' => '!_', '%' => '!%']);
-            try {
-                $st = $db->prepare(
-                    'SELECT owner_actor_id, actor_id FROM following
-                     WHERE host = ? OR host LIKE ? ESCAPE \'!\''
-                );
-                $st->execute([$value, $subdomains]);
-                foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-                    $local = rtrim((string) ($row['owner_actor_id'] ?? ''), '/');
-                    $target = rtrim((string) ($row['actor_id'] ?? ''), '/');
-                    if ($local !== '' && $target !== '') {
-                        $pairs[] = ['local' => $local, 'target' => $target];
-                    }
-                }
-            } catch (Throwable $e) {
-                // fall through to deletes
-            }
             $st = $db->prepare('DELETE FROM followers WHERE host = ? OR host LIKE ? ESCAPE \'!\'');
             $st->execute([$value, $subdomains]);
             $followers = $st->rowCount();
-            $st = $db->prepare('DELETE FROM following WHERE host = ? OR host LIKE ? ESCAPE \'!\'');
-            $st->execute([$value, $subdomains]);
-            $following = $st->rowCount();
+            [$following,$unfollowQueued] = ap_block_sever_following(
+                $db, "host = ? OR host LIKE ? ESCAPE '!'", [$value,$subdomains], false
+            );
         }
         // Exact host + subdomains
         $st = $db->prepare(
@@ -11309,29 +11430,13 @@ function ap_block_apply_side_effects(string $scope, string $value, string $kind 
         }
         $aliasList = array_keys($aliases);
         if ($kind !== 'mute' && $aliasList !== []) {
-            try {
-                $ph = implode(',', array_fill(0, count($aliasList), '?'));
-                $st = $db->prepare(
-                    "SELECT owner_actor_id, actor_id FROM following WHERE actor_id IN ($ph)"
-                );
-                $st->execute($aliasList);
-                foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-                    $local = rtrim((string) ($row['owner_actor_id'] ?? ''), '/');
-                    $target = rtrim((string) ($row['actor_id'] ?? ''), '/');
-                    if ($local !== '' && $target !== '') {
-                        $pairs[] = ['local' => $local, 'target' => $target];
-                    }
-                }
-            } catch (Throwable $e) {
-                // fall through
-            }
             $ph = implode(',', array_fill(0, count($aliasList), '?'));
             $st = $db->prepare("DELETE FROM followers WHERE actor_id IN ($ph)");
             $st->execute($aliasList);
             $followers = $st->rowCount();
-            $st = $db->prepare("DELETE FROM following WHERE actor_id IN ($ph)");
-            $st->execute($aliasList);
-            $following = $st->rowCount();
+            [$following,$unfollowQueued] = ap_block_sever_following(
+                $db, "actor_id IN ($ph)", $aliasList, $isBskyTarget
+            );
         }
         if ($aliasList !== []) {
             $ph = implode(',', array_fill(0, count($aliasList), '?'));
@@ -11343,33 +11448,12 @@ function ap_block_apply_side_effects(string $scope, string $value, string $kind 
         }
     }
 
-    $unfollowPairs = count($pairs);
-    // Fediverse Undo fan-out for everyone; skip Bluesky (no AP Undo) and mutes.
-    if ($kind !== 'mute' && !$isBskyTarget && $pairs !== []) {
-        if (!function_exists('ap_instance_unfollow_pairs_background')) {
-            if (!defined('AP_INBOX_LIB_ONLY')) {
-                define('AP_INBOX_LIB_ONLY', true);
-            }
-            $inboxLib = __DIR__ . '/ap-inbox.php';
-            if (is_file($inboxLib)) {
-                require_once $inboxLib;
-            }
-        }
-        if (function_exists('ap_instance_unfollow_pairs_background')) {
-            $fed = ap_instance_unfollow_pairs_background($pairs);
-            $unfollowQueued = (int) ($fed['attempted'] ?? count($pairs));
-        } elseif (function_exists('ap_instance_unfollow_pairs')) {
-            $fed = ap_instance_unfollow_pairs($pairs);
-            $unfollowQueued = (int) ($fed['attempted'] ?? 0);
-        }
-    }
-
     return [
         'followers_removed' => $followers,
         'following_removed' => $following,
         'mentions_hidden' => $mentions,
         'unfollow_queued' => $unfollowQueued,
-        'unfollow_pairs' => $unfollowPairs,
+        'unfollow_pairs' => $unfollowQueued,
     ];
 }
 
@@ -11404,6 +11488,7 @@ function ap_block_undo_side_effects(string $scope, string $value): array
             $restored = $st->rowCount();
         }
     } catch (Throwable $e) {
+        if ($scope === 'domain' && $db->inTransaction()) throw $e;
         error_log('[ap-db] block_undo_side_effects: ' . $e->getMessage());
     }
     return ['mentions_restored' => $restored];
@@ -13210,8 +13295,14 @@ function ap_user_block_add(
         $reason = null;
     }
     $now = ap_db_now();
+    $ownTransaction = false;
     try {
         $db = ap_db();
+        $durableDomain = $scope === 'domain' && $kind === 'block';
+        if ($durableDomain && !$db->inTransaction()) {
+            $db->beginTransaction();
+            $ownTransaction = true;
+        }
         $db->prepare(
             'INSERT INTO ap_user_blocks (owner_user_id, scope, value, kind, reason, created_at)
              VALUES (?, ?, ?, ?, ?, ?)
@@ -13219,7 +13310,6 @@ function ap_user_block_add(
                kind = excluded.kind,
                reason = excluded.reason'
         )->execute([$ownerUserId, $scope, $value, $kind, $reason, $now]);
-        ap_user_blocks_cache_clear($ownerUserId);
         $idRow = $db->prepare(
             'SELECT id FROM ap_user_blocks WHERE owner_user_id = ? AND scope = ? AND value = ?'
         );
@@ -13230,7 +13320,20 @@ function ap_user_block_add(
             'scope' => $scope,
             'value' => $value,
         ];
+        if ($durableDomain) {
+            $local = ap_db_owner_actor_id_for_user_id($ownerUserId);
+            if ($local === '') throw new RuntimeException('Missing domain block owner');
+            $filter = "owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE '!')";
+            $args = [$local,$value,'%.' . strtr($value, ['!'=>'!!','_'=>'!_','%'=>'!%'])];
+            $db->prepare("DELETE FROM followers WHERE $filter")->execute($args);
+            [, $queued] = ap_block_sever_following($db, $filter, $args, false);
+            if ($ownTransaction) $db->commit();
+            $out['unfollowed'] = ['ok'=>true, 'queued'=>$queued > 0, 'attempted'=>$queued, 'delivered'=>0];
+        }
+        ap_user_blocks_cache_clear($ownerUserId);
+        if ($durableDomain) return $out;
     } catch (Throwable $e) {
+        if ($ownTransaction && $db->inTransaction()) $db->rollBack();
         error_log('[ap-db] user_block_add: ' . $e->getMessage());
         return ['ok' => false, 'error' => 'Could not save personal block.'];
     }
@@ -13249,45 +13352,6 @@ function ap_user_block_add(
             $ownerActorId = rtrim((string) ($st->fetchColumn() ?: ''), '/');
         } catch (Throwable $e) {
             $ownerActorId = '';
-        }
-    }
-
-    if ($kind === 'block' && $scope === 'domain' && $ownerActorId !== '') {
-        $pairs = [];
-        $subdomains = '%.' . strtr($value, ['!' => '!!', '_' => '!_', '%' => '!%']);
-        try {
-            $st = ap_db()->prepare(
-                'SELECT actor_id FROM following
-                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE \'!\')'
-            );
-            $st->execute([$ownerActorId, $value, $subdomains]);
-            foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $target) {
-                $target = rtrim((string) $target, '/');
-                if ($target !== '') {
-                    $pairs[] = ['local' => $ownerActorId, 'target' => $target];
-                }
-            }
-            ap_db()->prepare(
-                'DELETE FROM following
-                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE \'!\')'
-            )->execute([$ownerActorId, $value, $subdomains]);
-            ap_db()->prepare(
-                'DELETE FROM followers
-                 WHERE owner_actor_id = ? AND (host = ? OR host LIKE ? ESCAPE \'!\')'
-            )->execute([$ownerActorId, $value, $subdomains]);
-        } catch (Throwable $e) {
-            error_log('[ap-db] user_block_add domain unfollow: ' . $e->getMessage());
-        }
-        if ($pairs !== []) {
-            if (!function_exists('ap_instance_unfollow_pairs_background')) {
-                if (!defined('AP_INBOX_LIB_ONLY')) {
-                    define('AP_INBOX_LIB_ONLY', true);
-                }
-                require_once __DIR__ . '/ap-inbox.php';
-            }
-            if (function_exists('ap_instance_unfollow_pairs_background')) {
-                $out['unfollowed'] = ap_instance_unfollow_pairs_background($pairs);
-            }
         }
     }
 
@@ -13321,7 +13385,7 @@ function ap_user_block_add(
             }
         } elseif (function_exists('ap_unfollow_remote_actor')) {
             // Undo Follow first (while local following row may still exist).
-            $uf = ap_unfollow_remote_actor($value, null, null, $ident, false);
+            $uf = ap_unfollow_remote_actor($value, null, null, $ident);
             $out['unfollowed'] = !empty($uf['ok']);
         }
         if (!$isBskyTarget && function_exists('ap_block_remote_actor')) {
@@ -18256,6 +18320,16 @@ function ap_dm_store(array $row): array
     }
     $created = (string) ($row['created_at'] ?? ap_db_now());
     $readAt = $direction === 'out' ? $created : ($row['read_at'] ?? null);
+    if ($direction === 'in' && ap_db_driver() === 'pgsql') {
+        require_once __DIR__ . '/ap-dm-push.php';
+        if ((int) ($row['owner_user_id'] ?? 0) < 1 || empty($row['owner_actor_id'])) {
+            return ['ok'=>false,'error'=>'Missing DM recipient'];
+        }
+        return ap_dm_store_inbound_pg([
+            $ownerUserId, $ownerActorId, $created, $row['activity_id'] ?? null, $objectId, $peer,
+            $content, $row['in_reply_to'] ?? null, $mediaUrls, $readAt, $attachmentsJson,
+        ], !empty($row['dm_update']));
+    }
     if ($direction === 'in' && $readAt === null && ap_dm_peer_gate($peer, $ownerUserId) === 'declined') {
         // Declined peers: keep the message, never light a badge for it.
         $readAt = $created;

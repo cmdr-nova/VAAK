@@ -7,10 +7,10 @@ if (!preg_match('/^pgsql:host=127\.0\.0\.1;port=\d+;dbname=vaak_worker_fixture$/
     throw new RuntimeException('Set a loopback vaak_worker_fixture DSN and VAAK_WORKER_BIN');
 }
 putenv('AP_DB_DSN=' . $dsn);
-$db = new PDO($dsn, getenv('AP_DB_USER'), getenv('AP_DB_PASSWORD'), [
+$db = new PDO($dsn, getenv('AP_DB_USER'), getenv('AP_DB_PASSWORD') ?: null, [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
 ]);
-$db->exec('CREATE TABLE bsky_sessions (owner_user_id integer primary key)');
+$db->exec('CREATE TABLE ap_users(id integer primary key, disabled_at text); CREATE TABLE bsky_sessions (owner_user_id bigint primary key, did text)');
 $db->exec("CREATE TABLE bsky_actor_refresh_queue (
     owner_user_id integer, actor_ref text, status text, queued_at text, next_attempt_at text,
     attempts integer, locked_at text, last_error text, PRIMARY KEY(owner_user_id, actor_ref))");

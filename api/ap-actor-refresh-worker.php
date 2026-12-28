@@ -37,7 +37,8 @@ try {
         "[%s] actor_refresh claimed=%d succeeded=%d retried=%d failed=%d%s%s\n",
         gmdate('c'), $stats['claimed'], $stats['succeeded'], $stats['retried'], $stats['failed'],
         (!empty($stats['busy']) ? ' busy=1' : '') . (!empty($stats['rust']) ? ' engine=rust' : ' engine=php'),
-        $cpu !== [] ? ' cpu_ms=' . implode(',', $cpu) : ''
+        (isset($stats['scheduled']) ? ' scheduled=' . (int)$stats['scheduled'] : '')
+            . ($cpu !== [] ? ' cpu_ms=' . implode(',', $cpu) : '')
     ));
     // Poll tallies held back by the 3-minute gap, and final counts for polls
     // that just closed, ride this every-minute cron (no new timer to install).

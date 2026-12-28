@@ -3,7 +3,9 @@
 //! A lost pipe is not an acknowledgement. Leave the lease/segment for recovery.
 mod actor;
 mod ingest;
+mod schedule;
 mod sweep;
+pub(crate) mod wanted;
 
 use crate::worker_bridge::connect;
 use anyhow::{ensure, Result};
@@ -38,10 +40,40 @@ fn ready() -> Result<()> {
     Ok(())
 }
 
-pub async fn refresh(limit: usize, backend: i32, table: i64) -> Result<()> {
-    let db = connect(backend, table, "bsky_actor_refresh_queue").await?;
+pub async fn refresh(limit: usize, backend: i32, table: i64, sources: Option<&str>) -> Result<()> {
+    let mut db = connect(backend, table, "bsky_actor_refresh_queue").await?;
+    if let Some(expected) = sources {
+        let actual: String = db
+            .query_one(
+                "SELECT concat_ws(',', 'bsky_sessions'::regclass::oid, 'ap_users'::regclass::oid)",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        ensure!(actual == expected, "actor schedule relations differ");
+    }
     ready()?;
-    send(&json!({"done":actor::run(&db,limit,request).await?}))
+    let mut scheduled = None;
+    if let Some(expected) = sources {
+        // A failed page is retried on the next timer. Do not starve the drain.
+        match schedule::run(&mut db, table, expected).await {
+            Ok(count) => scheduled = Some(count),
+            Err(error) => {
+                // Do not log database detail or a queue row.
+                let code = error
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|e| e.code())
+                    .map(|s| s.code())
+                    .unwrap_or("local");
+                eprintln!("[actor-refresh] sync schedule deferred code={code}");
+            }
+        }
+    }
+    let mut stats = actor::run(&db, limit, request).await?;
+    if sources.is_some() {
+        stats["scheduled"] = json!(scheduled);
+    }
+    send(&json!({"done":stats}))
 }
 
 pub fn ingest() -> Result<()> {

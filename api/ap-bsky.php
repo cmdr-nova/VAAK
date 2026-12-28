@@ -2594,6 +2594,14 @@ function ap_bsky_connect(int $ownerUserId, string $identifier, string $appPasswo
     }
     $now = gmdate('c');
     try {
+        // Claude: preserve progress on token renewal or a rename. A different
+        // DID must start with a silent backfill in the very same upsert.
+        $reset = '';
+        foreach (['notif_cursor', 'notif_seen_at', 'notif_polled_at'] as $column) {
+            if (ap_column_exists(ap_db(), 'bsky_sessions', $column)) {
+                $reset .= ", $column = CASE WHEN bsky_sessions.did = EXCLUDED.did THEN bsky_sessions.$column ELSE NULL END";
+            }
+        }
         $st = ap_db()->prepare(
             'INSERT INTO bsky_sessions (owner_user_id, handle, did, pds_host, access_jwt_enc, refresh_jwt_enc, connected_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2603,7 +2611,7 @@ function ap_bsky_connect(int $ownerUserId, string $identifier, string $appPasswo
                pds_host = EXCLUDED.pds_host,
                access_jwt_enc = EXCLUDED.access_jwt_enc,
                refresh_jwt_enc = EXCLUDED.refresh_jwt_enc,
-               updated_at = EXCLUDED.updated_at'
+               updated_at = EXCLUDED.updated_at' . $reset
         );
         $st->execute([$ownerUserId, $handle, $did, $pdsHost, $accessEnc, $refreshEnc, $now, $now]);
     } catch (Throwable $e) {
@@ -3921,23 +3929,29 @@ function ap_bsky_post_observation_touch(string $bskyUri, int $ownerUserId, ?PDO 
     }
 }
 
-/** Return connected VAAK owners who follow or own a Bluesky DID. */
+// Match the shared spooler's DID_RE and options_update size limit.
+function ap_bsky_jetstream_valid_did(?string $did): bool
+{
+    return $did !== null && strlen($did) <= 2048
+        && preg_match('/^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$/D', $did) === 1;
+}
+
+/** Recheck live membership even when another account keeps a DID subscribed. */
 function ap_bsky_jetstream_observer_ids(string $did, ?PDO $db = null): array
 {
-    $did = trim($did);
-    if (!str_starts_with($did, 'did:')) return [];
+    if (!ap_bsky_jetstream_valid_did($did)) return [];
     $db ??= ap_db();
     $owners = [];
     try {
-        $st = $db->prepare("SELECT DISTINCT owner_user_id FROM bsky_graph_sync WHERE kind = 'follow' AND target_did = ?
-            UNION SELECT owner_user_id FROM bsky_sessions WHERE did = ?");
-        $st->execute([$did, $did]);
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $owner) {
-            $owner = (int) $owner;
-            if ($owner > 0) $owners[$owner] = true;
+        static $sql;
+        $sql ??= file_get_contents(__DIR__ . '/sql/jetstream-observers.sql');
+        $st = $db->prepare("SELECT owner_user_id, owner_did FROM ($sql) edges WHERE did = ?");
+        $st->execute([$did]);
+        while ($row = $st->fetch(PDO::FETCH_NUM)) {
+            if (ap_bsky_jetstream_valid_did($row[1])) $owners[(int)$row[0]] = true;
         }
     } catch (Throwable $e) {
-        // The stream is optional; a missing relationship cache must not stop it.
+        return [];
     }
     return array_keys($owners);
 }
@@ -3956,7 +3970,8 @@ function ap_bsky_jetstream_own_session_owners(string $did, ?PDO $db = null): arr
     }
     $db ??= ap_db();
     try {
-        $st = $db->prepare('SELECT owner_user_id FROM bsky_sessions WHERE did = ?');
+        $st = $db->prepare('SELECT s.owner_user_id FROM bsky_sessions s
+            JOIN ap_users u ON u.id=s.owner_user_id WHERE s.did=? AND u.disabled_at IS NULL');
         $st->execute([$did]);
         $owners = [];
         foreach ($st->fetchAll(PDO::FETCH_COLUMN) ?: [] as $owner) {
@@ -16504,226 +16519,6 @@ function ap_bsky_reconcile_deleted_crossposts(int $ownerUserId, int $limit = 15)
 // ---------------------------------------------------------------------------
 
 /**
- * File watermark fallback when bsky_sessions lacks notif_* columns.
- *
- * @return array{cursor:?string,seen_at:?string,polled_at:?string}
- */
-function ap_bsky_notif_file_watermark(int $ownerUserId, ?array $set = null): array
-{
-    $dir = '/var/lib/mkultra/ap';
-    if (!is_dir($dir)) {
-        @mkdir($dir, 0750, true);
-    }
-    $path = $dir . '/bsky-notif-' . $ownerUserId . '.json';
-    if (is_array($set)) {
-        $payload = [
-            'cursor' => isset($set['cursor']) && is_string($set['cursor']) ? $set['cursor'] : null,
-            'seen_at' => isset($set['seen_at']) && is_string($set['seen_at']) ? $set['seen_at'] : null,
-            'polled_at' => isset($set['polled_at']) && is_string($set['polled_at']) ? $set['polled_at'] : gmdate('c'),
-        ];
-        @file_put_contents($path, json_encode($payload, JSON_UNESCAPED_SLASHES), LOCK_EX);
-        return $payload;
-    }
-    $raw = is_file($path) ? @file_get_contents($path) : false;
-    $j = is_string($raw) ? json_decode($raw, true) : null;
-    if (!is_array($j)) {
-        return ['cursor' => null, 'seen_at' => null, 'polled_at' => null];
-    }
-    return [
-        'cursor' => isset($j['cursor']) && is_string($j['cursor']) ? $j['cursor'] : null,
-        'seen_at' => isset($j['seen_at']) && is_string($j['seen_at']) ? $j['seen_at'] : null,
-        'polled_at' => isset($j['polled_at']) && is_string($j['polled_at']) ? $j['polled_at'] : null,
-    ];
-}
-
-/**
- * @return array{cursor:?string,seen_at:?string,polled_at:?string,has_columns:bool}
- */
-function ap_bsky_notif_watermark_get(int $ownerUserId): array
-{
-    $row = ap_bsky_session_row($ownerUserId);
-    if (is_array($row) && array_key_exists('notif_polled_at', $row)) {
-        return [
-            'cursor' => isset($row['notif_cursor']) && is_string($row['notif_cursor']) && $row['notif_cursor'] !== ''
-                ? $row['notif_cursor'] : null,
-            'seen_at' => isset($row['notif_seen_at']) && is_string($row['notif_seen_at']) && $row['notif_seen_at'] !== ''
-                ? $row['notif_seen_at'] : null,
-            'polled_at' => isset($row['notif_polled_at']) && is_string($row['notif_polled_at']) && $row['notif_polled_at'] !== ''
-                ? $row['notif_polled_at'] : null,
-            'has_columns' => true,
-        ];
-    }
-    $file = ap_bsky_notif_file_watermark($ownerUserId);
-    return $file + ['has_columns' => false];
-}
-
-function ap_bsky_notif_watermark_set(int $ownerUserId, ?string $cursor, ?string $seenAt, ?string $polledAt = null): void
-{
-    $polledAt = $polledAt ?? gmdate('c');
-    $wm = ap_bsky_notif_watermark_get($ownerUserId);
-    if (!empty($wm['has_columns'])) {
-        try {
-            $st = ap_db()->prepare(
-                'UPDATE bsky_sessions
-                 SET notif_cursor = ?, notif_seen_at = COALESCE(?, notif_seen_at), notif_polled_at = ?, updated_at = ?
-                 WHERE owner_user_id = ?'
-            );
-            $st->execute([$cursor, $seenAt, $polledAt, gmdate('c'), $ownerUserId]);
-            return;
-        } catch (Throwable $e) {
-            // Fall through to file watermark.
-        }
-    }
-    ap_bsky_notif_file_watermark($ownerUserId, [
-        'cursor' => $cursor,
-        'seen_at' => $seenAt ?? ($wm['seen_at'] ?? null),
-        'polled_at' => $polledAt,
-    ]);
-}
-
-/**
- * @param list<string>|null $reasons
- * @return array{ok:bool,error?:string,notifications?:list<array>,cursor?:?string,seenAt?:?string}
- */
-function ap_bsky_list_notifications(
-    int $ownerUserId,
-    int $limit = 40,
-    ?string $cursor = null,
-    ?array $reasons = null
-): array {
-    $tok = ap_bsky_access_token($ownerUserId, false);
-    if (empty($tok['ok'])) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-        if (empty($tok['ok'])) {
-            return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'Not connected')];
-        }
-    }
-    $row = ap_bsky_session_row($ownerUserId);
-    $pds = rtrim((string) ($row['pds_host'] ?? AP_BSKY_DEFAULT_PDS), '/');
-    $query = ['limit' => max(1, min(100, $limit))];
-    if (is_string($cursor) && $cursor !== '') {
-        $query['cursor'] = $cursor;
-    }
-    // Prefer client-side reason filter — repeated `reasons=` query encoding varies by host.
-    $allow = null;
-    if (is_array($reasons) && $reasons !== []) {
-        $allow = [];
-        foreach ($reasons as $r) {
-            $r = strtolower(trim((string) $r));
-            if ($r !== '') {
-                $allow[$r] = true;
-            }
-        }
-    }
-
-    $lastErr = 'Notification fetch failed';
-    $res = null;
-    foreach (ap_bsky_feed_hosts($pds) as $apiHost) {
-        $attempt = ap_bsky_xrpc(
-            $apiHost,
-            'app.bsky.notification.listNotifications',
-            'GET',
-            $query,
-            null,
-            (string) $tok['access'],
-            15
-        );
-        if (($attempt['status'] ?? 0) === 401) {
-            $tok = ap_bsky_access_token($ownerUserId, true);
-            if (empty($tok['ok'])) {
-                return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'Session expired')];
-            }
-            $attempt = ap_bsky_xrpc(
-                $apiHost,
-                'app.bsky.notification.listNotifications',
-                'GET',
-                $query,
-                null,
-                (string) $tok['access'],
-                15
-            );
-        }
-        if (!empty($attempt['ok']) && is_array($attempt['json'] ?? null)) {
-            $res = $attempt;
-            break;
-        }
-        $lastErr = (string) ($attempt['error'] ?? $lastErr);
-    }
-    if ($res === null) {
-        return ['ok' => false, 'error' => $lastErr];
-    }
-    $j = $res['json'];
-    $raw = is_array($j['notifications'] ?? null) ? $j['notifications'] : [];
-    $out = [];
-    foreach ($raw as $n) {
-        if (!is_array($n)) {
-            continue;
-        }
-        $reason = strtolower((string) ($n['reason'] ?? ''));
-        if ($allow !== null && !isset($allow[$reason])) {
-            continue;
-        }
-        $out[] = $n;
-    }
-    return [
-        'ok' => true,
-        'notifications' => $out,
-        'cursor' => isset($j['cursor']) && is_string($j['cursor']) ? $j['cursor'] : null,
-        'seenAt' => isset($j['seenAt']) && is_string($j['seenAt']) ? $j['seenAt'] : null,
-    ];
-}
-
-/**
- * @return array{ok:bool,error?:string}
- */
-function ap_bsky_update_seen(int $ownerUserId, ?string $seenAt = null): array
-{
-    $tok = ap_bsky_access_token($ownerUserId, false);
-    if (empty($tok['ok'])) {
-        $tok = ap_bsky_access_token($ownerUserId, true);
-        if (empty($tok['ok'])) {
-            return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'Not connected')];
-        }
-    }
-    $row = ap_bsky_session_row($ownerUserId);
-    $pds = rtrim((string) ($row['pds_host'] ?? AP_BSKY_DEFAULT_PDS), '/');
-    $body = ['seenAt' => $seenAt !== null && $seenAt !== '' ? $seenAt : gmdate('c')];
-    $lastErr = 'updateSeen failed';
-    foreach (ap_bsky_feed_hosts($pds) as $apiHost) {
-        // updateSeen is typically AppView-backed; try public API first for custom PDS.
-        $attempt = ap_bsky_xrpc(
-            $apiHost,
-            'app.bsky.notification.updateSeen',
-            'POST',
-            null,
-            $body,
-            (string) $tok['access'],
-            10
-        );
-        if (($attempt['status'] ?? 0) === 401) {
-            $tok = ap_bsky_access_token($ownerUserId, true);
-            if (empty($tok['ok'])) {
-                return ['ok' => false, 'error' => (string) ($tok['error'] ?? 'Session expired')];
-            }
-            $attempt = ap_bsky_xrpc(
-                $apiHost,
-                'app.bsky.notification.updateSeen',
-                'POST',
-                null,
-                $body,
-                (string) $tok['access'],
-                10
-            );
-        }
-        if (!empty($attempt['ok'])) {
-            return ['ok' => true];
-        }
-        $lastErr = (string) ($attempt['error'] ?? $lastErr);
-    }
-    return ['ok' => false, 'error' => $lastErr];
-}
-
-/**
  * Preview text for a liked/boosted Bluesky subject (our post).
  * Prefers local VAAK twin, then durable bsky_posts cache, then AppView getPosts.
  */
@@ -17882,140 +17677,6 @@ function ap_bsky_ingest_mention_thread_replies(int $ownerUserId, bool $pushNew =
     $out['skipped'] = (int) ($ing['skipped'] ?? 0);
     $out['ok'] = !empty($ing['ok']);
     return $out;
-}
-
-/**
- * Poll Bluesky notifications for one connected user and ingest into VAAK.
- *
- * @return array{ok:bool,error?:string,fetched?:int,inserted?:int,skipped?:int,pushed?:int,backfill?:bool}
- */
-function ap_bsky_poll_notifications(int $ownerUserId, int $limit = 50): array
-{
-    if ($ownerUserId < 1) {
-        return ['ok' => false, 'error' => 'bad owner'];
-    }
-    if (!ap_bsky_tab_enabled()) {
-        return ['ok' => false, 'error' => 'bluesky_tab disabled'];
-    }
-    if (ap_bsky_session_row($ownerUserId) === null) {
-        return ['ok' => false, 'error' => 'not connected'];
-    }
-
-    ap_bsky_migrate();
-    $wm = ap_bsky_notif_watermark_get($ownerUserId);
-    $isBackfill = ($wm['polled_at'] === null || $wm['polled_at'] === '');
-
-    $listed = ap_bsky_list_notifications(
-        $ownerUserId,
-        $limit,
-        null, // always take newest page; dedupe handles repeats
-        AP_BSKY_NOTIF_REASONS
-    );
-    if (empty($listed['ok'])) {
-        return ['ok' => false, 'error' => (string) ($listed['error'] ?? 'list failed')];
-    }
-    $notifs = is_array($listed['notifications'] ?? null) ? $listed['notifications'] : [];
-
-    // Ensure webpush + masto helpers are available for push + type mapping.
-    if (!function_exists('ap_webpush_notify_event')) {
-        $wp = __DIR__ . '/ap-webpush.php';
-        if (is_file($wp)) {
-            require_once $wp;
-        }
-    }
-    if (!function_exists('ap_masto_mention_notif_type')) {
-        $ent = __DIR__ . '/ap-masto-entities.php';
-        if (is_file($ent)) {
-            require_once __DIR__ . '/ap-r2.php';
-            require_once $ent;
-        }
-    }
-
-    $ing = ap_bsky_ingest_notifications($ownerUserId, $notifs, !$isBackfill);
-    $threadIng = ['inserted' => 0, 'skipped' => 0, 'scanned' => 0];
-    if (!$isBackfill) {
-        try {
-            $threadIng = ap_bsky_ingest_mention_thread_replies($ownerUserId, true);
-        } catch (Throwable $e) {
-            error_log('[ap-bsky] mention thread replies: ' . $e->getMessage());
-        }
-    }
-    $seenAt = gmdate('c');
-    ap_bsky_notif_watermark_set(
-        $ownerUserId,
-        isset($listed['cursor']) && is_string($listed['cursor']) ? $listed['cursor'] : ($wm['cursor'] ?? null),
-        $seenAt,
-        $seenAt
-    );
-    // Best-effort: mark Bluesky side seen so their app unread badge clears too.
-    ap_bsky_update_seen($ownerUserId, $seenAt);
-
-    return [
-        'ok' => true,
-        'fetched' => count($notifs),
-        'inserted' => (int) ($ing['inserted'] ?? 0) + (int) ($threadIng['inserted'] ?? 0),
-        'skipped' => (int) ($ing['skipped'] ?? 0) + (int) ($threadIng['skipped'] ?? 0),
-        'pushed' => (int) ($ing['pushed'] ?? 0),
-        'thread_scanned' => (int) ($threadIng['scanned'] ?? 0),
-        'backfill' => $isBackfill,
-        'errors' => $ing['errors'] ?? [],
-    ];
-}
-
-/**
- * Poll every connected Bluesky session.
- *
- * @return array{ok:bool,users:int,inserted:int,pushed:int,errors:list<string>}
- */
-function ap_bsky_poll_all_notifications(int $limit = 50): array
-{
-    ap_bsky_migrate();
-    $users = 0;
-    $inserted = 0;
-    $pushed = 0;
-    $errors = [];
-    try {
-        $rows = ap_db()->query('SELECT owner_user_id FROM bsky_sessions ORDER BY owner_user_id ASC')->fetchAll();
-    } catch (Throwable $e) {
-        return ['ok' => false, 'users' => 0, 'inserted' => 0, 'pushed' => 0, 'errors' => [$e->getMessage()]];
-    }
-    foreach ($rows as $row) {
-        $uid = (int) ($row['owner_user_id'] ?? 0);
-        if ($uid < 1) {
-            continue;
-        }
-        $users++;
-        // Per-account Bluesky time cap so one slow account cannot hold the cron lock.
-        $ownBudget = ap_bsky_budget_remaining() === null;
-        if ($ownBudget) {
-            ap_bsky_budget_begin(AP_BSKY_NOTIF_POLL_BUDGET);
-        }
-        try {
-            $res = ap_bsky_poll_notifications($uid, $limit);
-        } finally {
-            if ($ownBudget) {
-                ap_bsky_budget_clear();
-            }
-        }
-        if (empty($res['ok'])) {
-            $errors[] = 'user ' . $uid . ': ' . (string) ($res['error'] ?? 'fail');
-            continue;
-        }
-        $inserted += (int) ($res['inserted'] ?? 0);
-        $pushed += (int) ($res['pushed'] ?? 0);
-        foreach ($res['errors'] ?? [] as $err) {
-            if (is_string($err) && $err !== '') {
-                $errors[] = 'user ' . $uid . ': ' . $err;
-            }
-        }
-    }
-    return [
-        'ok' => $errors === [],
-        'users' => $users,
-        'inserted' => $inserted,
-        'pushed' => $pushed,
-        'errors' => $errors,
-    ];
 }
 
 /** Home-only current local-mirror provenance; never XRPC or cached permissions. */

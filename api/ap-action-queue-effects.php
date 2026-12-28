@@ -63,6 +63,47 @@ function ap_action_queue_is_own_object(string $objectId): bool
         && ($objectId === $actorId || str_starts_with($objectId, $actorId . '/'));
 }
 
+// Claude: the local graph change already committed. Never call a helper that
+// deletes follows here. Recheck the lease and any refollow after actor lookup.
+function ap_action_moderation_undo(array $row, array $payload): array
+{
+    if (!function_exists('ap_identity_for_local_actor')) require_once __DIR__ . '/ap-inbox.php';
+    $local = ap_local_actor_id();
+    $target = $row['target_key'];
+    if ($payload['moderation_undo'] !== $local || !str_starts_with($target, 'https://')
+        || str_starts_with($target, 'https://mkultra.monster/users/')) {
+        return ['ok'=>false,'error'=>'Invalid moderation Undo identity.'];
+    }
+    $live = ap_db()->prepare("SELECT 1 FROM ap_action_queue q JOIN ap_users u ON u.id=q.owner_user_id
+        WHERE q.id=? AND q.revision=? AND q.status='processing' AND q.claimed_at=?
+        AND u.actor_id=? AND u.disabled_at IS NULL AND NOT EXISTS (
+            SELECT 1 FROM following WHERE owner_actor_id=? AND actor_id IN (?,?))");
+    $eligible = static function () use ($live,$row,$local,$target): bool {
+        $live->execute([$row['id'],$row['revision'],$row['claimed_at'],$local,$local,$target,$target.'/']);
+        return (bool)$live->fetchColumn();
+    };
+    if (!$eligible()) return ['ok'=>true];
+    $ident = ap_identity_for_local_actor($local);
+    if (($ident['id'] ?? null) !== $local) return ['ok'=>false,'error'=>'Undo signer unavailable.'];
+    $doc = ap_fetch_actor_doc($target);
+    if (!is_array($doc) || rtrim((string)($doc['id'] ?? ''),'/') !== $target) {
+        return ['ok'=>false,'error'=>'Undo actor unavailable.'];
+    }
+    $inbox = ap_resolve_personal_inbox_from_actor_doc($doc) ?: ap_resolve_inbox_from_actor_doc($doc);
+    if (!$inbox || !str_starts_with($inbox,'https://')) return ['ok'=>false,'error'=>'Undo inbox unavailable.'];
+    $suffix = 'moderation-' . (int)$row['id'] . '-' . (int)$row['revision'];
+    $follow = (string)($payload['follow_id'] ?? '');
+    if (!str_starts_with($follow,$local.'/follows/')) $follow = $local.'/follows/'.$suffix;
+    $undo = [
+        '@context'=>'https://www.w3.org/ns/activitystreams', 'type'=>'Undo',
+        'id'=>$local.'/undos/'.$suffix, 'actor'=>$local, 'to'=>[$target],
+        'object'=>['type'=>'Follow','id'=>$follow,'actor'=>$local,'object'=>$target],
+    ];
+    if (!$eligible()) return ['ok'=>true];
+    return ap_deliver_signed_json($inbox,$undo,$ident['key_id'],$ident['priv'],5.0)
+        ? ['ok'=>true] : ['ok'=>false,'error'=>'Moderation Undo delivery failed.'];
+}
+
 /** @return array{ok:bool,error?:string,receipt?:array} */
 function ap_action_queue_execute(array $row, array $payload, array $receipt): array
 {
@@ -74,6 +115,9 @@ function ap_action_queue_execute(array $row, array $payload, array $receipt): ar
     $target = (string) $row['target_key'];
 
     try {
+        if ($platform === 'fedi' && $kind === 'follow' && !$want && isset($payload['moderation_undo'])) {
+            return ap_action_moderation_undo($row, $payload);
+        }
         if ($platform === 'bsky') {
             require_once __DIR__ . '/ap-bsky.php';
             if ($kind === 'like' || $kind === 'boost') {
@@ -337,7 +381,8 @@ function ap_action_queue_apply_claim(PDO $db, int $id, int $revision, string $le
             $revision, $row['receipt_json'] ?? '']);
         $outcome = 'superseded';
     }
-    if ($ok) ap_action_queue_clear_caches((int) $row['owner_user_id'], (string) $row['platform']);
+    // Server moderation invalidated local caches at commit, once per block.
+    if ($ok && !isset($payload['moderation_undo'])) ap_action_queue_clear_caches((int) $row['owner_user_id'], (string) $row['platform']);
     return $outcome;
 }
 

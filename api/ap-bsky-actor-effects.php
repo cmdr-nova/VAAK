@@ -23,30 +23,18 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
         $limit = ap_worker_backpressure_limit('bsky-refresh', $limit, $pending);
     }
     $now = gmdate('c');
-    // Keep HTML-profile repost state canonical even when the user undoes a
-    // repost directly in Bluesky rather than through VAAK. The enqueue helper
-    // applies a five-minute cooldown and coalesces pending work.
-    try {
-        foreach ($db->query('SELECT owner_user_id FROM bsky_sessions')->fetchAll(PDO::FETCH_COLUMN) ?: [] as $sessionOwner) {
-            $uid = (int) $sessionOwner;
-            ap_bsky_background_sync_enqueue($uid, 'reposts');
-            // Lists deleted or unsubscribed in the Bluesky app must stop
-            // applying even when nobody opens Lists or Mod Lists in VAAK.
-            ap_bsky_background_sync_enqueue($uid, 'lists', false, 900);
-            // Wafrn-style: keep local Bluesky follow/follower graph warm for HTML profiles.
-            if (function_exists('ap_bsky_follow_sync_enqueue')) {
-                ap_bsky_follow_sync_enqueue($uid, $db);
-            }
-        }
-    } catch (Throwable $e) {
-        error_log('[ap-bsky] repost reconciliation enqueue failed: ' . $e->getMessage());
-    }
+    // Claude: the same Rust process schedules the three periodic collections
+    // before claiming. Older binaries decline --sync-sources before any write.
     $stats['cpu_ms']['setup'] = (int) round($cpuNow() - $cpuMark);
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql' && getenv('VAAK_RUST_ACTOR_REFRESH') !== '0') {
-        $identity = $db->query("SELECT pg_backend_pid(), 'bsky_actor_refresh_queue'::regclass::oid")->fetch(PDO::FETCH_NUM);
-        $rust = ap_rust_worker_exchange('actor-refresh', [
-            '--limit', (string) $limit, '--backend', (string) $identity[0], '--table', (string) $identity[1],
-        ], static function (array $job) use (&$stats, $cpuNow): string {
+        $identity = $db->query("SELECT pg_backend_pid(), 'bsky_actor_refresh_queue'::regclass::oid,
+            to_regclass('bsky_sessions')::oid, to_regclass('ap_users')::oid")->fetch(PDO::FETCH_NUM);
+        $args = ['--limit', (string)$limit, '--backend', (string)$identity[0], '--table', (string)$identity[1]];
+        if ($identity[2] && $identity[3]) {
+            $args[] = '--sync-sources';
+            $args[] = $identity[2] . ',' . $identity[3];
+        }
+        $rust = ap_rust_worker_exchange('actor-refresh', $args, static function (array $job) use (&$stats, $cpuNow): string {
             try {
                 ap_bsky_actor_refresh_apply($job['owner'], $job['reference'], $job['op'], $stats, $cpuNow);
                 return 'ok';
@@ -55,9 +43,23 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
                 return 'failed';
             }
         });
-        if ($rust !== null) return $rust + ['cpu_ms' => $stats['cpu_ms'], 'rust' => true];
+        if ($rust !== null) {
+            if (!isset($rust['scheduled'])) error_log('[ap-bsky] periodic schedule deferred');
+            return $rust + ['cpu_ms' => $stats['cpu_ms'], 'rust' => true];
+        }
     }
     // Rollback path for a disabled or unavailable binary and SQLite diagnostics.
+    try {
+        require_once __DIR__ . '/ap-bsky-warm-plan.php';
+        foreach (ap_bsky_active_owners($db, ap_bsky_owner_ceiling($db), false) as $uid) {
+            ap_bsky_background_sync_enqueue($uid, 'reposts');
+            ap_bsky_background_sync_enqueue($uid, 'lists', false, 900);
+            ap_bsky_follow_sync_enqueue($uid, $db);
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-bsky] periodic schedule deferred ' . get_class($e));
+    }
+    $stats['cpu_ms']['setup'] = (int) round($cpuNow() - $cpuMark);
     $stale = gmdate('c', time() - 600);
     $staleJobs = $db->prepare("SELECT owner_user_id, actor_ref, attempts FROM bsky_actor_refresh_queue WHERE status = 'processing' AND locked_at < ?");
     $staleJobs->execute([$stale]);

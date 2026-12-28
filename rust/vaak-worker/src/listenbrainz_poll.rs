@@ -1,4 +1,4 @@
-//! One child per nonempty cron batch. PHP retains the account identity,
+//! One child per cron batch. PHP retains the account identity,
 //! guarded transport, pacing, metadata sanitizer and conditional SQL write.
 use crate::worker_bridge::{exchange, read, send};
 use anyhow::{ensure, Context, Result};
@@ -71,12 +71,61 @@ fn poll(row: &Value, mut get: impl FnMut(&str) -> Result<Value>) -> Result<Value
     Ok(json!({"update":update,"rate_limited":0}))
 }
 
-pub fn run() -> Result<()> {
+// Release the connection before pacing or HTTP. Only short-lived row
+// versions and local owner IDs cross the pipe, never linked usernames.
+pub async fn due(
+    backend: i32,
+    table: i64,
+    users: i64,
+    now: i64,
+    limit: i64,
+) -> Result<Vec<(i64, String)>> {
+    ensure!((1..=100).contains(&limit), "invalid poll limit");
+    let mut db = crate::worker_bridge::connect(backend, table, "ap_listenbrainz_links").await?;
+    let tx = db.build_transaction().read_only(true).start().await?;
+    tx.batch_execute("LOCK TABLE ap_listenbrainz_links, ap_users IN ACCESS SHARE MODE")
+        .await?;
+    let same: bool = tx
+        .query_one(
+            "SELECT 'ap_listenbrainz_links'::regclass::oid::bigint=$1
+       AND 'ap_users'::regclass::oid::bigint=$2",
+            &[&table, &users],
+        )
+        .await?
+        .try_get(0)?;
+    ensure!(same, "poll sources changed");
+    let rows = tx
+        .query(
+            "SELECT l.owner_user_id::bigint,l.xmin::text
+        FROM ap_listenbrainz_links l JOIN ap_users u ON u.id=l.owner_user_id
+        WHERE l.next_fetch_at <= $1 AND u.disabled_at IS NULL AND l.owner_user_id > 0
+        ORDER BY l.next_fetch_at,l.owner_user_id LIMIT $2",
+            &[&now, &limit],
+        )
+        .await?;
+    tx.commit().await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
+pub fn run(due: Option<Vec<(i64, String)>>) -> Result<()> {
     send(json!({"ready":1}))?;
     ensure!(read()?.trim() == "ok", "adapter declined");
     let mut polled = 0;
-    while polled < 100 {
-        let row = exchange(json!({"op":"next"}))?;
+    for i in 0..100 {
+        let request = if let Some(batch) = &due {
+            let Some((owner, version)) = batch.get(i) else {
+                break;
+            };
+            json!({"op":"next","owner":owner,"version":version})
+        } else {
+            json!({"op":"next"})
+        };
+        let row = exchange(request)?;
+        if row.is_null() && due.is_some() {
+            continue;
+        }
         if row.is_null() {
             break;
         }

@@ -5,7 +5,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/migration-reference-functions.php';
 reference_load(dirname(__DIR__) . '/ap-db.php', [
     'ap_outbox_prefix_pattern', 'ap_mention_interaction_object_id',
-    'ap_mention_soft_delete_interaction', 'ap_block_apply_side_effects', 'ap_block_undo_side_effects',
+    'ap_mention_soft_delete_interaction', 'ap_block_sever_following', 'ap_block_apply_side_effects', 'ap_block_undo_side_effects',
 ]);
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_at_uri_from_https', 'ap_bsky_cached_at_uri_for_web_url', 'ap_bsky_own_posts_backfill_maybe_enqueue',
@@ -14,10 +14,6 @@ function ap_db(): PDO { return $GLOBALS['db']; }
 function ap_db_now(): string { return '2026-12-25T00:00:00Z'; }
 function ap_bsky_crossposts_migrate(): void {}
 function ap_bsky_own_posts_backfill_enqueue(int $owner, string $did): void { $GLOBALS['enqueued'][] = [$owner, $did]; }
-function ap_instance_unfollow_pairs_background(array $pairs): array {
-    $GLOBALS['pairs'] = $pairs;
-    return ['attempted' => count($pairs)];
-}
 function isolation_check(bool $ok, string $case): void {
     if (!$ok) throw new RuntimeException($case);
     $GLOBALS['checks']++;
@@ -26,10 +22,15 @@ $checks = 0;
 $db = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $db->exec('CREATE TABLE mentions(actor_id TEXT, object_id TEXT, deleted_at TEXT);
     CREATE TABLE followers(host TEXT);
-    CREATE TABLE following(host TEXT, owner_actor_id TEXT, actor_id TEXT);
+    CREATE TABLE following(host TEXT, owner_actor_id TEXT, actor_id TEXT, follow_activity_id TEXT);
+    CREATE TABLE ap_users(id INTEGER PRIMARY KEY, actor_key TEXT, actor_id TEXT);
     CREATE TABLE bsky_posts(bsky_uri TEXT, author_handle TEXT);
     CREATE TABLE bsky_crossposts(bsky_uri TEXT);
     CREATE TABLE bsky_actor_refresh_queue(owner_user_id INTEGER, actor_ref TEXT)');
+preg_match('/CREATE TABLE IF NOT EXISTS ap_action_queue \(.*?\);/s',file_get_contents(dirname(__DIR__).'/ap-db.php'),$schema);
+$db->exec($schema[0]);
+$local = 'https://mkultra.monster/users/a_b';
+$db->prepare('INSERT INTO ap_users VALUES(7,?,?)')->execute(['a_b',$local]);
 $actor = 'https://remote.example/users/someone';
 $note = 'https://mkultra.monster/users/a_b/notes/p!ct%20';
 $insert = $db->prepare('INSERT INTO mentions VALUES(?,?,NULL)');
@@ -42,16 +43,35 @@ isolation_check($db->query('SELECT object_id FROM mentions WHERE deleted_at IS N
 
 foreach (['a_b.example', 'sub.a_b.example', 'axb.example', 'sub.axb.example'] as $host) {
     $db->prepare('INSERT INTO followers VALUES (?)')->execute([$host]);
-    $db->prepare('INSERT INTO following VALUES (?,?,?)')->execute([$host, 'local', "https://$host/u"]);
+    $db->prepare('INSERT INTO following VALUES (?,?,?,?)')->execute([$host,$local,"https://$host/u",$local.'/follows/1']);
     $insert->execute(["https://$host/u", 'object']);
 }
+$db->beginTransaction();
 $result = ap_block_apply_side_effects('domain', 'a_b.example');
 isolation_check($result['followers_removed'] === 2 && $result['following_removed'] === 2, 'moderation scope');
-isolation_check(array_column($pairs, 'target') === ['https://a_b.example/u', 'https://sub.a_b.example/u'], 'unfollow scope');
+$db->commit();
+$jobs = $db->query('SELECT * FROM ap_action_queue ORDER BY target_key')->fetchAll(PDO::FETCH_ASSOC);
+isolation_check($result['unfollow_queued'] === 2 && array_column($jobs,'owner_user_id') === [7,7], 'queue owner');
+isolation_check(json_decode($jobs[0]['payload_json'],true) === ['moderation_undo'=>$local,'follow_id'=>$local.'/follows/1'], 'Undo payload');
+isolation_check(array_column($jobs, 'target_key') === ['https://a_b.example/u', 'https://sub.a_b.example/u'], 'unfollow scope');
 isolation_check($result['mentions_hidden'] === 2, 'domain mention scope');
 $db->exec("UPDATE mentions SET deleted_at='earlier' WHERE actor_id='https://axb.example/u'");
 isolation_check(ap_block_undo_side_effects('domain', 'a_b.example')['mentions_restored'] === 2, 'unblock scope');
 isolation_check($db->query("SELECT deleted_at FROM mentions WHERE actor_id='https://axb.example/u'")->fetchColumn() === 'earlier', 'unrelated mention remains hidden');
+
+// A second block replaces an old revision only if the domain write commits.
+$target = 'https://a_b.example/u';
+$db->prepare('INSERT INTO following VALUES (?,?,?,?)')->execute(['a_b.example',$local,$target,$local.'/follows/2']);
+$db->prepare('INSERT INTO following VALUES (?,?,?,?)')->execute(['a_b.example',$local,'https://bsky.app/profile/did:plc:fixture',null]);
+$db->prepare('INSERT INTO following VALUES (?,?,?,?)')->execute(['a_b.example','https://mkultra.monster/users/axb',$target,null]);
+$db->beginTransaction();
+$retry = ap_block_apply_side_effects('domain','a_b.example');
+isolation_check($retry['following_removed']===3 && $retry['unfollow_queued']===1, 'skip Bluesky and unknown owners');
+$changed = $db->query('SELECT * FROM ap_action_queue WHERE revision=2')->fetch(PDO::FETCH_ASSOC);
+isolation_check($changed['target_key']===$target && json_decode($changed['payload_json'],true)['follow_id']===$local.'/follows/2','replace follow revision');
+$db->rollBack();
+isolation_check($db->query('SELECT max(revision) FROM ap_action_queue')->fetchColumn()===1 &&
+    $db->query("SELECT count(*) FROM following WHERE host='a_b.example'")->fetchColumn()===3,'rollback preserves follows and queue');
 
 require_once __DIR__ . '/bsky-handle-fixture.php';
 fixture_bsky_handle('user.example', 'did:plc:user');

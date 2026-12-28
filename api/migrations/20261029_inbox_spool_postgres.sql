@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS ap_inbox_spool (
     claimed_at TIMESTAMPTZ,
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at TIMESTAMPTZ,
+    follow_progress JSONB,
+    delivery_receipts JSONB,
     result TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ap_inbox_spool_pending

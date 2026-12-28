@@ -46,18 +46,6 @@ if (!ap_listenbrainz_table_ready($db)) {
     exit(0);
 }
 
-$now = time();
-$st = $db->prepare(
-    'SELECT l.* FROM ap_listenbrainz_links l
-     INNER JOIN ap_users u ON u.id = l.owner_user_id
-     WHERE l.next_fetch_at <= ? AND u.disabled_at IS NULL
-     ORDER BY l.next_fetch_at ASC, l.owner_user_id ASC
-     LIMIT ' . $limit
-);
-$st->execute([$now]);
-$rows = $st->fetchAll(PDO::FETCH_ASSOC);
-
-if (!$rows) exit(0);
 require_once __DIR__ . '/ap-listenbrainz-poll.php';
 
 $lastCall = 0.0;
@@ -67,8 +55,7 @@ $pause = static function () use (&$lastCall): void {
         usleep((int) ceil($wait * 1000000));
     }
 };
-$get = static function (string $path) use (&$lastCall, $pause): array {
-    $pause();
+$get = static function (string $path) use (&$lastCall): array {
     $lastCall = microtime(true);
     return ap_listenbrainz_http_get($path);
 };
@@ -79,7 +66,7 @@ $store = static function (array $row, array $result) use ($db, &$polled, &$error
     $userId = (int) $row['owner_user_id'];
     $username = (string) $row['lb_username'];
     try {
-        ap_listenbrainz_store_poll($db, $userId, $username, $result['update']);
+        ap_listenbrainz_store_poll($db, $userId, $username, $result['update'], $row['revision']);
     } catch (Throwable $e) {
         error_log('[listenbrainz] store failed for user ' . $userId . ': ' . $e->getMessage());
     }
@@ -91,14 +78,7 @@ $store = static function (array $row, array $result) use ($db, &$polled, &$error
         fwrite(STDERR, '[listenbrainz] rate limited, reset in ' . $result['rate_limited'] . "s\n");
     }
 };
-$rust = ap_listenbrainz_rust_batch($rows, $get, $store, 'time');
-if ($rust === null) {
-    foreach ($rows as $row) {
-        $result = ap_listenbrainz_poll($row, time(), $get, $pause);
-        $store($row, $result);
-        if ($result['rate_limited'] > 0) break;
-    }
-}
+ap_listenbrainz_run_due($db, $limit, time(), $get, $store, $pause);
 if ($polled > 0 && $errors > 0) {
     fwrite(STDERR, '[listenbrainz] polled ' . $polled . ', errors ' . $errors . "\n");
 }

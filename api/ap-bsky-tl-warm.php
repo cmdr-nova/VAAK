@@ -78,39 +78,17 @@ try {
 
     ap_bsky_posts_migrate();
 
-    $owners = [];
-    if ($userId > 0) {
-        $owners = [['owner_user_id' => $userId]];
-    } else {
-        $owners = ap_db()->query(
-            'SELECT owner_user_id FROM bsky_sessions ORDER BY owner_user_id ASC'
-        )->fetchAll() ?: [];
-        // Rotate a small slice each 5-minute tick so warm work does not stampede
-        // AppView while someone is browsing Home / Notifications.
-        if ($maxUsers > 0 && count($owners) > $maxUsers) {
-            $tick = (int) floor(time() / 300);
-            $offset = $tick % count($owners);
-            $owners = array_merge(array_slice($owners, $offset), array_slice($owners, 0, $offset));
-            $owners = array_slice($owners, 0, $maxUsers);
-            fwrite(STDOUT, sprintf(
-                "[%s] bsky_tl_warm rotate tick=%d offset=%d slice=%d\n",
-                gmdate('c'),
-                $tick,
-                $offset,
-                count($owners)
-            ));
-        }
-    }
+    require_once __DIR__ . '/ap-bsky-warm-plan.php';
+    $db = ap_db();
+    $owners = ap_bsky_warm_targets($db, $userId, $maxUsers, intdiv(time(), 300));
 
     $users = 0;
     $upserted = 0;
     $errors = 0;
 
-    foreach ($owners as $row) {
-        $uid = (int) ($row['owner_user_id'] ?? 0);
-        if ($uid < 1) {
-            continue;
-        }
+    foreach ($owners as $uid) {
+        $did = ap_bsky_warm_identity($db, $uid);
+        if ($did === null) continue;
         $users++;
         try {
             $tl = ap_bsky_get_timeline($uid, $limit, null);
@@ -124,16 +102,11 @@ try {
                 $errors++;
                 continue;
             }
+            if (ap_bsky_warm_identity($db, $uid) !== $did) continue;
             $feed = is_array($tl['feed'] ?? null) ? $tl['feed'] : [];
             $source = (string) ($tl['source'] ?? 'home');
-            if ($feed === [] && $source !== 'author') {
-                $own = ap_bsky_get_author_feed($uid, $limit, null);
-                if (!empty($own['ok']) && is_array($own['feed'] ?? null)) {
-                    $feed = $own['feed'];
-                    $source = 'author';
-                    $tl = $own;
-                }
-            }
+            // ap_bsky_get_timeline already tried the author feed on an
+            // empty head. Do not repeat that XRPC call for empty accounts.
             // One saved feed per owner per 15 min (gate in Redis), so Home's
             // Bluesky recommendations also draw on feeds nobody opened.
             $feedExtra = 0;
@@ -158,6 +131,7 @@ try {
             }
             $n = 0;
             if (!$dryRun) {
+                if ($feedSample && ap_bsky_warm_identity($db, $uid) !== $did) continue;
                 foreach ($feed as $item) {
                     if (!is_array($item)) {
                         continue;
@@ -166,6 +140,7 @@ try {
                     $n++;
                 }
                 // Refresh short head file cache for snappy next paint.
+                if (ap_bsky_warm_identity($db, $uid) !== $did) continue;
                 $cacheKey = ap_bsky_tl_cache_key($uid, 'following', null, false);
                 ap_bsky_tl_cache_put(
                     $cacheKey,
@@ -195,9 +170,9 @@ try {
         } catch (Throwable $e) {
             $errors++;
             fwrite(STDERR, sprintf("[%s] bsky_tl_warm user=%d error %s\n", gmdate('c'), $uid, $e->getMessage()));
-        }
-        if ($sleepMs > 0) {
-            usleep($sleepMs * 1000);
+        } finally {
+            // Keep pacing even on an upstream error or a changed link.
+            if ($sleepMs > 0) usleep($sleepMs * 1000);
         }
     }
 
