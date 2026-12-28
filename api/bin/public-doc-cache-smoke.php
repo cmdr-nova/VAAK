@@ -113,6 +113,26 @@ $localActor = [
     'attachment'=>[['type'=>'PropertyValue','name'=>'Link','value'=>'example']],
 ];
 $_SERVER['HTTP_USER_AGENT'] = 'facebookexternalua/1.1';
+$metaAccept = 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"';
+$metaHeaders = ap_public_doc_threads_actor_headers($id, $metaAccept, '"test"');
+$check($metaHeaders === [
+    'Content-Type: application/activity+json; charset=utf-8',
+    'Cache-Control: private, no-store',
+    'Vary: Accept, User-Agent, Signature',
+    'ETag: W/"test"',
+], 'Mastodon-compatible actor headers for the observed Threads request');
+$check(ap_public_doc_threads_actor_headers($id, str_replace('; profile=', ';PROFILE = ', $metaAccept), '"test"') === $metaHeaders, 'parameter spacing and case');
+foreach ([$noteId, $id.'/featured', $id.'/inbox', 'https://remote.example/users/test'] as $otherId) {
+    $check(!ap_public_doc_threads_actor_headers($otherId, $metaAccept, '"test"'), 'no actor headers for '.$otherId);
+}
+foreach (['application/ld+json', 'application/ld+json; profile="other"', $metaAccept.';q=0', $metaAccept.', application/activity+json;q=0', 'text/html', '*/*'] as $otherAccept) {
+    $check(!ap_public_doc_threads_actor_headers($id, $otherAccept, '"test"'), 'no override for '.$otherAccept);
+}
+foreach (['Mastodon', 'Pleroma', 'Akkoma', 'facebookexternalhit', 'Wafrn'] as $otherAgent) {
+    $_SERVER['HTTP_USER_AGENT'] = $otherAgent;
+    $check(!ap_public_doc_threads_actor_headers($id, $metaAccept, '"test"'), 'original headers for '.$otherAgent);
+}
+$_SERVER['HTTP_USER_AGENT'] = 'facebookexternalua/1.1';
 $threadsKey = ap_public_doc_cache_key($id);
 $check($threadsKey !== $publicKey && $threadsKey !== $pleromaKey, 'Threads has its own actor key');
 $check(ap_public_doc_cache_key($noteId) === ap_public_doc_cache_key($noteId,true), 'no extra note variant');
