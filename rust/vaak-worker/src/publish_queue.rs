@@ -1,4 +1,4 @@
-//! The PHP parent owns the launcher lock, backpressure and all network
+//! The PHP parent owns the launcher lock and all network
 //! effects. Only a row ID and its claim timestamp cross the pipe to PHP.
 use crate::worker_bridge::{connect, exchange, read, send};
 use anyhow::{ensure, Result};
@@ -21,10 +21,13 @@ fn failure(attempts: i32) -> (&'static str, i64) {
     (state, (15_i64 << attempts.clamp(0, 8)).min(3600))
 }
 
-pub async fn run(backend: i32, table: i64, limit: usize) -> Result<()> {
+pub async fn run(backend: i32, table: i64, limit: usize, backpressure: bool) -> Result<()> {
     let db = connect(backend, table, "ap_publish_delivery_queue").await?;
     send(json!({"ready":1}))?;
     ensure!(read()?.trim() == "ok", "adapter declined");
+    let (limit, pressured) = crate::queue_budget::Queue::Publications
+        .budget(&db, limit, backpressure)
+        .await?;
     let now = stamp(0);
     db.execute(
         "UPDATE ap_publish_delivery_queue SET
@@ -82,6 +85,9 @@ pub async fn run(backend: i32, table: i64, limit: usize) -> Result<()> {
         for k in ["claimed", key] {
             stats[k] = json!(stats[k].as_u64().unwrap() + 1);
         }
+    }
+    if pressured {
+        stats["backpressure"] = json!(true);
     }
     send(json!({"done":stats}))
 }

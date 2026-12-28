@@ -43,6 +43,7 @@ try {
     require_once __DIR__ . '/ap-r2.php';
     require_once __DIR__ . '/ap-bsky.php';
 
+    require_once __DIR__ . '/ap-bsky-retry-effects.php';
     $stats = ap_bsky_crosspost_retry_worker_run($limit);
     fwrite(STDOUT, sprintf(
         "[%s] bsky_crosspost_retry claimed=%d ok=%d failed=%d skipped=%d dead=%d\n",

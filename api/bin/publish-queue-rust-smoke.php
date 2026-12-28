@@ -15,7 +15,11 @@ function ap_db(): PDO { return $GLOBALS['db']; }
 function ap_actor_key_paths(): void {}
 function ap_request_actor_set($key): void {}
 function ap_log($msg): void {}
-function ap_worker_backpressure_limit($kind, $limit, $pending): int { return min($limit, $GLOBALS['cap']); }
+require_once __DIR__.'/migration-reference-functions.php';
+reference_load(dirname(__DIR__).'/ap-redis.php', ['ap_worker_backpressure_limit']);
+function ap_redis_metric_inc(string $metric, int $amount = 1): void {
+    if ($metric === 'worker_backpressure') $GLOBALS['pressureMetrics'] += $amount;
+}
 function ap_deliver_public_activity($activity): array {
     $note = $activity['object']['id'];
     $GLOBALS['effects'][] = ['public',$GLOBALS['vaak_owner_id'],$note];
@@ -66,11 +70,14 @@ foreach (['php','rust'] as $engine) {
         UPDATE ap_publish_delivery_queue SET next_attempt_at='$later' WHERE note_id='delayed';
         UPDATE ap_publish_delivery_queue SET payload_json='{' WHERE note_id='invalid';
         UPDATE ap_publish_delivery_queue SET payload_json='{}' WHERE note_id='missing'");
-    $cap=1;
-    $stats=ap_publish_delivery_worker_run(50);
+    $pressureMetrics = 0;
+    $db->exec("INSERT INTO ap_publish_delivery_queue(owner_user_id,note_id,payload_json,next_attempt_at,created_at,updated_at)
+        SELECT 33,'pressure-'||i,'{}','2999','','' FROM generate_series(1,1000) i");
+    $stats = ap_publish_delivery_worker_run(3);
+    verify_publish($pressureMetrics === 1 && !isset($stats['backpressure']), 'pressure metric exactly once');
+    $db->exec("DELETE FROM ap_publish_delivery_queue WHERE owner_user_id=33");
     verify_publish(($stats['engine']??'')===$engine && $stats['claimed']===1 && $stats['succeeded']===1,'engine, pressure limit');
     verify_publish($effects===[['public',1,'public'],['mirror',1,'public']],'priority and mirror');
-    $cap=50;
     $stats=ap_publish_delivery_worker_run(50);
     $rows=$read();
     verify_publish($stats['superseded']===1 && $rows['replaced']['status']==='processing' && !str_contains($rows['replaced']['payload_json'],'fedi_done'),'superseded checkpoint');

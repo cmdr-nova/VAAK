@@ -450,52 +450,29 @@ function ap_phyrian_apply_decay_row(array $row): array
     $new = max(0, $old - ($days * AP_PHYRIAN_DAILY_DECAY));
     $newLast = gmdate('c', $lastDecay + ($days * 86400));
     try {
-        ap_db()->prepare(
-            'UPDATE phyrian_players
+        // A check-in, exchange or scheduled decay may have won since the
+        // read. Never write a stale resonance or move the clock backwards.
+        $write = ap_db()->prepare(
+            "UPDATE phyrian_players
              SET resonance = ?, last_decay_at = ?, updated_at = NOW()
-             WHERE owner_user_id = ?'
-        )->execute([$new, $newLast, (int) ($row['owner_user_id'] ?? 0)]);
+             WHERE owner_user_id = ? AND status = 'imprinted' AND resonance = ?
+               AND last_decay_at IS NOT DISTINCT FROM ?
+               AND imprinted_at IS NOT DISTINCT FROM ? AND strain IS NOT DISTINCT FROM ?"
+        );
+        $write->execute([$new, $newLast, $ownerId, $old, $row['last_decay_at'] ?? null,
+            $row['imprinted_at'] ?? null, $row['strain'] ?? null]);
+        if ($write->rowCount() === 0) {
+            $read = ap_db()->prepare('SELECT status, strain, resonance, imprinted_at, last_decay_at
+                FROM phyrian_players WHERE owner_user_id = ?');
+            $read->execute([$ownerId]);
+            return ($read->fetch(PDO::FETCH_ASSOC) ?: []) + $row;
+        }
     } catch (Throwable $e) {
         return $row;
     }
     $row['resonance'] = $new;
     $row['last_decay_at'] = $newLast;
     return $row;
-}
-
-/**
- * Batch decay for cron. Returns counts.
- *
- * @return array{scanned:int,changed:int}
- */
-function ap_phyrian_decay_all(int $limit = 500): array
-{
-    ap_phyrian_migrate();
-    $limit = max(1, min(2000, $limit));
-    $scanned = 0;
-    $changed = 0;
-    try {
-        $st = ap_db()->query(
-            "SELECT * FROM phyrian_players
-             WHERE status = 'imprinted' AND strain IS NOT NULL AND strain <> ''
-             ORDER BY owner_user_id ASC
-             LIMIT " . (int) $limit
-        );
-        foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $scanned++;
-            $before = (int) ($row['resonance'] ?? 0);
-            $after = ap_phyrian_apply_decay_row($row);
-            if ((int) ($after['resonance'] ?? 0) !== $before) {
-                $changed++;
-            }
-        }
-    } catch (Throwable $e) {
-        // cron should not throw
-    }
-    return ['scanned' => $scanned, 'changed' => $changed];
 }
 
 function ap_phyrian_username_for_owner(int $ownerUserId): string

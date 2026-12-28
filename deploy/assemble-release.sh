@@ -107,7 +107,10 @@ assemble() {
   [[ ! -e "${output}/api/bin/library-client-smoke.php" ]] || { echo "release leaked replay tooling" >&2; return 1; }
   [[ -f "${output}/api/bin/home-timeline-warm.php" ]] || { echo "missing production CLI" >&2; return 1; }
   [[ -f "${output}/vaak/index.php" ]] || { echo "missing vaak front controller" >&2; return 1; }
-  for name in ap-jobs.php ap-job-runner.php bin/job-runner.php ap-wafrn-friend-refresh.php ap-follow-state.php ap-follow-fallback.php ap-follow-fallback-worker.php; do
+  for name in bin/phyrian-decay.php ap-phyrian.php sql/phyrian-decay.sql; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing Phyrian decay file ${name}" >&2; return 1; }
+  done
+  for name in ap-quote-inline.php ap-jobs.php ap-job-runner.php bin/job-runner.php ap-wafrn-friend-refresh.php ap-follow-state.php ap-follow-fallback.php ap-follow-fallback-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing job runner file ${name}" >&2; return 1; }
   done
   for name in ap-maintain.php ap-local-post-plan.php ap-maintain-cache.php ap-actor-retention.php sql/remote-actor-retention.sql ap-tmp-retention.php ap-inbox-retention.php ap-inbox-follow-progress.php ap-inbox-effects.php ap-inbox-push.php ap-dm-push.php ap-bsky-chat-push.php sql/dm-inbound.sql sql/inbox-push.sql sql/inbox-push-retention.sql sql/inbox-spool-retention.sql sql/inbox-recover.sql sql/inbox-shadow-retention.sql ap-retention.php ap-action-queue-worker.php ap-bsky.php ap-bsky-tl-warm.php ap-bsky-notif-poll.php ap-bsky-notif-cli.php ap-bsky-warm-plan.php sql/bsky-warm-owners.sql ap-bsky-observations-cli.php ap-search-fts.php; do
@@ -119,16 +122,19 @@ assemble() {
   for name in ap-queue.php ap-queue-publish.php ap-scheduled-posts.php ap-scheduled-blog.php ap-blog.php ap-action-queue.php ap-action-queue-worker.php ap-action-queue-effects.php ap-publish-delivery.php ap-publish-delivery-worker.php ap-publish-delivery-effects.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing queue file ${name}" >&2; return 1; }
   done
-  for name in ap-r2.php ap-media-warm-worker.php ap-media-warm-effects.php ap-rust-worker-bridge.php; do
+  for name in ap-r2.php ap-media-warm-batch.php ap-media-batch-plan.php ap-media-warm-worker.php ap-media-warm-effects.php ap-rust-worker-bridge.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing media warm file ${name}" >&2; return 1; }
   done
   for name in ap-blocklist-sync.php ap-blocklist-sync-worker.php ap-blocklist-plan-cli.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing block list file ${name}" >&2; return 1; }
   done
+  for name in ap-rss.php ap-rss-due.php ap-rss-poll.php; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing RSS file ${name}" >&2; return 1; }
+  done
   for name in ap-listenbrainz.php ap-listenbrainz-poll.php ap-listenbrainz-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing ListenBrainz file ${name}" >&2; return 1; }
   done
-  for name in ap-actor-refresh-worker.php ap-poll-tally-worker.php ap-bsky-jetstream-worker.php ap-bsky-jetstream-wanted.php sql/jetstream-observers.sql ap-rust-worker-bridge.php ap-bsky-actor-effects.php ap-bsky-jetstream-effects.php ap-bsky-gone-sweep.php; do
+  for name in ap-actor-refresh-worker.php ap-poll-tally-worker.php ap-bsky-jetstream-worker.php ap-bsky-jetstream-wanted.php sql/jetstream-observers.sql ap-rust-worker-bridge.php ap-bsky-actor-effects.php ap-bsky-retry-effects.php ap-bsky-crosspost-retry.php ap-bsky-jetstream-effects.php ap-bsky-gone-sweep.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing Bluesky worker file ${name}" >&2; return 1; }
   done
   # agents.mkultra.monster advertises the separate VAAK registration endpoint.

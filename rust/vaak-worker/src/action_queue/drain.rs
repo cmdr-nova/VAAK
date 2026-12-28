@@ -12,10 +12,13 @@ fn retry(attempts: i64, maximum: i64) -> (bool, i64) {
     )
 }
 
-pub async fn run(backend: i32, table: i64, limit: usize) -> Result<()> {
+pub async fn run(backend: i32, table: i64, limit: usize, backpressure: bool) -> Result<()> {
     let db = connect(backend, table, "ap_action_queue").await?;
     send(json!({"ready":1}))?;
     ensure!(read()?.trim() == "ok", "adapter declined");
+    let (limit, pressured) = crate::queue_budget::Queue::Actions
+        .budget(&db, limit, backpressure)
+        .await?;
     let start = Utc::now();
     let now = start.to_rfc3339_opts(SecondsFormat::Secs, false);
     let stale =
@@ -72,6 +75,9 @@ pub async fn run(backend: i32, table: i64, limit: usize) -> Result<()> {
         for k in ["claimed", key] {
             stats[k] = json!(stats[k].as_u64().unwrap() + 1);
         }
+    }
+    if pressured {
+        stats["backpressure"] = json!(true);
     }
     send(json!({"done":stats}))
 }

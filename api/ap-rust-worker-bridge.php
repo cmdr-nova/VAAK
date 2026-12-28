@@ -10,7 +10,10 @@ if (PHP_SAPI !== 'cli') exit(1);
 function ap_rust_worker_exchange(string $command, array $args, callable $apply): ?array
 {
     $flag = match ($command) {
+        'phyrian-decay' => 'VAAK_RUST_PHYRIAN_DECAY',
+        'follow-fallback-rows' => 'VAAK_RUST_FOLLOW_ROWS',
         'follow-fallback-plan' => 'VAAK_RUST_FOLLOW_FALLBACK',
+        'rss-due' => 'VAAK_RUST_RSS_DUE',
         'listenbrainz-poll', 'listenbrainz-due' => 'VAAK_RUST_LISTENBRAINZ',
         'blocklist-plan' => 'VAAK_RUST_BLOCKLIST_PLAN',
         'actor-prune' => 'VAAK_RUST_ACTOR_PRUNE',
@@ -34,6 +37,7 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
         'bsky-owner-page' => 'VAAK_RUST_BSKY_OWNER_PAGE',
         'bsky-warm-plan' => 'VAAK_RUST_BSKY_WARM_PLAN',
         'bsky-followed-cache' => 'VAAK_RUST_BSKY_FOLLOWED_CACHE',
+        'bsky-retry-plan' => 'VAAK_RUST_BSKY_RETRY_PLAN',
         'bsky-gone-plan' => 'VAAK_RUST_BSKY_GONE_PLAN',
         'poll-tally-plan' => 'VAAK_RUST_POLL_TALLY_PLAN',
         'search-index' => 'VAAK_RUST_SEARCH_INDEX',
@@ -44,6 +48,7 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
         'scheduled-blog' => 'VAAK_RUST_SCHEDULED_BLOG',
         'local-post-plan' => 'VAAK_RUST_LOCAL_POST_PLAN',
         'scheduled-posts' => 'VAAK_RUST_SCHEDULED_POSTS',
+        'media-batch-plan' => 'VAAK_RUST_MEDIA_BATCH',
         'media-warm-queue' => 'VAAK_RUST_MEDIA_WARM',
         'actor-refresh' => 'VAAK_RUST_ACTOR_REFRESH',
         'jetstream-wanted' => 'VAAK_RUST_JETSTREAM_WANTED',
@@ -88,5 +93,11 @@ function ap_rust_worker_exchange(string $command, array $args, callable $apply):
         $exit = proc_close($proc);
     }
     if ($exit !== 0) throw new RuntimeException("$command failed after dispatch");
+    // Keep the existing Redis counter and adapter response shape. The metric
+    // is best effort and must never cause a completed drain to run again.
+    if (($done['backpressure'] ?? false) === true) {
+        unset($done['backpressure']);
+        if (function_exists('ap_redis_metric_inc')) ap_redis_metric_inc('worker_backpressure');
+    }
     return $done;
 }

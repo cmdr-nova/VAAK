@@ -40,7 +40,13 @@ fn ready() -> Result<()> {
     Ok(())
 }
 
-pub async fn refresh(limit: usize, backend: i32, table: i64, sources: Option<&str>) -> Result<()> {
+pub async fn refresh(
+    limit: usize,
+    backend: i32,
+    table: i64,
+    sources: Option<&str>,
+    backpressure: bool,
+) -> Result<()> {
     let mut db = connect(backend, table, "bsky_actor_refresh_queue").await?;
     if let Some(expected) = sources {
         let actual: String = db
@@ -53,6 +59,9 @@ pub async fn refresh(limit: usize, backend: i32, table: i64, sources: Option<&st
         ensure!(actual == expected, "actor schedule relations differ");
     }
     ready()?;
+    let (limit, pressured) = crate::queue_budget::Queue::Actors
+        .budget(&db, limit, backpressure)
+        .await?;
     let mut scheduled = None;
     if let Some(expected) = sources {
         // A failed page is retried on the next timer. Do not starve the drain.
@@ -72,6 +81,9 @@ pub async fn refresh(limit: usize, backend: i32, table: i64, sources: Option<&st
     let mut stats = actor::run(&db, limit, request).await?;
     if sources.is_some() {
         stats["scheduled"] = json!(scheduled);
+    }
+    if pressured {
+        stats["backpressure"] = json!(true);
     }
     send(&json!({"done":stats}))
 }

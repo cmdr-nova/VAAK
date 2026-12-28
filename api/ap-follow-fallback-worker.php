@@ -287,6 +287,32 @@ function ap_follow_fallback_page(array $doc, string $actorId): array
     return ['items' => $items, 'next' => $next];
 }
 
+/** CLI only. Pass host filters over the private pipe, never process arguments. */
+function ap_follow_fallback_native_rows(PDO $db, array $hosts, string $before, int $limit): ?array
+{
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || $db->inTransaction()
+        || getenv('VAAK_RUST_FOLLOW_FALLBACK') === '0' || getenv('VAAK_RUST_FOLLOW_ROWS') === '0') return null;
+    $identity = $db->query("SELECT pg_backend_pid(), 'following'::regclass::oid,
+        current_schema()::text")->fetch(PDO::FETCH_NUM);
+    if (str_starts_with((string)$identity[2], 'pg_temp')) return null;
+    $plan = ap_rust_worker_exchange('follow-fallback-rows', [
+        '--backend', (string)$identity[0], '--table', (string)$identity[1],
+    ], static function (array $message) use ($hosts, $before, $limit): string {
+        if ($message !== ['op'=>'hosts']) throw new RuntimeException('Unexpected follow read operation');
+        return json_encode(['hosts'=>$hosts, 'per_host'=>$limit, 'pending_before'=>$before], JSON_THROW_ON_ERROR);
+    });
+    if ($plan === null) return null;
+    $rows = $plan['rows'] ?? null;
+    if (!is_array($rows) || !array_is_list($rows) || count($rows) > count($hosts)*$limit + 50) {
+        throw new RuntimeException('Invalid follow batch');
+    }
+    foreach ($rows as $row) {
+        if (!is_string($row['actor_id'] ?? null) || !is_string($row['owner_actor_id'] ?? null)
+            || !is_string($row['follow_state'] ?? null)) throw new RuntimeException('Invalid follow row');
+    }
+    return $rows;
+}
+
 /**
  * Indexed lookups only: following by host, pending by state, never bsky_posts.
  *
@@ -316,9 +342,19 @@ function ap_follow_fallback_load_rows(PDO $db, array $hosts, string $pendingBefo
     } catch (Throwable $e) {
         // The caller still has the explicit force list.
     }
+    // Preserve the existing 64-slot budget, including repeated forced hosts.
+    $window = [];
+    foreach ($hosts as $host) {
+        $host = ap_follow_fallback_host((string)$host);
+        if ($host !== '') $window[] = $host;
+        if (count($window) === 64) break;
+    }
+    $window = array_values(array_unique($window));
+    $native = ap_follow_fallback_native_rows($db, $window, $pendingBefore, $perHost);
+    if ($native !== null) return $native;
     $pull = static function (array $row) use (&$rows, &$seen): void {
-        $key = rtrim((string) ($row['owner_actor_id'] ?? ''), '/') . '|' . rtrim((string) ($row['actor_id'] ?? ''), '/');
-        if ($key === '|' || isset($seen[$key])) {
+        $key = rtrim((string) ($row['owner_actor_id'] ?? ''), '/') . "\0" . rtrim((string) ($row['actor_id'] ?? ''), '/');
+        if ($key === "\0" || isset($seen[$key])) {
             return;
         }
         $seen[$key] = true;
@@ -326,20 +362,11 @@ function ap_follow_fallback_load_rows(PDO $db, array $hosts, string $pendingBefo
     };
     $byHost = $db->prepare(
         'SELECT owner_actor_id, actor_id, host, follow_state, state_at, followed_at
-         FROM following WHERE host = ? LIMIT ' . $perHost
+         FROM following WHERE host = ? ORDER BY follow_state, owner_actor_id, actor_id LIMIT ' . $perHost
     );
-    $checked = 0;
-    foreach ($hosts as $host) {
-        if ($checked >= 64) {
-            break;
-        }
-        $host = ap_follow_fallback_host((string) $host);
-        if ($host === '') {
-            continue;
-        }
-        $checked++;
+    foreach ($window as $host) {
         $byHost->execute([$host]);
-        foreach ($byHost->fetchAll() ?: [] as $row) {
+        foreach ($byHost->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
             if (is_array($row)) {
                 $pull($row);
             }
@@ -350,10 +377,10 @@ function ap_follow_fallback_load_rows(PDO $db, array $hosts, string $pendingBefo
             'SELECT owner_actor_id, actor_id, host, follow_state, state_at, followed_at
              FROM following
              WHERE follow_state = \'pending\' AND state_at IS NOT NULL AND state_at <= ?
-             LIMIT 50'
+             ORDER BY state_at, owner_actor_id, actor_id LIMIT 50'
         );
         $pending->execute([$pendingBefore]);
-        foreach ($pending->fetchAll() ?: [] as $row) {
+        foreach ($pending->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
             if (is_array($row)) {
                 $pull($row);
             }

@@ -1905,7 +1905,7 @@ fn paint_nested_quote(status: &Value, q_raw: &Value, from: &str, viewer_actor: &
     }
     let url = unresolved_quote_url(status, q_raw);
     let state = q_raw.get("state").and_then(Value::as_str).unwrap_or("");
-    let gone = matches!(state, "deleted" | "rejected" | "revoked" | "unauthorized");
+    let gone = !matches!(state, "" | "pending" | "accepted");
     let mut html = if url.is_empty() || gone {
         String::from("<div class=\"quote-block quote-block--unresolved\" style=\"margin-top:.55rem\">")
     } else {
@@ -1916,17 +1916,11 @@ fn paint_nested_quote(status: &Value, q_raw: &Value, from: &str, viewer_actor: &
     };
     if url.is_empty() || gone {
         html.push_str("<div class=\"meta\" style=\"margin-top:.3rem\">Quoted post unavailable</div>");
-        if !url.is_empty() {
-            html.push_str(&format!(
-                "<div class=\"meta\" style=\"margin-top:.35rem\"><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open original</a></div>",
-                esc(&url)
-            ));
-        }
     } else {
-        // The status view may fetch the target (detail quote hydration);
-        // timelines stay cache-only.
+        // The background warmer populates cache. Visible placeholders can
+        // refresh in place without a remote round trip on the feed request.
         html.push_str(&format!(
-            "<div class=\"meta\" style=\"margin-top:.35rem\"><a href=\"{}\">Quoted post (not cached yet) — open</a> · <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open original</a></div>",
+            "<div class=\"meta\" style=\"margin-top:.35rem\"><a href=\"{}\" data-quote-wait=\"{}\">Open quoted post in VAAK</a></div>",
             esc(&crate::library::actions::in_app_status_href(&url, from)),
             esc(&url)
         ));
@@ -5866,7 +5860,7 @@ mod tests {
         let html = paint_lean_feed_card(&st);
         assert!(!html.contains("@?"), "empty quote must not paint as @?: {html}");
         assert!(!html.contains(">?<"), "empty quote must not paint a ? name: {html}");
-        assert!(html.contains("Quoted post (not cached yet) — open"), "{html}");
+        assert!(html.contains("Open quoted post in VAAK") && html.contains("data-quote-wait=") && !html.contains("Open original"), "{html}");
         assert!(html.contains(&urlencoding_encode(target)), "in-app open link: {html}");
         assert!(html.contains("Boost CW - Urgent mutual aid"), "CW stays: {html}");
     }
@@ -5946,8 +5940,8 @@ mod tests {
         assert!(html.contains("Quoted post unavailable") && !html.contains("@?"), "{html}");
         let html = paint_lean_feed_card(&pending_quote_boost(
             json!({"state":"deleted","quoted_status":null}), Some("https://misskey.test/notes/gone")));
-        assert!(html.contains("Quoted post unavailable") && html.contains("Open original"), "{html}");
-        assert!(!html.contains("not cached yet"), "{html}");
+        assert!(html.contains("Quoted post unavailable") && !html.contains("Open original") && !html.contains("data-quote-wait="), "{html}");
+        assert!(!html.contains("data-quote-wait="), "{html}");
     }
 
     #[test]
@@ -5955,7 +5949,7 @@ mod tests {
         let target = "https://misskey.test/notes/stub";
         let html = paint_lean_feed_card(&pending_quote_boost(
             json!({"state":"accepted","quoted_status":{"vaak_quote_requested_uri":target}}), None));
-        assert!(!html.contains("@?") && html.contains("not cached yet") && html.contains(&urlencoding_encode(target)), "{html}");
+        assert!(!html.contains("@?") && html.contains("data-quote-wait=") && html.contains(&urlencoding_encode(target)), "{html}");
     }
 
     #[test]
@@ -5965,7 +5959,7 @@ mod tests {
         let html = paint_lean_feed_card(&st);
         assert!(html.contains("Rent is due, any help counts") && html.contains("@helper@misskey.test"), "{html}");
         assert!(html.contains("https://misskey.test/av.webp") && html.contains("Helper"), "{html}");
-        assert!(!html.contains("@?") && !html.contains("not cached yet"), "{html}");
+        assert!(!html.contains("@?") && !html.contains("data-quote-wait="), "{html}");
     }
 
     #[test]

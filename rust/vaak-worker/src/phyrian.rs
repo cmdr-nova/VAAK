@@ -1,5 +1,6 @@
 //! Phyrian projections and token-gated bridge operations.
 pub mod lineage;
+pub mod decay;
 
 use anyhow::{Context, Result};
 use reqwest::Client;

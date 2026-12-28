@@ -18,10 +18,6 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
     $cpuMark = $cpuNow();
     $db = ap_db();
     $limit = max(1, min(15, $limit));
-    $pending = (int) $db->query("SELECT COUNT(*) FROM bsky_actor_refresh_queue WHERE status = 'pending'")->fetchColumn();
-    if (function_exists('ap_worker_backpressure_limit')) {
-        $limit = ap_worker_backpressure_limit('bsky-refresh', $limit, $pending);
-    }
     $now = gmdate('c');
     // Claude: the same Rust process schedules the three periodic collections
     // before claiming. Older binaries decline --sync-sources before any write.
@@ -29,7 +25,7 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql' && getenv('VAAK_RUST_ACTOR_REFRESH') !== '0') {
         $identity = $db->query("SELECT pg_backend_pid(), 'bsky_actor_refresh_queue'::regclass::oid,
             to_regclass('bsky_sessions')::oid, to_regclass('ap_users')::oid")->fetch(PDO::FETCH_NUM);
-        $args = ['--limit', (string)$limit, '--backend', (string)$identity[0], '--table', (string)$identity[1]];
+        $args = ['--backpressure', '--limit', (string)$limit, '--backend', (string)$identity[0], '--table', (string)$identity[1]];
         if ($identity[2] && $identity[3]) {
             $args[] = '--sync-sources';
             $args[] = $identity[2] . ',' . $identity[3];
@@ -47,6 +43,11 @@ function ap_bsky_actor_refresh_worker_run(int $limit = 3): array
             if (!isset($rust['scheduled'])) error_log('[ap-bsky] periodic schedule deferred');
             return $rust + ['cpu_ms' => $stats['cpu_ms'], 'rust' => true];
         }
+    }
+    // Claude: only the fallback sizes its own batch. Rust counts before recovery.
+    $pending = (int) $db->query("SELECT COUNT(*) FROM (SELECT 1 FROM bsky_actor_refresh_queue WHERE status = 'pending' LIMIT 5000) backlog")->fetchColumn();
+    if (function_exists('ap_worker_backpressure_limit')) {
+        $limit = ap_worker_backpressure_limit('bsky-refresh', $limit, $pending);
     }
     // Rollback path for a disabled or unavailable binary and SQLite diagnostics.
     try {

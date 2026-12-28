@@ -7577,7 +7577,7 @@ mod timeline_contract {
             assert_eq!(st["quote_url"], json!("https://bsky.app/profile/did:plc:quoted/post/3qpending"), "{st:#}");
             assert_eq!(st["quote"]["state"], json!("pending"));
             let html = crate::notif_embed::paint_lean_feed_card_opts(&st, "home", "");
-            assert!(html.contains("Quoted post (not cached yet)"), "{html}");
+            assert!(html.contains("Open quoted post in VAAK") && html.contains("data-quote-wait="), "{html}");
             assert!(html.contains("view=status") && html.contains("3qpending"), "{html}");
         }
         // A list / feed generator embed is not a quoted post.
