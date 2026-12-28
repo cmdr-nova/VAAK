@@ -323,13 +323,19 @@ fn url_host(url: &str) -> String {
 
 // Claude: mirror ap_inbox_forwarded_create_decision. A trusted relay
 // supplies transport, never the content or recipients for a forwarded Create.
-// Only inspect supplied origin copies. The PHP inbox owns live fetches.
-fn forwarded_create(posted: &Map<String, Value>, fetches: &Map<String, Value>) -> Option<Value> {
-    let (claimed, host) = actor_host_of(posted)?;
+// Only inspect supplied origin copies (the relay shadow, inbox_route_relay,
+// makes its own fetch).
+/// `ap_inbox_forwarded_create_url`: the object's fetch URL on the claimed
+/// actor's host, with that host, or None.
+pub(crate) fn forwarded_create_url(posted: &Map<String, Value>) -> Option<(String, String)> {
+    let (_, host) = actor_host_of(posted)?;
     let url = fetch_url(&https_id(posted.get("object")?)?)?;
-    if !same_host(&url, &host) {
-        return None;
-    }
+    same_host(&url, &host).then_some((url, host))
+}
+
+pub(crate) fn forwarded_create(posted: &Map<String, Value>, fetches: &Map<String, Value>) -> Option<Value> {
+    let (claimed, host) = actor_host_of(posted)?;
+    let (url, _) = forwarded_create_url(posted)?;
     let response = fetches.get(&url)?.as_object()?;
     if !(200..300).contains(&status_of(response)) {
         return None;

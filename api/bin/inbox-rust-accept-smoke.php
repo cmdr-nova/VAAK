@@ -549,4 +549,43 @@ $shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
 $check((int) ($shadow['disagree:create_private_firehose_skipped'] ?? 0) === 1,
     'F8: a wrong Create prediction is a disagreement (' . json_encode($shadow) . ')');
 
+
+// Cutover F8 relay shadow (the worker runs with VAAK_INBOX_ROUTE_RELAY_SHADOW=100):
+// Rust refetches a relay-forwarded Create from its origin before spooling it.
+// remote.test does not resolve, so Rust and PHP both drop it.
+$db->exec("UPDATE ap_relays SET state = 'accepted' WHERE inbox_url = 'https://relay.test/inbox'");
+$relayCreate = static fn (string $n): string => json_encode(['id' => $alice . '/statuses/' . $n . '/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+    'object' => ['id' => $alice . '/statuses/' . $n, 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>relayed</p>', 'to' => [$pub]]], JSON_UNESCAPED_SLASHES);
+$redis->del('vaak:inbox_route_shadow:stats:v1');
+$before = (int) ($redis->hGet('vaak:inbox_rust:stats:v1', 'relay_shadow_refetch') ?: 0);
+$relayed = [];
+foreach (['r1' => null, 'r2' => 'origin log {"s":"0000000000000000","r":null,"cw":null,"sen":false,"v":"public","m":null,"e":"ok"}', 'r3' => 'origin unknown_timeout'] as $tag => $forced) {
+    $body = $relayCreate('f8-' . $tag);
+    [$status] = smoke_post($rust, '/inbox', $body, $relayKey, $priv);
+    $check($status === 202, "relay shadow: relayed Create {$tag} is spooled (got {$status})");
+    $predicted = $db->query("SELECT r.rust_result FROM ap_inbox_spool s JOIN ap_inbox_route_shadow r ON r.spool_id = s.id
+                             WHERE s.body = " . $db->quote($body))->fetchColumn();
+    $check($predicted === 'origin forward_dropped', "relay shadow: Rust finds no origin copy for {$tag} (got " . var_export($predicted, true) . ')');
+    if ($forced !== null) {
+        $db->prepare("UPDATE ap_inbox_route_shadow SET rust_result = ? WHERE spool_id = (SELECT id FROM ap_inbox_spool WHERE body = ?)")->execute([$forced, $body]);
+    }
+    $relayed[] = $body;
+}
+$check((int) $redis->hGet('vaak:inbox_rust:stats:v1', 'relay_shadow_refetch') === $before + 3, 'relay shadow: each refetch is counted');
+// Earlier failed fetches opened remote.test's circuit; an open circuit makes
+// PHP's miss say nothing about the fetch, so close it for the compare.
+@unlink(ap_remote_fetch_circuit_path('remote.test'));
+shell_exec('VAAK_FPM_POOL_CONF=/nonexistent ' . $cmd);
+foreach ($relayed as $body) {
+    $r = $db->query("SELECT state, result FROM ap_inbox_spool WHERE body = " . $db->quote($body))->fetch(PDO::FETCH_ASSOC);
+    $check(($r['state'] ?? '') === 'dropped' && ($r['result'] ?? '') === 'forward_dropped', 'relay shadow: PHP drops the relayed Create it cannot refetch');
+}
+$shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
+$check((int) ($shadow['origin_agree:create_forward_dropped'] ?? 0) === 1
+    && (int) ($shadow['origin_disagree:create_log'] ?? 0) === 1
+    && (int) ($shadow['origin_skipped:create_unknown_timeout'] ?? 0) === 1
+    && (int) ($shadow['origin_gate:create_ok'] ?? 0) === 1
+    && !isset($shadow['agree']) && !isset($shadow['disagree']) && !isset($shadow['skipped']),
+    'relay shadow: the drain compares origin predictions apart (' . json_encode($shadow) . ')');
+
 echo "inbox-rust-accept: {$n} checks passed\n";

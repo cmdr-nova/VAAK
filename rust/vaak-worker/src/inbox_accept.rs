@@ -433,7 +433,20 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
     }
     // Cutover F3/F5 shadow: what Rust expects the drain's router to return.
     let predicted = if !mismatch && crate::inbox_route_shadow::enabled() {
-        crate::inbox_route_shadow::predict(&db, body, uri.path(), &key_id).await
+        // F8 relay shadow: a sample of relay-forwarded Creates on the shared
+        // inbox is refetched from its origin, as the drain will do.
+        let relay_pct = crate::inbox_route_relay::sample_pct();
+        if kind == "Create"
+            && relay
+            && !signer_is_actor
+            && personal_inbox_user(uri.path()).is_none()
+            && crate::inbox_route_relay::sampled(body, relay_pct)
+        {
+            stat(cfg, "relay_shadow_refetch").await;
+            crate::inbox_route_relay::predict(&db, &blocked, body).await
+        } else {
+            crate::inbox_route_shadow::predict(&db, body, uri.path(), &key_id).await
+        }
     } else {
         None
     };

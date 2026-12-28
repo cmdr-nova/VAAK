@@ -170,6 +170,30 @@ async fn create_row_exists(db: &Client, doc: &Value) -> anyhow::Result<bool> {
     Ok(row.get(0))
 }
 
+/// F8: the stored Create prediction, with the switch gate verdict on a
+/// `log` with row fields. `key_id` is the signer the gate checks against the
+/// actor (the relay shadow passes the actor itself for an origin copy).
+pub(crate) async fn predict_create(db: &Client, doc: &Value, key_id: &str) -> Option<String> {
+    let r = crate::inbox_route_create::predict_stored(doc)?;
+    if !r.starts_with("log {") {
+        return Some(r);
+    }
+    // Switch step 0: would the Create write switch take it?
+    let verdict = match crate::inbox_route_create::gate(doc, key_id) {
+        Err(why) => why,
+        Ok(()) => match tokio::time::timeout(PREDICT_TIMEOUT, create_row_exists(db, doc)).await {
+            Ok(Ok(false)) => "ok",
+            Ok(Ok(true)) => "existing_row",
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "inbox route shadow create row lookup failed");
+                "lookup"
+            }
+            Err(_) => "lookup",
+        },
+    };
+    Some(crate::inbox_route_create::with_gate(&r, verdict))
+}
+
 /// The predicted router result for this body, or None when it is neither a
 /// Delete/Tombstone nor a like or boost of a local note, or the lookup fails
 /// or is slow. `path` is the inbox path (a personal inbox picks the owner).
@@ -185,24 +209,8 @@ pub(crate) async fn predict(db: &Client, body: &[u8], path: &str, key_id: &str) 
             Err(_) => None,
         };
     }
-    if let Some(r) = crate::inbox_route_create::predict_stored(&doc) {
-        if !r.starts_with("log {") {
-            return Some(r);
-        }
-        // Switch step 0: would the Create write switch take it?
-        let verdict = match crate::inbox_route_create::gate(&doc, key_id) {
-            Err(why) => why,
-            Ok(()) => match tokio::time::timeout(PREDICT_TIMEOUT, create_row_exists(db, &doc)).await {
-                Ok(Ok(false)) => "ok",
-                Ok(Ok(true)) => "existing_row",
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "inbox route shadow create row lookup failed");
-                    "lookup"
-                }
-                Err(_) => "lookup",
-            },
-        };
-        return Some(crate::inbox_route_create::with_gate(&r, verdict));
+    if let Some(r) = predict_create(db, &doc, key_id).await {
+        return Some(r);
     }
     if let Some(target) = follow_target(&doc) {
         // None from the lookup: no active local account (PHP falls through).
