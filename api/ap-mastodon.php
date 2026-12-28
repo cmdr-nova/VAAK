@@ -3571,6 +3571,7 @@ function ap_masto_api(string $method, string $path): void
         // every Ice Cubes keystroke.
         require_once __DIR__ . '/ap-search-native.php';
         ap_search_native_prepare_index();
+        ap_masto_stage('search_prepare');
         $result = ap_masto_search_limited(
             static fn(): array => ap_masto_search($q, $type, $resolve, $want, $offset)
         );

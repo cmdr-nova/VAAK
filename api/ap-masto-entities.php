@@ -12788,8 +12788,15 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
     if ($q === '') {
         return $empty;
     }
+    // Stage names in the slow log say which section a slow search spent its
+    // time on (search_type_* records the type asked for, at ~0 ms).
+    ap_masto_stage('search_type_' . ($type ?? 'all') . ($resolve ? '_resolve' : ''));
     if (ap_masto_search_url_query($q)) {
-        return ap_masto_search_page(ap_masto_search_url($q, $type, $resolve), $owner, $limit, $offset);
+        $bundle = ap_masto_search_url($q, $type, $resolve);
+        ap_masto_stage('search_url');
+        $page = ap_masto_search_page($bundle, $owner, $limit, $offset);
+        ap_masto_stage('search_filter');
+        return $page;
     }
     // Rows needed before filtering: everything up to the end of this page.
     // A few spare rows cover ones the mute/block filter drops.
@@ -12801,11 +12808,16 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
     $cachedSearch = ap_redis_json_get($searchCacheKey);
     if (is_array($cachedSearch)
         && isset($cachedSearch['accounts'], $cachedSearch['statuses'], $cachedSearch['hashtags'])) {
+        ap_masto_stage('search_cache_hit');
         if (($type === null || $type === 'hashtags') && !($type === null && !empty($parts['is_host']))) {
             $cachedSearch['hashtags'] = ap_masto_search_hashtags($q, $gather);
+            ap_masto_stage('search_tags');
         }
-        return ap_masto_search_page($cachedSearch, $owner, $limit, $offset);
+        $page = ap_masto_search_page($cachedSearch, $owner, $limit, $offset);
+        ap_masto_stage('search_filter');
+        return $page;
     }
+    ap_masto_stage('search_cache_miss');
     $wantAccounts = $type === null || $type === 'accounts';
     $wantTags = $type === null || $type === 'hashtags';
     $wantStatuses = $type === null || $type === 'statuses';
@@ -12817,11 +12829,15 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
     }
 
     $accounts = $wantAccounts ? ap_masto_search_accounts($q, $resolve, $gather) : [];
+    ap_masto_stage('search_accounts');
     $hashtags = $wantTags ? ap_masto_search_hashtags($q, $gather) : [];
+    ap_masto_stage('search_tags');
     $statuses = $wantStatuses ? ap_masto_search_statuses($q, $gather) : [];
+    ap_masto_stage('search_statuses');
     // Flatten boost wrappers + fix ids/meta so Ice Cubes SearchResults (All) decodes
     $statuses = ap_masto_search_sanitize_statuses($statuses);
     $accounts = ap_masto_search_sanitize_accounts($accounts);
+    ap_masto_stage('search_sanitize');
 
     $result = [
         'accounts' => $accounts,
@@ -12833,8 +12849,12 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
     if (!ap_masto_search_budget_spent()) {
         $searchTtl = function_exists('ap_redis_search_ttl') ? ap_redis_search_ttl() : 45;
         ap_redis_json_set($searchCacheKey, $result, $searchTtl);
+    } else {
+        ap_masto_stage('search_budget_cut');
     }
-    return ap_masto_search_page($result, $owner, $limit, $offset);
+    $page = ap_masto_search_page($result, $owner, $limit, $offset);
+    ap_masto_stage('search_filter');
+    return $page;
 }
 
 /** Deepest offset served. Mastodon caps paging the same way; 6 pages of 20. */
