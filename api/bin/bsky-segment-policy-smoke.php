@@ -48,6 +48,8 @@ function ap_bsky_result_is_rate_limited(): bool { return false; }
 function ap_bsky_crosspost_save($note, $uri): array { $GLOBALS['tip'] = $uri; return ['bsky_uri'=>$uri]; }
 function ap_bsky_post_link_upsert(): ?array { return $GLOBALS['mode'] === 'mapping-error' ? null : ['ok'=>true]; }
 function ap_bsky_maybe_sync_pin_after_crosspost(): void {}
+// Link cards have their own smoke (bsky-link-card-smoke.php).
+function ap_bsky_link_card_embed(): ?array { return null; }
 function check_segment(bool $ok, string $label): void {
     if (!$ok) throw new RuntimeException($label);
 }
