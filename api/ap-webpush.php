@@ -413,7 +413,7 @@ function ap_webpush_send_subscriptions(object $webPush, array $event, array $sub
             'notification_type' => ($type === 'quote' || $type === 'dm') ? 'mention' : $type,
             'icon' => (string) ($event['icon'] ?? 'https://mkultra.monster/img/avatar/default.jpg'),
             'title' => (string) ($event['title'] ?? 'Nova'),
-            'body' => (string) ($event['body'] ?? ''),
+            'body' => ap_webpush_body_for_subscription($sub, $type, (string) ($event['body'] ?? '')),
         ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if (!is_string($payload)) {
             continue;
@@ -462,6 +462,22 @@ function ap_webpush_send_subscriptions(object $webPush, array $event, array $sub
         }
     }
     return $complete && !$queued;
+}
+
+/**
+ * Ice Cubes fetches the notification for each push and, for every type but
+ * mention, writes its own label in front of our body. Its English labels end
+ * in ": " ("🚀 Boosted: ") except the quote one ("🔊 quoted"), so a quote push
+ * read "🔊 quotedpost text". Only Ice Cubes subscriptions (its relay endpoint)
+ * get the separator; other clients show our body as it is.
+ */
+function ap_webpush_body_for_subscription(array $sub, string $type, string $body): string
+{
+    if ($type !== 'quote' || $body === '') {
+        return $body;
+    }
+    $host = strtolower((string) parse_url((string) ($sub['endpoint'] ?? ''), PHP_URL_HOST));
+    return $host === 'icecubesrelay.fly.dev' ? ': ' . $body : $body;
 }
 
 /**
