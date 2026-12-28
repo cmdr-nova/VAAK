@@ -924,6 +924,13 @@ function ap_rss_refresh_feed(int $feedId, ?int $ownerUserId = null, bool $force 
     if ($feed === null) {
         return ['ok' => false, 'error' => 'Feed not found'];
     }
+    return ap_rss_refresh_loaded_feed($feed, $force);
+}
+
+/** Internal. Pass only the subscription row loaded by the scoped lookup or CLI due check. */
+function ap_rss_refresh_loaded_feed(array $feed, bool $force): array
+{
+    $feedId = (int) $feed['id'];
     $reddit = ap_rss_reddit_json_url((string) $feed['feed_url']) !== null;
     $moltbook = ap_rss_moltbook_source((string) $feed['feed_url']) !== null;
     $fetch = $reddit
@@ -2729,36 +2736,4 @@ function ap_rss_parse_date(string $raw): ?string
         return null;
     }
     return gmdate('c', $t);
-}
-
-/**
- * Feeds due for polling.
- * Never-fetched (deferred / rate-limited adds) and recent errors retry sooner than healthy feeds.
- */
-function ap_rss_feeds_due(int $limit = 20, int $minAgeMinutes = 10): array
-{
-    ap_rss_migrate();
-    $limit = max(1, min(50, $limit));
-    $minAgeMinutes = max(1, min(180, $minAgeMinutes));
-    $errorRetryMinutes = min(5, $minAgeMinutes);
-    $st = ap_db()->prepare(
-        "SELECT * FROM rss_feeds
-         WHERE enabled = TRUE
-           AND (
-             last_fetched_at IS NULL
-             OR (COALESCE(last_error, '') <> '' AND last_fetched_at < NOW() - make_interval(mins => ?))
-             OR (COALESCE(last_error, '') = '' AND last_fetched_at < NOW() - make_interval(mins => ?))
-           )
-         ORDER BY
-           CASE
-             WHEN last_fetched_at IS NULL THEN 0
-             WHEN COALESCE(last_error, '') <> '' THEN 1
-             ELSE 2
-           END,
-           last_fetched_at NULLS FIRST,
-           id ASC
-         LIMIT {$limit}"
-    );
-    $st->execute([$errorRetryMinutes, $minAgeMinutes]);
-    return $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
 }

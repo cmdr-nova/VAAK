@@ -549,6 +549,25 @@ if ($vaakEarlyUnlock) {
     }
 }
 
+if ($vaakReqMethod === 'GET' && ($_GET['partial'] ?? '') === '1' && isset($_GET['quote_cache'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    $batch = (string)($_SERVER['HTTP_X_VAAK_QUOTES'] ?? '');
+    if (!ap_feature_enabled('inline_quotes') || $vaakOwnerId < 1 || $vaakGuestProfile || (int)($_GET['viewer'] ?? 0) !== $vaakOwnerId
+        || strlen($batch) > 7000 || !in_array($view, ['home','local','feed','mentions','status','foryou'], true)) {
+        http_response_code(403);
+        exit;
+    }
+    $urls = json_decode(rawurldecode($batch), true);
+    if (!is_array($urls) || !array_is_list($urls) || count($urls) > 4) {
+        http_response_code(400);
+        exit;
+    }
+    require_once __DIR__ . '/ap-quote-inline.php';
+    echo json_encode(admin_inline_quotes($urls, $vaakOwnerId, $view), JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
 // CSV downloads (basicauth already protects /admin)
 if ($view === 'import_export' && isset($_GET['export'])) {
     ap_ie_handle_export(preg_replace('/[^a-z_]/', '', (string) $_GET['export']) ?: '');
@@ -17628,7 +17647,8 @@ function admin_quote_card_html(array $opts, string $returnView = 'home'): string
     } elseif ($url !== '' && $url !== 'https://bsky.app/') {
         $html .= '<div class="meta" style="margin-top:.35rem">';
         if ($openable) {
-            $html .= '<a href="' . h($inAppHref) . '">'
+            $html .= '<a href="' . h($inAppHref) . '"'
+                . (!empty($opts['wait_for_quote']) ? ' data-quote-wait="' . h($url) . '"' : '') . '>'
                 . h($openLabel !== '' ? $openLabel : 'Open quoted') . '</a>';
         }
         if ($openExternal && str_starts_with($url, 'https://')) {
@@ -17824,8 +17844,8 @@ function admin_quote_opts_from_bsky(array $prev, string $fallbackUrl = ''): arra
         'url' => $url,
         'media' => $media,
         'card' => $card,
-        'open_label' => 'Open original',
-        'open_external' => true,
+        'open_label' => 'Open quoted post in VAAK',
+        'open_external' => false,
         'sensitive' => $sensitive,
         'spoiler_text' => $spoiler,
     ];
@@ -21034,8 +21054,8 @@ function admin_render_event_tweet(array $e, array $followingIds, string $returnV
                           'url' => $quotedStatusUrl,
                           'media' => [],
                           'mentions' => $qMentions,
-                          'open_label' => ($qUnavail !== null) ? 'Open original' : 'Open quoted',
-                          'open_external' => $qUnavail !== null,
+                          'open_label' => 'Open quoted post in VAAK',
+                          'wait_for_quote' => $qUnavail === null && $qFallbackText === '' && $quotedStatusUrl !== '',
                       ];
                   }
                   // Several ActivityPub bridges expose the quoted attachment
@@ -23454,8 +23474,7 @@ function admin_render_masto_status_card(
                 $bodyInner .= admin_quote_card_html([
                     'text' => 'Quoted post unavailable',
                     'url' => $pendingUrl,
-                    'open_external' => true,
-                    'open_label' => 'Open original',
+                    'open_label' => 'Open quoted post in VAAK',
                 ], $returnView);
             } else {
                 if (function_exists('ap_quote_target_warm_async')) {
@@ -23464,7 +23483,8 @@ function admin_render_masto_status_card(
                 $bodyInner .= admin_quote_card_html([
                     'url' => $pendingUrl,
                     'text' => '',
-                    'open_label' => 'Quoted post (not cached yet) — open',
+                    'open_label' => 'Open quoted post in VAAK',
+                    'wait_for_quote' => !vaak_is_own_url($uri),
                 ], $returnView);
             }
             $paintedQuoteUrl = $pendingUrl;
@@ -25056,8 +25076,7 @@ function admin_render_outbox_card(array $n, string $returnView): void
                     $quoteHtml = admin_quote_card_html([
                         'text' => 'Quoted post unavailable',
                         'url' => $openUrl,
-                        'open_external' => true,
-                        'open_label' => 'Open original',
+                        'open_label' => 'Open quoted post in VAAK',
                     ], $returnView);
                 } elseif (is_array($quotedStatus)) {
                     $quoteHtml = admin_paint_quote_html(
@@ -25077,8 +25096,8 @@ function admin_render_outbox_card(array $n, string $returnView): void
                         'text' => $plain,
                         'url' => $openUrl,
                         'media' => $qAttMedia,
-                        'open_external' => true,
-                        'open_label' => 'Open original',
+                        'wait_for_quote' => $plain === '' && !$qAttMedia && !empty($obj['quoteAuthorization']),
+                        'open_label' => 'Open quoted post in VAAK',
                     ], $returnView);
                 }
             }
@@ -25599,8 +25618,7 @@ function admin_render_bsky_feed_item(array $item, string $feedKey = 'following',
             'text' => $qText,
             'url' => (string) ($quote['url'] ?? ''),
             'media' => is_array($quote['media'] ?? null) ? $quote['media'] : [],
-            'open_label' => 'Open quoted',
-            'open_external' => true,
+            'open_label' => 'Open quoted post in VAAK',
         ], 'bluesky');
     }
 
@@ -25662,8 +25680,7 @@ function admin_render_bsky_feed_item(array $item, string $feedKey = 'following',
                 'text' => trim((string) ($quote['text'] ?? '')),
                 'url' => (string) ($quote['url'] ?? ''),
                 'media' => is_array($quote['media'] ?? null) ? $quote['media'] : [],
-                'open_label' => 'Open quoted',
-                'open_external' => true,
+                'open_label' => 'Open quoted post in VAAK',
             ], $linkView);
         }
     }
@@ -40390,7 +40407,7 @@ if (!empty($GLOBALS['vaak_profile_shell'])) {
 <script src="<?= h(admin_static_asset_url('app/vaak-05.js')) ?>"></script>
 <script src="<?= h(admin_static_asset_url('app/vaak-06.js')) ?>"></script>
 
-<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.s07=[<?= json_encode(getenv('VAAK_TIMELINE_SSE') === '1') ?>,<?= json_encode(admin_avatar_cache_prefix()) ?>];</script>
+<script>window.VAAK_BOOT=window.VAAK_BOOT||{};VAAK_BOOT.quoteViewer=<?= ap_feature_enabled('inline_quotes') ? (int)$vaakOwnerId : 0 ?>;VAAK_BOOT.s07=[<?= json_encode(getenv('VAAK_TIMELINE_SSE') === '1') ?>,<?= json_encode(admin_avatar_cache_prefix()) ?>];</script>
 <script src="<?= h(admin_static_asset_url('app/vaak-07.js')) ?>"></script>
 
 <script src="<?= h(admin_static_asset_url('app/vaak-08.js')) ?>"></script>

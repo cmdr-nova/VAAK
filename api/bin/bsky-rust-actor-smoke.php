@@ -15,6 +15,10 @@ $db->exec("CREATE TABLE bsky_actor_refresh_queue (
     owner_user_id integer, actor_ref text, status text, queued_at text, next_attempt_at text,
     attempts integer, locked_at text, last_error text, PRIMARY KEY(owner_user_id, actor_ref))");
 require_once __DIR__ . '/migration-reference-functions.php';
+reference_load(dirname(__DIR__).'/ap-redis.php', ['ap_worker_backpressure_limit']);
+function ap_redis_metric_inc(string $metric, int $amount = 1): void {
+    if ($metric === 'worker_backpressure') $GLOBALS['pressureMetrics'] += $amount;
+}
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_own_posts_backfill_ref', 'ap_bsky_own_posts_backfill_parse',
     'ap_bsky_own_posts_backfill_enqueue', 'ap_bsky_session_did',
@@ -72,7 +76,12 @@ $db->exec("INSERT INTO bsky_actor_refresh_queue VALUES
  (13,'active','processing','2020','2020',1,'2999',NULL),
  (14,'superseded','pending','2020','2020',0,NULL,NULL),
  (15,'delayed','pending','2020','2999',0,NULL,NULL)");
-$stats = ap_bsky_actor_refresh_worker_run(1);
+$pressureMetrics = 0;
+$db->exec("INSERT INTO bsky_actor_refresh_queue(owner_user_id,actor_ref,status,queued_at,next_attempt_at,attempts)
+        SELECT 33,'pressure-'||i,'pending','2020','2999',0 FROM generate_series(1,5001) i");
+$stats = ap_bsky_actor_refresh_worker_run(7);
+verify_actor($pressureMetrics === 1 && !isset($stats['backpressure']), 'pressure metric exactly once');
+$db->exec("DELETE FROM bsky_actor_refresh_queue WHERE owner_user_id=33");
 verify_actor(!empty($stats['rust']) && $stats['claimed'] === 1 && $calls === [[1,'sync']], 'Rust sync priority and batch cap');
 $stats = ap_bsky_actor_refresh_worker_run(12);
 verify_actor($stats['claimed'] === 6 && $stats['succeeded'] === 3 && $stats['retried'] === 1

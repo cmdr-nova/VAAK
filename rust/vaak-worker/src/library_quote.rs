@@ -225,8 +225,8 @@ fn preview_status(preview: &Value, fallback_url: &str) -> Value {
         "visibility": "public",
         "sensitive": sensitive,
         "spoiler_text": if sensitive { "Sensitive content" } else { "" },
-        "vaak_quote_open_label": if quote_target_is_bluesky(&url) || preview.get("handle").is_some() { "Open original" } else { "Open quoted" },
-        "vaak_quote_open_external": quote_target_is_bluesky(&url) || preview.get("handle").is_some()
+        "vaak_quote_open_label": if quote_target_is_bluesky(&url) || preview.get("handle").is_some() { "Open quoted post in VAAK" } else { "Open quoted" },
+        "vaak_quote_open_external": false
     });
     if let Some(card) = card {
         status["card"] = card;
@@ -706,8 +706,8 @@ mod tests {
         assert!(bsky_html.contains("https://cdn.test/bsky-quote.jpg"));
         assert!(bsky_html.contains("cw-gate"));
         assert!(bsky_html.contains("Sensitive content"));
-        assert!(bsky_html.contains("Open original"));
-        assert!(bsky_html.contains("target=\"_blank\""));
+        assert!(bsky_html.contains("Open quoted post in VAAK"));
+        assert!(!bsky_html.contains("Open original"));
 
         let cold = project(&fixture["cold_status"]);
         let cold_html = render(&cold, &facts(&cold)).unwrap();

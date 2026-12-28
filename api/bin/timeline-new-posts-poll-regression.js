@@ -110,6 +110,10 @@ function createEl(tag) {
     return child;
   };
   el.insertBefore = (child, before) => {
+    if (child.nodeType === 11) {
+      while (child.firstChild) el.insertBefore(child.firstChild, before);
+      return child;
+    }
     if (child.parentElement) child.remove();
     child.parentElement = el;
     const at = before ? el.children.indexOf(before) : -1;
@@ -152,7 +156,9 @@ function createEl(tag) {
   return el;
 }
 
+let backlogParses = 0;
 function parseHTML(html) {
+  if (String(html).includes('data-note-id="idle-0"')) backlogParses++;
   const out = [];
   const re = /<([a-z0-9]+)([^>]*)>([\s\S]*?)<\/\1>/gi;
   let match;
@@ -218,6 +224,7 @@ function boot(view) {
     addEventListener: listen(docListeners),
     emit: (type, event) => emit(docListeners, type, event),
     createElement: (tag) => createEl(tag),
+    createDocumentFragment: () => Object.assign(createEl('fragment'), {nodeType:11}),
     getElementById: (id) => body.querySelector('#' + id),
     querySelector: (sel) => body.querySelector(sel),
     querySelectorAll: (sel) => body.querySelectorAll(sel),
@@ -588,6 +595,18 @@ function check(ok, label) {
   check(held.items === timelineNode && inserted.join(',') === 'post-c,wrapped,post-b,post-a', 'click inserts the held cards at the top of the same timeline');
   check(held.newBtn().hidden === true && held.items.querySelectorAll('[data-note-id="post-a"]').length === 1, 'click clears the indicator and does not duplicate a card');
 
+  const backlog = boot('home');
+  for (let i = 0; i < 60; i++) {
+    await backlog.advance(i === 0 ? 5000 : (i === 1 ? 85000 : 45000));
+    backlog.newer().at(-1).pending.resolve(backlog.response('idle-' + i, 2000+i, {sort:2000+i}));
+    await backlog.flush();
+  }
+  check(backlogParses === 1, '60 polls parse the first held card only once');
+  check(backlog.newBtn().textContent === '60 new posts', 'long idle backlog keeps every post');
+  backlog.newBtn().click();
+  check(backlogParses === 2 && backlog.items.children.length === 60, 'revealing the full backlog parses it once');
+  check(backlog.items.firstChild.getAttribute('data-note-id') === 'idle-59', 'fragment insertion keeps newest first');
+
   const drift = boot('home');
   await drift.advance(5000);
   drift.newer()[0].pending.resolve(drift.response('', 1000));
@@ -820,9 +839,12 @@ function check(ok, label) {
   check(parked.newBtn().textContent === '1 new post' && parked.newBtn().hidden === false && parked.items.children.length === 0, 'resume restores the held posts after another timeline boot');
   await parked.advance(45000);
   check(parked.newer().length === pollsBeforePark + 1, 'resume re-arms the existing poll instead of fetching immediately');
-  parked.newer().at(-1).pending.resolve(parked.response('parked-next', 1200, { sort: 1200 }));
+  parked.newer().at(-1).pending.resolve(parked.response('', 1200, {
+    body: '<article class="tweet" data-note-id="parked-post" data-sort="1100"></article>' +
+      '<article class="tweet" data-note-id="parked-next" data-sort="1200"></article>',
+  }));
   await parked.flush();
-  check(parked.newBtn().textContent === '2 new posts', 'the held post is still counted after the parked timeline resumes');
+  check(parked.newBtn().textContent === '2 new posts', 'restored pending keys suppress a duplicate after the parked timeline resumes');
   check(parked.items === parkedItems && parked.items.children.length === 0, 'resuming still waits for a tap before inserting');
 
   // Headers arrived before sleep. The body ignores abort, and browser
@@ -870,6 +892,32 @@ function check(ok, label) {
   idle.win.emit('resume');
   await idle.advance(200);
   check(idle.newer().length === 1, 'a lost catch-up timer is replaced once on document resume');
+
+  // The screen slept for an hour with the same tab visible and focused.
+  const away = boot('home');
+  await away.advance(5000);
+  away.newer()[0].pending.resolve({ ...away.response('', 0), text: () => new Promise(() => {}) });
+  await away.flush();
+  away.dropTimers();
+  away.elapse(3600000);
+  for (const type of ['pointermove','pointerdown','wheel','keydown']) away.win.emit(type, {});
+  await away.flush();
+  await away.advance(300);
+  check(away.newer()[0].opts.signal.aborted, 'input alone aborts an hour-old stalled body');
+  check(away.newer().length === 2, 'an input burst produces exactly one recovery poll');
+  away.newer()[1].pending.resolve(away.response('after-idle', 1300, {sort:1300}));
+  await away.flush();
+  check(away.newBtn().textContent === '1 new post', 'the same tab works again without a refresh');
+  await away.advance(45000);
+  check(away.newer().length === 3, 'first input restores the regular timer');
+  const stillLive = boot('home');
+  await stillLive.advance(5000);
+  stillLive.newer()[0].pending.resolve(stillLive.response('', 0));
+  await stillLive.flush();
+  await stillLive.advance(85000);
+  stillLive.win.emit('keydown', {});
+  await stillLive.advance(300);
+  check(!stillLive.newer().at(-1).opts.signal.aborted && stillLive.newer().length === 2, 'first input preserves a fresh in-flight poll');
 
   const paging = boot('feed');
   const firstPage = paging.win.vaakRestoreTimelinePosition({ offset: 15 });

@@ -66,67 +66,7 @@ function warm_batch_log(string $msg): void
     fwrite(STDOUT, '[' . gmdate('c') . '] ' . $msg . "\n");
 }
 
-/**
- * @return list<string>
- */
-function warm_batch_collect_actors(int $eventsScan, int $staleDays): array
-{
-    $seen = [];
-    $out = [];
-    $add = static function (string $actorId) use (&$seen, &$out): void {
-        $actorId = rtrim(trim($actorId), '/');
-        if ($actorId === '' || !str_starts_with($actorId, 'https://')) {
-            return;
-        }
-        if (str_contains($actorId, 'mkultra.monster')) {
-            return;
-        }
-        if (isset($seen[$actorId])) {
-            return;
-        }
-        $seen[$actorId] = true;
-        $out[] = $actorId;
-    };
-
-    foreach (ap_following_list() as $f) {
-        $add((string) ($f['actor_id'] ?? ''));
-    }
-
-    $lim = (int) $eventsScan;
-    $st = ap_db()->query(
-        "SELECT actor_id FROM events
-         WHERE type IN ('Create', 'Announce') AND actor_id IS NOT NULL AND actor_id != ''
-         GROUP BY actor_id
-         ORDER BY MAX(id) DESC
-         LIMIT {$lim}"
-    );
-    foreach ($st->fetchAll() as $r) {
-        $add((string) ($r['actor_id'] ?? ''));
-    }
-
-    // Actors with no icon metadata yet (cheap fill)
-    foreach (ap_db()->query(
-        "SELECT actor_id FROM remote_actors
-         WHERE (icon_source_url IS NULL OR icon_source_url = '')
-         ORDER BY updated_at DESC LIMIT 80"
-    ) as $r) {
-        $add((string) ($r['actor_id'] ?? ''));
-    }
-
-    // Refresh older profile metadata too, even when its media blob is still
-    // present. This keeps names, handles, and changed avatar/header URLs from
-    // going stale indefinitely.
-    $cutoff = gmdate('c', time() - max(1, $staleDays) * 86400);
-    $stale = ap_db()->prepare(
-        'SELECT actor_id FROM remote_actors WHERE updated_at < ? ORDER BY updated_at ASC LIMIT 200'
-    );
-    $stale->execute([$cutoff]);
-    foreach ($stale->fetchAll() as $r) {
-        $add((string) ($r['actor_id'] ?? ''));
-    }
-
-    return $out;
-}
+require_once __DIR__ . '/ap-media-batch-plan.php';
 
 /**
  * True if avatar cache is missing or older than $staleDays (or force).

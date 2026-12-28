@@ -391,6 +391,7 @@ function ap_action_queue_rust_run(PDO $db, int $limit): ?array
     if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql' || getenv('VAAK_RUST_ACTION_DRAIN') === '0') return null;
     $identity = $db->query("SELECT pg_backend_pid(), 'ap_action_queue'::regclass::oid")->fetch(PDO::FETCH_NUM);
     return ap_rust_worker_exchange('action-drain', [
+        '--backpressure',
         '--backend', (string) $identity[0], '--table', (string) $identity[1], '--limit', (string) $limit,
     ], static function (array $job) use ($db): string {
         if ($job['op'] !== 'action') throw new RuntimeException('Invalid action operation');
@@ -412,12 +413,13 @@ function ap_action_queue_worker_run(int $limit = 20): array
     try {
         $db = ap_db();
         $limit = max(1, min(50, $limit));
-        $pending = (int) $db->query("SELECT COUNT(*) FROM ap_action_queue WHERE status = 'pending'")->fetchColumn();
+        $rust = ap_action_queue_rust_run($db, $limit);
+        if ($rust !== null) return $rust + ['engine'=>'rust'] + $stats;
+        // Claude: only the fallback sizes its own batch. Rust counts before recovery.
+        $pending = (int) $db->query("SELECT COUNT(*) FROM (SELECT 1 FROM ap_action_queue WHERE status = 'pending' LIMIT 5000) backlog")->fetchColumn();
         if (function_exists('ap_worker_backpressure_limit')) {
             $limit = ap_worker_backpressure_limit('actions', $limit, $pending);
         }
-        $rust = ap_action_queue_rust_run($db, $limit);
-        if ($rust !== null) return $rust + ['engine'=>'rust'] + $stats;
         $stats['engine'] = 'php';
         $now = gmdate('c');
         // Recover work abandoned by a killed worker after its lease expired.

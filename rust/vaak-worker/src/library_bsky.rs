@@ -186,7 +186,7 @@ fn legacy_quote(post:&Value,facts:&CardFacts)->Result<Option<String>>{
     if !text.is_empty(){html.push_str(&format!("<div style=\"margin-top:.25rem;white-space:pre-wrap\">{}</div>",linked_body(&serde_json::json!({"record":{"text":text}}),"bluesky")?));}
     if !media.is_empty(){html.push_str(&format!("<div class=\"quote-media\" style=\"margin-top:.45rem\">{}</div>",super::card::media_row(&media,facts.lazy_media)));}
     else if cached_regex!(r"https?://|www\.").is_match(&text){bail!("legacy quote OG budget requires PHP fallback");}
-    if open{html.push_str(&format!("<div class=\"meta\" style=\"margin-top:.35rem\"><a href=\"{}\">Open quoted</a> · <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open original</a></div>",esc(&href),esc(&url)));}
+    if open{html.push_str(&format!("<div class=\"meta\" style=\"margin-top:.35rem\"><a href=\"{}\">Open quoted post in VAAK</a></div>",esc(&href)));}
     html.push_str("</div>");Ok(Some(html))
 }
 pub(crate) fn sensitive(post:&Value)->bool{

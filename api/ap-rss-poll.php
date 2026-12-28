@@ -39,24 +39,23 @@ foreach ($argv as $arg) {
 
 ap_rss_migrate();
 
-$feeds = [];
-if ($feedId > 0) {
-    $one = ap_rss_feed_by_id($feedId);
-    if (is_array($one)) {
-        $feeds = [$one];
-    }
-} else {
-    $feeds = ap_rss_feeds_due($maxFeeds, $minAge);
-}
-
+require_once __DIR__ . '/ap-rss-due.php';
+$ids = $feedId > 0 ? [$feedId] : ap_rss_poll_ids($maxFeeds, $minAge);
+$count = 0;
 $ok = 0;
 $fail = 0;
 $added = 0;
 $skipped = 0;
-foreach ($feeds as $feed) {
-    $id = (int) ($feed['id'] ?? 0);
+foreach ($ids as $id) {
+    // Explicit operator requests retain the existing age and enabled overrides.
+    $feed = $feedId > 0 ? ap_rss_feed_by_id($id) : ap_rss_poll_due_row($id, $minAge);
+    if (!$feed) {
+        if ($feedId === 0) $skipped++;
+        continue;
+    }
+    $count++;
     $url = (string) ($feed['feed_url'] ?? '');
-    echo '[' . gmdate('c') . "] feed={$id} url={$url}\n";
+    echo '[' . gmdate('c') . "] feed={$id}\n";
     if ($dryRun) {
         continue;
     }
@@ -66,7 +65,7 @@ foreach ($feeds as $feed) {
         echo "  skip host backoff\n";
         continue;
     }
-    $res = ap_rss_refresh_feed($id);
+    $res = ap_rss_refresh_loaded_feed($feed, false);
     if (!empty($res['ok'])) {
         $ok++;
         $added += (int) ($res['added'] ?? 0);
@@ -82,5 +81,5 @@ foreach ($feeds as $feed) {
         : 350000;
     usleep($pauseUs);
 }
-echo '[' . gmdate('c') . "] done feeds=" . count($feeds)
+echo '[' . gmdate('c') . "] done feeds=" . $count
     . " ok={$ok} fail={$fail} skipped={$skipped} added={$added}\n";

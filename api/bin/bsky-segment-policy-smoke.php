@@ -13,10 +13,11 @@ reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_crosspost_status', 'ap_bsky_crosspost_status_inner', 'ap_bsky_session_did',
     'ap_bsky_build_segment', 'ap_bsky_write_segment', 'ap_bsky_crosspost_retries_migrate',
     'ap_bsky_crosspost_retry_one', 'ap_bsky_crosspost_retry_mark_done', 'ap_bsky_crosspost_retry_enqueue',
-    'ap_bsky_crosspost_retry_worker_run', 'ap_bsky_crosspost_should_retry', 'ap_bsky_crosspost_retry_backoff_sec',
+    'ap_bsky_crosspost_should_retry', 'ap_bsky_crosspost_retry_backoff_sec',
     'ap_note_attach_bsky_proxy',
     'ap_bsky_split_thread_text', 'ap_bsky_grapheme_length', 'ap_bsky_reply_parent_did',
 ]);
+require dirname(__DIR__) . '/ap-bsky-retry-effects.php';
 const AP_BSKY_POST_GRAPHEME_LIMIT = 300;
 const AP_BSKY_CROSSPOST_BUDGET_CLI = 180;
 function ap_bsky_budget_begin(): void {}

@@ -24,7 +24,10 @@ function ap_db(): PDO {return !empty($GLOBALS['clicking']) ? $GLOBALS['click'] :
 function ap_db_driver(PDO $db): string {return 'pgsql';}
 function ap_db_last_insert_id($table,$key,$db): int {return (int)$db->lastInsertId('ap_action_queue_id_seq');}
 function ap_signal_record(...$args): void {}
-function ap_worker_backpressure_limit($queue,$limit,$pending): int {return min($limit,$GLOBALS['cap']);}
+reference_load(dirname(__DIR__).'/ap-redis.php', ['ap_worker_backpressure_limit']);
+function ap_redis_metric_inc(string $metric, int $amount = 1): void {
+    if ($metric === 'worker_backpressure') $GLOBALS['pressureMetrics'] += $amount;
+}
 function ap_action_queue_clear_caches($owner,$platform): void {$GLOBALS['clears'][] = [$owner,$platform];}
 function queue_click(string $name,bool $want=true,int $owner=1,array $receipt=[]): int {
     $platform = $name==='undo'?'bsky':'fedi';
@@ -76,15 +79,18 @@ foreach (['php','rust'] as $engine) {
         UPDATE ap_action_queue SET status='processing',claimed_at='$later' WHERE id={$ids['live']};
         UPDATE ap_action_queue SET next_attempt_at='$later' WHERE id IN ({$ids['delayed']},$other);
         UPDATE ap_action_queue SET payload_json='{' WHERE id={$ids['bad']}");
-    $cap=1;
-    $stats=ap_action_queue_worker_run(50);
+    $pressureMetrics = 0;
+    $db->exec("INSERT INTO ap_action_queue(owner_user_id,platform,action_kind,target_key,desired_state,next_attempt_at,created_at,updated_at)
+        SELECT 33,'fedi','follow','pressure-'||i,1,'2999','','' FROM generate_series(1,250) i");
+    $stats = ap_action_queue_worker_run(2);
+    check_action($pressureMetrics === 1 && !isset($stats['backpressure']), 'pressure metric exactly once');
+    $db->exec("DELETE FROM ap_action_queue WHERE owner_user_id=33");
     check_action($stats['engine']===$engine && $stats['claimed']===1 && $stats['superseded']===1,'engine and pressure limit');
     $first=$read()['https://remote.test/undo'];
     $uri='at://did:plc:test/app.bsky.feed.repost/'.$key;
     check_action($first['status']==='pending' && $first['confirmed_state']===1 && $first['desired_state']===0 && json_decode($first['receipt_json'],true)['record_uri']===$uri,'undo inherits receipt');
     check_action(json_decode($db->query("SELECT payload_json FROM ap_action_queue WHERE id={$ids['undo']}")->fetchColumn(),true)['record_key']===$key,'stable record key');
     check_action(ap_action_queue_status(1,$other)===null && ap_action_queue_status(2,$other)['revision']===1,'owner isolation');
-    $cap=50;
     $stats=ap_action_queue_worker_run(50);
     $rows=$read();
     $one=static fn ($name) => $rows['https://remote.test/'.$name];

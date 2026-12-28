@@ -93,6 +93,7 @@ mod bsky_warm_plan;
 mod bsky_workers;
 mod wafrn_catalog;
 mod worker_bridge;
+mod queue_budget;
 mod media_warm_queue;
 mod publish_queue;
 mod scheduled_blog;
@@ -103,6 +104,9 @@ mod search_prune;
 mod search_index;
 mod search_gaps;
 mod bsky_gone;
+mod bsky_retry_plan;
+mod rss_due;
+mod media_batch;
 mod bsky_observations;
 mod archive_move;
 mod cache_prune;
@@ -152,6 +156,7 @@ mod search_components;
 mod cleanup;
 mod fanout_host;
 mod follow_fallback;
+mod follow_rows;
 mod ap_sign;
 mod inbox_accept;
 mod fanout_delivery;
@@ -185,6 +190,7 @@ struct Cli {
 enum Command {
     /// PHP CLI adapter only. Requires a ready handshake before queue writes.
     ActorRefresh {
+        #[arg(long)] backpressure: bool,
         #[arg(long)] sync_sources: Option<String>,
         #[arg(long)] limit: usize,
         #[arg(long)] backend: i32,
@@ -423,12 +429,14 @@ enum Command {
     },
     /// Scheduled PHP action launcher only. The action-queue inspector remains read-only.
     ActionDrain {
+        #[arg(long)] backpressure: bool,
         #[arg(long)] backend: i32,
         #[arg(long)] table: i64,
         #[arg(long)] limit: usize,
     },
     /// Scheduled PHP publication launcher only. Never sends posts itself.
     PublishQueue {
+        #[arg(long)] backpressure: bool,
         #[arg(long)] backend: i32,
         #[arg(long)] table: i64,
         #[arg(long)] limit: usize,
@@ -447,6 +455,39 @@ enum Command {
         #[arg(long)] table: i64,
         #[arg(long)] now: i64,
         #[arg(long)] limit: usize,
+    },
+    /// Recover expired Bluesky retries and return due IDs to the CLI adapter.
+    BskyRetryPlan {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: usize,
+    },
+    /// Apply due daily resonance loss for unlinked players only.
+    PhyrianDecay {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] links: i64,
+        #[arg(long)] limit: i64,
+    },
+    /// Load bounded follow recovery candidates from the local follow graph.
+    FollowFallbackRows {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+    },
+    /// Background avatar and header warming candidates.
+    MediaBatchPlan {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] actors: i64,
+        #[arg(long)] events: i64,
+        #[arg(long)] cutoff: String,
+    },
+    /// CLI adapter only. Return due RSS subscription IDs in polling order.
+    RssDue {
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] limit: i64,
+        #[arg(long)] min_age: i32,
     },
     /// PHP CLI adapter only. Schedule guarded ListenBrainz requests.
     ListenbrainzPoll,
@@ -715,9 +756,9 @@ fn main() -> Result<()> {
     // CLI workers speak a private line protocol over pipes. Keep stdout
     // free of tracing and avoid starting the web runtime or reading its secrets.
     match &cli.cmd {
-        Command::ActorRefresh {limit, backend, table, sync_sources} => {
+        Command::ActorRefresh {limit, backend, table, sync_sources, backpressure} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                .block_on(bsky_workers::refresh(*limit, *backend, *table, sync_sources.as_deref()));
+                .block_on(bsky_workers::refresh(*limit, *backend, *table, sync_sources.as_deref(), *backpressure));
         }
         Command::ScheduledBlog {backend, table, limit, now} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
@@ -849,17 +890,29 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(poll_tally::run(*backend, *table, *now));
         }
-        Command::ActionDrain {backend, table, limit} => {
+        Command::ActionDrain {backend, table, limit, backpressure} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                .block_on(action_queue::drain::run(*backend, *table, *limit));
+                .block_on(action_queue::drain::run(*backend, *table, *limit, *backpressure));
         }
-        Command::PublishQueue {backend, table, limit} => {
+        Command::PublishQueue {backend, table, limit, backpressure} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                .block_on(publish_queue::run(*backend, *table, *limit));
+                .block_on(publish_queue::run(*backend, *table, *limit, *backpressure));
         }
         Command::MediaWarmQueue {backend, table, limit, budget} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(media_warm_queue::run(*backend, *table, *limit, *budget));
+        }
+        Command::MediaBatchPlan {backend, table, actors, events, cutoff} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(media_batch::run(*backend, *table, *actors, *events, cutoff));
+        }
+        Command::RssDue {backend, table, limit, min_age} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(rss_due::run(*backend, *table, *limit, *min_age));
+        }
+        Command::BskyRetryPlan {backend, table, limit} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(bsky_retry_plan::run(*backend, *table, *limit));
         }
         Command::BskyGonePlan {backend, table, now, limit, sweep_sources} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
@@ -868,6 +921,14 @@ fn main() -> Result<()> {
         Command::WafrnFriendRefresh { check_stdin } => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(wafrn_catalog::run(*check_stdin));
+        }
+        Command::PhyrianDecay {backend, table, links, limit} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(phyrian::decay::run(*backend, *table, *links, *limit));
+        }
+        Command::FollowFallbackRows {backend, table} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(follow_rows::run(*backend, *table));
         }
         Command::FollowFallbackPlan => return follow_fallback::run_plan(),
         Command::BlocklistPlan {backend, table, blocks, subscription} => {
@@ -935,7 +996,7 @@ async fn worker_main(cli: Cli) -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::FollowFallbackPlan | Command::JetstreamWanted { .. } | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::LocalPostPlan { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::ArchiveMove { .. } | Command::ActorPrune { .. } | Command::SessionPrune { .. } | Command::TmpPrune { .. } | Command::InboxRecover { .. } | Command::InboxPrune { .. } | Command::OauthRevokedPrune { .. } | Command::DeletedMentionsPrune { .. } | Command::DeletedDmsPrune { .. } | Command::ColdArchivePrune { .. } | Command::HomeSuppressionPrune { .. } | Command::HomeExemptPrune { .. } | Command::OauthExpiredPrune { .. } | Command::AskPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyOwnerPage { .. } | Command::BskyWarmPlan { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::BskyGonePlan { .. } | Command::BlocklistPlan { .. } | Command::ListenbrainzDue { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::PhyrianDecay { .. } | Command::FollowFallbackRows { .. } | Command::FollowFallbackPlan | Command::JetstreamWanted { .. } | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::LocalPostPlan { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::ArchiveMove { .. } | Command::ActorPrune { .. } | Command::SessionPrune { .. } | Command::TmpPrune { .. } | Command::InboxRecover { .. } | Command::InboxPrune { .. } | Command::OauthRevokedPrune { .. } | Command::DeletedMentionsPrune { .. } | Command::DeletedDmsPrune { .. } | Command::ColdArchivePrune { .. } | Command::HomeSuppressionPrune { .. } | Command::HomeExemptPrune { .. } | Command::OauthExpiredPrune { .. } | Command::AskPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyOwnerPage { .. } | Command::BskyWarmPlan { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::MediaBatchPlan { .. } | Command::RssDue { .. } | Command::BskyRetryPlan { .. } | Command::BskyGonePlan { .. } | Command::BlocklistPlan { .. } | Command::ListenbrainzDue { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,

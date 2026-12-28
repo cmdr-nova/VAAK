@@ -10,6 +10,7 @@
     if (!neu) return null;
     const beforeTop = oldEl.getBoundingClientRect().top;
     oldEl.replaceWith(neu);
+    enqueueInlineQuotes(neu);
     const afterTop = neu.getBoundingClientRect().top;
     const delta = afterTop - beforeTop;
     if (Math.abs(delta) > 1) {
@@ -125,9 +126,103 @@
     }
   }
 
+  // Claude: only ask about visible, unresolved quotes. The background warmer
+  // owns network I/O. Never replace the parent post or its interaction state.
+  function watchInlineQuotes() {
+    const viewer = window.VAAK_BOOT?.quoteViewer;
+    if (!viewer || !window.IntersectionObserver || !window.AbortController) return () => {};
+    const visible = new Set();
+    const state = new WeakMap();
+    let busy = false, timer = 0;
+    const observer = new IntersectionObserver(entries => {
+      for (const {target, isIntersecting} of entries) {
+        if (isIntersecting) visible.add(target);
+        else visible.delete(target);
+      }
+      schedule();
+    }, {rootMargin:'160px'});
+    function schedule() {
+      clearTimeout(timer);
+      if (busy || document.hidden) return;
+      let next = Infinity;
+      for (const a of visible) {
+        if (!a.isConnected) { visible.delete(a); observer.unobserve(a); continue; }
+        next = Math.min(next, state.get(a).due);
+      }
+      if (Number.isFinite(next)) timer = setTimeout(check, Math.max(80, next - Date.now()));
+    }
+    async function check() {
+      if (document.hidden || busy) return;
+      const urls = [], links = [];
+      for (const a of visible) {
+        const url = a.dataset.quoteWait;
+        const entry = state.get(a);
+        if (!a.isConnected || entry.due > Date.now()) continue;
+        if (!urls.includes(url)) {
+          if (urls.length === 4 || encodeURIComponent(JSON.stringify([...urls,url])).length > 7000) continue;
+          urls.push(url);
+        }
+        links.push(a);
+        entry.tries++;
+        entry.due = Date.now() + (entry.tries === 1 ? 1800 : 4500);
+      }
+      if (!urls.length) return schedule();
+      busy = true;
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 4000);
+      try {
+        const view = new URLSearchParams(window.location.search).get('view') || 'home';
+        const from = ['home','feed','local','mentions','status','foryou'].includes(view) ? view : 'home';
+        const res = await fetch('?view=' + from + '&partial=1&quote_cache=1&viewer=' + viewer, {
+          credentials:'same-origin', cache:'no-store', redirect:'error', signal:controller.signal,
+          headers:{'X-Vaak-Quotes':encodeURIComponent(JSON.stringify(urls)), Accept:'application/json'}
+        });
+        if (!res.ok) return;
+        const cards = await res.json();
+        if (!Array.isArray(cards) || cards.length !== urls.length) return;
+        for (const a of links) {
+          const html = cards[urls.indexOf(a.dataset.quoteWait)];
+          const block = a.closest('.quote-block');
+          if (!block || !a.isConnected || !html || typeof html !== 'string' ||
+              window.VAAK_BOOT.quoteViewer !== viewer || block.contains(document.activeElement)) continue;
+          const wrap = document.createElement('template');
+          wrap.innerHTML = html.trim();
+          const card = wrap.content.firstElementChild;
+          if (!card?.classList.contains('quote-block')) continue;
+          block.replaceWith(card);
+          window.novaEnhanceTweetFolds?.(card);
+        }
+      } catch (_) {
+        // Leave the ordinary in-app link usable even when offline.
+      } finally {
+        clearTimeout(deadline);
+        for (const a of links) {
+          if (!a.isConnected || state.get(a).tries >= 3) {
+            observer.unobserve(a);
+            visible.delete(a);
+          }
+        }
+        busy = false;
+        schedule();
+      }
+    }
+    document.addEventListener('visibilitychange', schedule);
+    return scope => {
+      scope.querySelectorAll('a[data-quote-wait]').forEach(a => {
+        const url = a.dataset.quoteWait;
+        if (state.has(a) || !url.startsWith('https://') || url.length > 2000 ||
+            encodeURIComponent(JSON.stringify([url])).length > 7000) return;
+        state.set(a, {tries:0, due:Date.now()+650});
+        observer.observe(a);
+      });
+    };
+  }
+  const enqueueInlineQuotes = watchInlineQuotes();
+
   const BOOST_HYDRATE_SELECTOR = 'article.tweet-boost[data-boost-hydrate="1"], article.tweet-boost[data-boost-hydrate-local="1"], article.tweet[data-create-hydrate="1"]';
   function enqueueBoostHydrates(root) {
     const scope = root || document;
+    enqueueInlineQuotes(scope);
     const cards = Array.from(scope.querySelectorAll(BOOST_HYDRATE_SELECTOR));
     // A single card passed in is checked too, not only what it contains.
     if (scope.matches && scope.matches(BOOST_HYDRATE_SELECTOR)) cards.unshift(scope);
@@ -427,19 +522,35 @@
     return false;
   }
 
+  // Claude: while a tab sits idle, the New posts backlog can span hours.
+  // Index each accepted batch once. Never retain its detached DOM or share
+  // pending keys between timeline views. Older snapshots carry HTML alone.
+  let pendingKeys = Object.create(null);
+  function indexTimelineCards(scope, keys) {
+    scope.querySelectorAll('article.tweet, .tweet-thread-seg').forEach((el) => {
+      rememberTimelineCard(keys, el);
+    });
+  }
   function seenKeys() {
-    const keys = {};
-    const add = (scope) => {
-      scope.querySelectorAll('article.tweet, .tweet-thread-seg').forEach((el) => {
-        rememberTimelineCard(keys, el);
-      });
-    };
-    add(items);
-    // Poll overlap also includes cards waiting behind the New posts button.
-    const pending = document.createElement('div');
-    pending.innerHTML = pendingHtml;
-    add(pending);
+    if (!pendingKeys) {
+      pendingKeys = Object.create(null);
+      if (pendingHtml) {
+        const restored = document.createElement('div');
+        restored.innerHTML = pendingHtml;
+        indexTimelineCards(restored, pendingKeys);
+      }
+    }
+    // Per-poll writes shadow the backlog without copying or altering it.
+    const keys = Object.create(pendingKeys);
+    indexTimelineCards(items, keys);
     return keys;
+  }
+
+  function queueNewPosts(filtered) {
+    indexTimelineCards(filtered.batch, pendingKeys);
+    pendingHtml = filtered.html + pendingHtml;
+    pendingCount += filtered.count;
+    pendingSourceCount += filtered.sourceCount;
   }
 
   function isPollTimelineCard(el) {
@@ -476,7 +587,7 @@
     if (opts && opts.dropKnownAncestors) {
       // An older page can carry a self-reply whose parent is already on
       // screen (ranked order). Keep the new reply, drop its repainted parent.
-      const onScreen = Object.assign({}, known);
+      const onScreen = Object.create(known);
       cards.forEach((el) => {
         if (!el.classList.contains('tweet-thread')) return;
         el.querySelectorAll('.tweet-thread-seg--ancestor').forEach((ancestor) => {
@@ -496,7 +607,7 @@
     });
     // Raw selected entries and painted thread wrappers are different counts.
     // Count new source entries before folding their shared parent.
-    const sourceKnown = Object.assign({}, known);
+    const sourceKnown = Object.create(known);
     let sourceCount = 0;
     cards.forEach((el) => {
       if (cardIsKnown(sourceKnown, el)) return;
@@ -519,6 +630,7 @@
     });
     return {
       html: out.innerHTML,
+      batch: out,
       count: out.children.length,
       sourceCount,
       parsed: cards.length,
@@ -640,6 +752,13 @@
     syncPendingPostTitle();
   }
 
+  function prependTimelineBatch(incoming) {
+    // Move the cards already parsed for thread reconciliation in one DOM write.
+    const fragment = document.createDocumentFragment();
+    while (incoming.firstChild) fragment.appendChild(incoming.firstChild);
+    items.insertBefore(fragment, items.firstChild);
+  }
+
   function insertPending(opts) {
     const scrollToTop = !!(opts && opts.scrollToTop);
     if (!pendingHtml || pendingCount <= 0) {
@@ -649,6 +768,7 @@
     const html = pendingHtml;
     const count = pendingSourceCount || pendingCount;
     pendingHtml = '';
+    pendingKeys = Object.create(null);
     pendingCount = 0;
     pendingSourceCount = 0;
     updateNewBtn();
@@ -657,7 +777,6 @@
     const incoming = document.createElement('div');
     incoming.innerHTML = html;
     reconcileThreadAncestors(incoming);
-    items.insertAdjacentHTML('afterbegin', html);
     // The inserted card is now the head. Move the poll cursor to its sort so
     // the next check does not count the post the reader already sees.
     incoming.querySelectorAll('article.tweet, article.tweet-thread').forEach((el) => {
@@ -667,6 +786,7 @@
         items.dataset.newest = String(newestTs);
       }
     });
+    prependTimelineBatch(incoming);
     offset += count;
     items.dataset.offset = String(offset);
     if (typeof window.novaEnhanceTweetFolds === 'function') {
@@ -819,7 +939,11 @@
         try { activeTimelinePollAbort.abort(); } catch (e) {}
         return;
       }
-      pollTimelineAutomatically({ catchUp: true, afterHidden: forced });
+      // Start the next interval after jitter. Otherwise the timer fires
+      // just before the cadence gate and silently skips a whole interval.
+      if (pollTimelineAutomatically({ catchUp: true, afterHidden: forced })) {
+        ensureTimelinePollTimer(true);
+      }
     }, jitter);
   }
   async function pollNewer(options) {
@@ -893,9 +1017,7 @@
       if (!filtered.parsed) return;
       commitNewerCursor(filtered, newestHdr);
       if (!filtered.count) return;
-      pendingHtml = filtered.html + pendingHtml;
-      pendingCount += filtered.count;
-      pendingSourceCount += filtered.sourceCount;
+      queueNewPosts(filtered);
       ensureNewPostsBtn();
       updateNewBtn();
     } catch (e) {
@@ -1752,9 +1874,7 @@
           if (!filtered.parsed) return;
           commitNewerCursor(filtered, headerTs);
           if (!filtered.count) return;
-          pendingHtml = filtered.html + pendingHtml;
-          pendingCount += filtered.count;
-          pendingSourceCount += filtered.sourceCount;
+          queueNewPosts(filtered);
           ensureNewPostsBtn();
           updateNewBtn();
         } catch (e) {}
@@ -1837,6 +1957,29 @@
     ensureTimelinePollTimer(true);
     scheduleTimelineCatchUp(true);
   }
+  // A screen can sleep with Chrome still focused. No visibility, focus or
+  // resume event is guaranteed. Recover only overdue reads on first input,
+  // keeping the current scroll position, pending posts and composer intact.
+  let lastTimelineInput = Date.now();
+  function checkIdleTimeline() {
+    const now = Date.now();
+    const gap = now - lastTimelineInput;
+    lastTimelineInput = now;
+    if (gap < POLL_MS || document.hidden || timelinePollSuspended) return;
+    expireTimelineReads();
+    if (timelineDetached() || !timelineHeadPollView()) return;
+    if (lastTimelinePollAt !== null && now - lastTimelinePollAt < POLL_MS) return;
+    // Allow aborted reads to release their navigation guards first.
+    window.setTimeout(() => {
+      if (document.hidden || timelinePollSuspended || timelineDetached()
+          || window.__vaakNavigationPending || tabSwapBusy || !timelineHeadPollView()) return;
+      ensureTimelinePollTimer(true);
+      scheduleTimelineCatchUp(true);
+    }, 0);
+  }
+  for (const event of ['pointermove', 'pointerdown', 'keydown', 'wheel']) {
+    window.addEventListener(event, checkIdleTimeline, {capture:true, passive:true});
+  }
   document.addEventListener('resume', resumeTimeline);
   window.addEventListener('resume', resumeTimeline);
   if (['home', 'local', 'feed'].includes(viewName)) {
@@ -1914,10 +2057,13 @@
     });
     if (!removed) return;
     pendingHtml = wrap.innerHTML;
+    pendingKeys = Object.create(null);
+    indexTimelineCards(wrap, pendingKeys);
     pendingCount = Math.max(0, pendingCount - removed);
     pendingSourceCount = Math.max(0, pendingSourceCount - removed);
     if (pendingCount <= 0) {
       pendingHtml = '';
+      pendingKeys = Object.create(null);
       pendingCount = 0;
       pendingSourceCount = 0;
     }
@@ -2072,6 +2218,7 @@
       viewName = nextView;
       syncTimelineKindFlags();
       pendingHtml = '';
+      pendingKeys = Object.create(null);
       pendingCount = 0;
       pendingSourceCount = 0;
       updateNewBtn();
@@ -2095,10 +2242,8 @@
         // the ranked page the server just served.
         const carried = filterNewHtml(carryPendingHtml);
         if (carried.count > 0) {
-          const incoming = document.createElement('div');
-          incoming.innerHTML = carried.html;
-          reconcileThreadAncestors(incoming);
-          items.insertAdjacentHTML('afterbegin', carried.html);
+          reconcileThreadAncestors(carried.batch);
+          prependTimelineBatch(carried.batch);
         }
       }
       // The poll cursor already moved past what this tab has seen. A stale
@@ -2268,6 +2413,7 @@
       stickToTopTimer = 0;
     }
     pendingHtml = '';
+    pendingKeys = Object.create(null);
     pendingCount = 0;
     pendingSourceCount = 0;
     notifMaxId = items.dataset.maxId || '';
@@ -2356,6 +2502,7 @@
     if (paintedNewest > 0) newestTs = paintedNewest;
     if (snap && typeof snap === 'object') {
       pendingHtml = String(snap.pendingHtml || '');
+      pendingKeys = null;
       pendingCount = Number(snap.pendingCount) || 0;
       pendingSourceCount = Number(snap.pendingSourceCount) || 0;
       const snappedNewest = Number(snap.newestTs) || 0;
