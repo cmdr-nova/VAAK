@@ -11,6 +11,13 @@ struct Request {
     hosts: Vec<String>,
     per_host: i64,
     pending_before: String,
+    timing_tables: Option<[i64; 2]>,
+}
+
+#[derive(Deserialize)]
+struct Keys {
+    hosts: Vec<String>,
+    actors: Vec<String>,
 }
 
 pub async fn run(backend: i32, table: i64) -> Result<()> {
@@ -66,5 +73,50 @@ pub async fn run(backend: i32, table: i64) -> Result<()> {
             "followed_at": row.try_get::<_,Option<&str>>(5)?,
         }));
     }
-    bridge::send(json!({"done":{"rows":output}}))
+    let Some(tables) = request.timing_tables else {
+        return bridge::send(json!({"done":{"rows":output}}));
+    };
+    // PHP owns host/actor normalization, including pending follows outside
+    // the host window. Never copy validators or remote fetch URLs into the plan.
+    let keys: Keys = serde_json::from_value(bridge::exchange(json!({
+        "op":"timing_keys", "rows":output
+    }))?)?;
+    ensure!(
+        keys.hosts.len() <= 114 && keys.actors.len() <= output.len(),
+        "invalid follow timing limits"
+    );
+    if keys.actors.is_empty() {
+        return bridge::send(json!({"done":{"times":[]}}));
+    }
+    // Verify both additional relations before returning any timestamps. A
+    // temporary table on the adapter connection can shadow a persistent one.
+    let identity = db
+        .query_one(
+            "SELECT 'ap_inbox_host_seen'::regclass::oid::bigint,
+                'ap_follow_fallback_state'::regclass::oid::bigint",
+            &[],
+        )
+        .await?;
+    ensure!(
+        tables == [identity.try_get::<_, i64>(0)?, identity.try_get(1)?],
+        "follow timing relation mismatch"
+    );
+    let mut times = Vec::new();
+    for row in db
+        .query(
+            "SELECT true, host, last_seen_at FROM ap_inbox_host_seen WHERE host = ANY($1::text[])
+         UNION ALL
+         SELECT false, actor_id, next_attempt_at FROM ap_follow_fallback_state
+         WHERE actor_id = ANY($2::text[]) AND next_attempt_at IS NOT NULL",
+            &[&keys.hosts, &keys.actors],
+        )
+        .await?
+    {
+        times.push((
+            row.try_get::<_, bool>(0)?,
+            row.try_get::<_, String>(1)?,
+            row.try_get::<_, String>(2)?,
+        ));
+    }
+    bridge::send(json!({"done":{"times":times}}))
 }

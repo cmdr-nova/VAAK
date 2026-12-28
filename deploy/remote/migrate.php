@@ -1485,6 +1485,16 @@ function vaak_migrate_main(array $argv): void
             }
         }
 
+        // Existing links keep their success timestamp. New installs get these
+        // nullable fields from ap_phyrian_bridge_migrate when the bridge is created.
+        if ($lock->query("SELECT to_regclass('phyrian_bridge_links')")->fetchColumn()) {
+            foreach (['sync_failed_at' => 'TIMESTAMPTZ', 'sync_failures' => 'SMALLINT'] as $column => $type) {
+                if (!$lock->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+                    AND table_name='phyrian_bridge_links' AND column_name='$column'")->fetchColumn()) {
+                    $lock->exec("ALTER TABLE phyrian_bridge_links ADD COLUMN IF NOT EXISTS $column $type");
+                }
+            }
+        }
         // Owner-only, nullable metadata. Avoid ALTER's exclusive lock on repeat deployments.
         if (!$lock->query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
             AND table_name='ap_inbox_spool' AND column_name='follow_progress'")->fetchColumn()) {

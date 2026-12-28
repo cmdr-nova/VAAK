@@ -90,6 +90,8 @@ function ap_phyrian_bridge_migrate(?PDO $db = null): void
                 avatar_uuid TEXT NOT NULL UNIQUE,
                 avatar_name TEXT NOT NULL DEFAULT '',
                 strain_snapshot TEXT,
+                sync_failed_at TIMESTAMPTZ,
+                sync_failures SMALLINT,
                 status TEXT NOT NULL DEFAULT 'verified',
                 verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -891,9 +893,11 @@ function ap_phyrian_bridge_apply_opensim_player(int $ownerUserId, array $osPlaye
  *
  * @return array{ok:bool,error?:string,player?:array<string,mixed>,skipped?:bool,changed?:bool}
  */
-function ap_phyrian_bridge_sync_from_opensim(int $ownerUserId, bool $force = false): array
+function ap_phyrian_bridge_sync_from_opensim(int $ownerUserId, bool $force = false, ?array &$attempt = null): array
 {
     $link = ap_phyrian_bridge_link_for_user($ownerUserId);
+    // The timer uses this exact link version to fence a late failure.
+    $attempt = $link;
     if ($link === null) {
         return ['ok' => false, 'error' => 'Not linked to OpenSim.', 'skipped' => true];
     }

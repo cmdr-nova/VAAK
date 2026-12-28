@@ -462,6 +462,14 @@ enum Command {
         #[arg(long)] table: i64,
         #[arg(long)] limit: usize,
     },
+    /// Select verified OpenSim mirror owners in oldest-sync order.
+    PhyrianSyncPlan {
+        #[arg(long)] force: bool,
+        #[arg(long)] backend: i32,
+        #[arg(long)] table: i64,
+        #[arg(long)] owner: i64,
+        #[arg(long)] limit: i64,
+    },
     /// Apply due daily resonance loss for unlinked players only.
     PhyrianDecay {
         #[arg(long)] backend: i32,
@@ -922,6 +930,10 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(wafrn_catalog::run(*check_stdin));
         }
+        Command::PhyrianSyncPlan {backend, table, owner, limit, force} => {
+            return tokio::runtime::Builder::new_current_thread().enable_all().build()?
+                .block_on(phyrian::sync_plan::run(*backend, *table, *owner, *limit, *force));
+        }
         Command::PhyrianDecay {backend, table, links, limit} => {
             return tokio::runtime::Builder::new_current_thread().enable_all().build()?
                 .block_on(phyrian::decay::run(*backend, *table, *links, *limit));
@@ -996,7 +1008,7 @@ async fn worker_main(cli: Cli) -> Result<()> {
     tracing::info!(env = ?config::env_snapshot(), "vaak-worker starting");
 
     match cli.cmd {
-        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::PhyrianDecay { .. } | Command::FollowFallbackRows { .. } | Command::FollowFallbackPlan | Command::JetstreamWanted { .. } | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::LocalPostPlan { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::ArchiveMove { .. } | Command::ActorPrune { .. } | Command::SessionPrune { .. } | Command::TmpPrune { .. } | Command::InboxRecover { .. } | Command::InboxPrune { .. } | Command::OauthRevokedPrune { .. } | Command::DeletedMentionsPrune { .. } | Command::DeletedDmsPrune { .. } | Command::ColdArchivePrune { .. } | Command::HomeSuppressionPrune { .. } | Command::HomeExemptPrune { .. } | Command::OauthExpiredPrune { .. } | Command::AskPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyOwnerPage { .. } | Command::BskyWarmPlan { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::MediaBatchPlan { .. } | Command::RssDue { .. } | Command::BskyRetryPlan { .. } | Command::BskyGonePlan { .. } | Command::BlocklistPlan { .. } | Command::ListenbrainzDue { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
+        Command::ActorRefresh { .. } | Command::WafrnFriendRefresh { .. } | Command::PhyrianSyncPlan { .. } | Command::PhyrianDecay { .. } | Command::FollowFallbackRows { .. } | Command::FollowFallbackPlan | Command::JetstreamWanted { .. } | Command::JetstreamIngest | Command::ScheduledBlog { .. } | Command::LocalPostPlan { .. } | Command::ScheduledPosts { .. } | Command::EmojiPrune { .. } | Command::ArchiveMove { .. } | Command::ActorPrune { .. } | Command::SessionPrune { .. } | Command::TmpPrune { .. } | Command::InboxRecover { .. } | Command::InboxPrune { .. } | Command::OauthRevokedPrune { .. } | Command::DeletedMentionsPrune { .. } | Command::DeletedDmsPrune { .. } | Command::ColdArchivePrune { .. } | Command::HomeSuppressionPrune { .. } | Command::HomeExemptPrune { .. } | Command::OauthExpiredPrune { .. } | Command::AskPrune { .. } | Command::SignalPrune { .. } | Command::MastoStatusKeyPrune { .. } | Command::NotificationProjectionPrune { .. } | Command::PreviewPrune { .. } | Command::BskyObservationRefresh { .. } | Command::BskyCachePrune { .. } | Command::BskyOwnerPage { .. } | Command::BskyWarmPlan { .. } | Command::BskyFollowedCache { .. } | Command::SearchGaps { .. } | Command::SearchIndex { .. } | Command::SearchPrune { .. } | Command::PollTallyPlan { .. } | Command::ActionDrain { .. } | Command::PublishQueue { .. } | Command::MediaWarmQueue { .. } | Command::MediaBatchPlan { .. } | Command::RssDue { .. } | Command::BskyRetryPlan { .. } | Command::BskyGonePlan { .. } | Command::BlocklistPlan { .. } | Command::ListenbrainzDue { .. } | Command::ListenbrainzPoll | Command::MastoRouteReport { .. } => unreachable!(),
         Command::NotifBadge {
             once,
             compare,

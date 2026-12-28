@@ -65,6 +65,7 @@ php_tests=(
   api/bin/masto-hydrate-cost-smoke.php
   api/bin/tl-stale-refresh-smoke.php
   api/bin/webfinger-breaker-smoke.php
+  api/bin/threads-follow-smoke.php
   api/bin/search-index-deferred-smoke.php
   api/bin/masto-search-mastodon-smoke.php
   api/bin/masto-search-decode-smoke.php

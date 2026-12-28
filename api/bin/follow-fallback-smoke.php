@@ -120,23 +120,31 @@ $dsn = getenv('FOLLOW_FALLBACK_TEST_DSN') ?: 'sqlite::memory:';
 $pg = $dsn !== 'sqlite::memory:';
 if ($pg && (!$native || !str_starts_with($dsn, 'pgsql:'))) throw new RuntimeException('Expected fixture DSN and compiled worker');
 $db = new FollowFixtureDb($dsn, getenv('PGUSER') ?: null, getenv('PGPASSWORD') ?: null);
-if ($pg) $db->exec('SET search_path TO pg_temp');
+// Only a dedicated empty loopback database may expose fixture tables to a second connection.
+$shared = $pg && getenv('FOLLOW_FALLBACK_SHARED') === '1';
+if ($shared && (!preg_match('/^pgsql:host=127\.0\.0\.1;port=\d+;dbname=vaak_follow_shared$/D', $dsn)
+    || getenv('AP_DB_DSN') !== $dsn
+    || $db->query("SELECT 1 FROM pg_tables WHERE schemaname=current_schema() LIMIT 1")->fetchColumn())) {
+    throw new RuntimeException('Use an empty local vaak_follow_shared database');
+}
+if ($pg && !$shared) $db->exec('SET search_path TO pg_temp');
+$create = $shared ? 'CREATE TABLE ' : 'CREATE TEMP TABLE ';
 $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-$db->exec('CREATE TEMP TABLE following (
+$db->exec($create . 'following (
     owner_actor_id TEXT NOT NULL, actor_id TEXT NOT NULL, followed_at TEXT NOT NULL, host TEXT,
     follow_state TEXT NOT NULL DEFAULT \'unknown\', follow_activity_id TEXT, state_at TEXT,
     PRIMARY KEY (owner_actor_id, actor_id))');
 $db->exec('CREATE INDEX idx_following_host_state ON following (host, follow_state)');
 $db->exec('CREATE INDEX idx_following_state_at ON following (follow_state, state_at)');
 $db->exec('CREATE INDEX idx_following_follow_activity ON following (follow_activity_id)');
-$db->exec('CREATE TEMP TABLE ap_inbox_host_seen (host TEXT PRIMARY KEY, last_seen_at TEXT NOT NULL, last_type TEXT)');
-$db->exec('CREATE TEMP TABLE ap_follow_fallback_state (
+$db->exec($create . 'ap_inbox_host_seen (host TEXT PRIMARY KEY, last_seen_at TEXT NOT NULL, last_type TEXT)');
+$db->exec($create . 'ap_follow_fallback_state (
     actor_id TEXT PRIMARY KEY, host TEXT NOT NULL, outbox_url TEXT, featured_url TEXT, etag TEXT, last_modified TEXT,
     featured_etag TEXT, featured_last_modified TEXT, next_attempt_at TEXT, fail_count INTEGER NOT NULL DEFAULT 0,
     last_status INTEGER, updated_at TEXT NOT NULL)');
-$db->exec('CREATE TEMP TABLE events (id INTEGER PRIMARY KEY, type TEXT, object_id TEXT)');
+$db->exec($create . 'events (id INTEGER PRIMARY KEY, type TEXT, object_id TEXT)');
 $db->exec('CREATE INDEX idx_events_object_id ON events(object_id)');
-$db->exec("CREATE TEMP TABLE bsky_posts (id INTEGER PRIMARY KEY, text TEXT)");
+$db->exec($create . "bsky_posts (id INTEGER PRIMARY KEY, text TEXT)");
 $db->exec("INSERT INTO bsky_posts (id,text) VALUES (1,'do not scan')");
 
 check(ap_following_state_write($db, $local, 'https://misskey.io/users/a', 'misskey.io', gmdate('c', $now - 100), 'pending', $local . '/follows/abc'), 'pending follow is stored');
@@ -230,6 +238,7 @@ $race = ap_follow_fallback_execute($db, [], $now + 60,
     }, static fn(array $activity): bool => false, static fn(string $id): bool => false);
 check($race['accounts'] === 1 && count($raceCalls) === 1 && str_contains($raceCalls[0], 'misskey.io'),
     'concurrent backoff prevents the next fetch');
+if ($shared) check($db->reads === 0, 'Rust loaded actor timing on every pass');
 $keys = array_map(static fn(int $i): string => "https://test.example/$i", range(1,3249));
 $keys[] = 'https://quiet.example/users/b';
 $db->reads = 0;

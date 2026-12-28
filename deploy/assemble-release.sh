@@ -107,8 +107,8 @@ assemble() {
   [[ ! -e "${output}/api/bin/library-client-smoke.php" ]] || { echo "release leaked replay tooling" >&2; return 1; }
   [[ -f "${output}/api/bin/home-timeline-warm.php" ]] || { echo "missing production CLI" >&2; return 1; }
   [[ -f "${output}/vaak/index.php" ]] || { echo "missing vaak front controller" >&2; return 1; }
-  for name in bin/phyrian-decay.php ap-phyrian.php sql/phyrian-decay.sql; do
-    [[ -f "${output}/api/${name}" ]] || { echo "missing Phyrian decay file ${name}" >&2; return 1; }
+  for name in bin/phyrian-decay.php ap-phyrian.php sql/phyrian-decay.sql bin/phyrian-sync.php ap-phyrian-sync-plan.php sql/phyrian-sync-plan.sql; do
+    [[ -f "${output}/api/${name}" ]] || { echo "missing Phyrian worker file ${name}" >&2; return 1; }
   done
   for name in ap-quote-inline.php ap-jobs.php ap-job-runner.php bin/job-runner.php ap-wafrn-friend-refresh.php ap-follow-state.php ap-follow-fallback.php ap-follow-fallback-worker.php; do
     [[ -f "${output}/api/${name}" ]] || { echo "missing job runner file ${name}" >&2; return 1; }

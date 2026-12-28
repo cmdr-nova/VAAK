@@ -38,9 +38,42 @@ $hosts=array_map(fn($n)=>"h$n.test",range(1,65));
 $rows=ap_follow_fallback_native_rows($db,array_slice($hosts,0,64),'2002',50);
 follow_check(count($rows)===3202 && !in_array('h65.test',array_column($rows,'host'),true), 'independent caps');
 follow_check(follow_canonical(ap_follow_fallback_load_rows($db,$hosts,'2002'))===follow_canonical($rows), 'adapter');
+$db->exec("CREATE TABLE ap_inbox_host_seen(host text PRIMARY KEY,last_seen_at text NOT NULL);
+    CREATE TABLE ap_follow_fallback_state(actor_id text PRIMARY KEY,next_attempt_at text,etag text);
+    INSERT INTO ap_inbox_host_seen SELECT 'h'||n||'.test','2026-12-01T00:00:00Z' FROM generate_series(1,65) n;
+    INSERT INTO ap_inbox_host_seen VALUES ('other.test','2026-12-02T01:00:00+01:00');
+    INSERT INTO ap_follow_fallback_state SELECT actor_id,'2026-12-03T00:00:00Z','private'
+        FROM following WHERE owner_actor_id='owner';
+    INSERT INTO ap_follow_fallback_state VALUES ('https://other.test/u',NULL,'private'),
+        ('https://one.test/u','bad timestamp','private');
+    UPDATE following SET host='HTTPS://OTHER.TEST:443/path' WHERE actor_id='https://other.test/u'");
+$batch = [];
+$loaded = ap_follow_fallback_load_rows($db,$hosts,'2002',50,$batch);
+follow_check(isset($batch['groups']), 'native timing read');
+[$hostKeys,$actorKeys] = $batch['groups'];
+follow_check(count($batch['actors'])===3200 && count($batch['hosts'])===65, 'full window and pending host, null and invalid timestamps');
+follow_check($batch['hosts']['other.test']===strtotime('2026-12-02T00:00:00Z'), 'pending URL normalization and timezone');
+foreach (['hosts'=>$hostKeys,'actors'=>$actorKeys] as $kind=>$keys) {
+    $expected=ap_follow_fallback_times($db,array_keys($keys),$kind==='hosts');
+    $actual=$batch[$kind];
+    ksort($expected);
+    ksort($actual);
+    follow_check($actual===$expected, $kind.' PHP parity');
+}
+follow_check(!isset($batch['actors']['https://h65.test/1']), 'out-of-window state excluded');
+$db->beginTransaction();
+ap_follow_fallback_load_rows($db,$hosts,'2002',50,$batch);
+follow_check($batch===[], 'transaction keeps timing reads on adapter and clears previous batch');
+$db->rollBack();
+$db->exec("UPDATE following SET host='other.test' WHERE actor_id='https://other.test/u'");
 putenv('VAAK_RUST_FOLLOW_ROWS=0');
 follow_check(follow_canonical(ap_follow_fallback_load_rows($db,$hosts,'2002'))===follow_canonical($rows), 'PHP parity');
 putenv('VAAK_RUST_FOLLOW_ROWS=1');
+$worker = getenv('VAAK_WORKER_BIN');
 putenv('VAAK_WORKER_BIN=/missing/worker');
 follow_check(follow_canonical(ap_follow_fallback_load_rows($db,$hosts,'2002'))===follow_canonical($rows), 'missing worker');
+putenv('VAAK_WORKER_BIN=' . $worker);
+$db->exec('CREATE TEMP TABLE ap_inbox_host_seen(host text PRIMARY KEY,last_seen_at text NOT NULL)');
+ap_follow_fallback_load_rows($db,$hosts,'2002',50,$batch);
+follow_check($batch===[], 'temporary state stays on own connection');
 echo "Follow rows passed ($checks checks)\n";

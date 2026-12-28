@@ -12,8 +12,8 @@
  * Pre-2.10 Pleroma stores alsoKnownAs as an array of http(s) object ids.
  * An at:// actor alias fails that cast, the user is never saved, and
  * discovery fetches the actor, featured collection, pins, WebFinger, and
- * host-meta again. That alias is removed only for a Pleroma or Akkoma
- * fetcher. Everyone else, including Wafrn and Bridgy Fed, still receives
+ * host-meta again. That alias is removed for Pleroma, Akkoma and the
+ * Threads federation fetcher. Everyone else, including Wafrn and Bridgy Fed, still receives
  * it. Note alsoKnownAs is left alone: that validator applies to users,
  * not objects. The October note-url fix is separate and still collapses
  * url to one https string.
@@ -35,9 +35,8 @@ function ap_public_doc_is_pleroma_fetcher(?string $userAgent = null): bool
         return false;
     }
     // Product token only. Akkoma kept the same http(s)-only alsoKnownAs cast.
-    // Threads fetches actors as `facebookexternalua` and answers every POST
-    // with a bare 500 while our actor carries an at:// alias, so it gets the
-    // same http(s)-only copy.
+    // Threads fetches actors as facebookexternalua. Keep its HTTP-only
+    // alias variant distinct from Facebook link previews.
     return (bool) preg_match('/(?:^|[^a-z])(?:pleroma|akkoma|facebookexternalua)(?:[^a-z]|$)/', $userAgent);
 }
 
@@ -414,7 +413,9 @@ function ap_public_doc_write(string $body, string $accept, string $etag, string 
         http_response_code(304);
     }
     header('Content-Type: ' . ap_public_doc_content_type($accept));
-    header('Vary: Accept');
+    // Even the public copy must vary. Otherwise a cache primed by a regular
+    // client can serve at:// aliases to Threads before PHP sees the request.
+    header('Vary: Accept, User-Agent');
     if ($shared && $pleromaVariant) {
         // Private so a shared cache cannot store this copy and hand it to Wafrn.
         header('Cache-Control: private, max-age=' . AP_PUBLIC_DOC_MAX_AGE);
