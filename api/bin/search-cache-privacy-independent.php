@@ -14,6 +14,8 @@ ob_start();require __DIR__.'/migration-card-reference-capture.php';$refs=json_de
 eval('function ap_redis_json_get(string $key):mixed{return $GLOBALS["review_api_cache"][$key]??null;} function ap_redis_json_set(string $key,mixed $value,int $ttl):void{$GLOBALS["review_api_cache"][$key]=$value;$GLOBALS["review_api_keys"][]=$key;}');
 require dirname(__DIR__).'/ap-search-fts.php';
 $api=dirname(__DIR__);
+// Records the slow-log stage names search marks (ap-masto-request.php).
+function ap_masto_stage(string $name): void { $GLOBALS['search_stages_seen'][] = $name; }
 reference_load($api.'/ap-db.php',['ap_search_canonical_actor','ap_search_actor_ref_list','ap_search_owner_identity','ap_search_refs_are_self','ap_search_actor_hidden','ap_search_account_hidden','ap_search_status_hidden','ap_search_filter_statuses']);
 $dbSource=file_get_contents($api.'/ap-db.php');preg_match_all('/^function (ap_search_[a-z_]+)\(/m',$dbSource,$helpers);reference_load($api.'/ap-db.php',$helpers[1]);
 reference_load($api.'/ap-masto-entities.php',['ap_masto_search_sanitize_statuses']);

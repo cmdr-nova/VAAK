@@ -95,6 +95,8 @@ function ap_db(): PDO
     return $db;
 }
 
+// Records the slow-log stage names search marks (ap-masto-request.php).
+function ap_masto_stage(string $name): void { $GLOBALS['search_stages_seen'][] = $name; }
 reference_load($api . '/ap-masto-entities.php', [
     'ap_masto_search', 'ap_masto_search_max_offset', 'ap_masto_search_page', 'ap_masto_search_limited',
     'ap_masto_search_budget_start', 'ap_masto_search_budget_end', 'ap_masto_search_api_mode',
@@ -154,5 +156,10 @@ $run('kernel', null);
 check(count($GLOBALS['cache']) === 1, 'a complete search is cached');
 check(!ap_masto_search_api_mode(), 'budget ends after the search');
 check(ap_masto_search_budget_left() === INF, 'no budget outside the API search (web Search unchanged)');
+
+$seen = $GLOBALS['search_stages_seen'] ?? [];
+check(in_array('search_cache_miss', $seen, true) && in_array('search_accounts', $seen, true)
+    && in_array('search_statuses', $seen, true) && in_array('search_filter', $seen, true), 'search marks its stages for the slow log');
+check((bool) preg_grep('/^search_type_/', $seen), 'search records the type asked for');
 
 echo "masto-search-mastodon-smoke ok ($checks checks)\n";
