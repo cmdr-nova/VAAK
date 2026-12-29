@@ -12,6 +12,15 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.186.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.186.0) - 2026-12-29
+
+### ✨ Features
+* Store relayed Creates in Rust from its own origin copy by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/670
+### ⚡ Performance
+* Mastodon API search: reuse built post cards between keystrokes by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/669
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.185.0...v0.186.0
+
 ## [0.185.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.185.0) - 2026-12-29
 
 ### ✨ Features
