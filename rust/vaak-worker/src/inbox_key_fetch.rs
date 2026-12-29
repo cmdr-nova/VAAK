@@ -403,7 +403,7 @@ pub(crate) async fn actor_doc(redis: &mut redis::aio::ConnectionManager, actor: 
 }
 
 /// `ap_relay_is_accepted_key`: the key's host is an accepted relay's inbox host.
-async fn relay_host(db: &tokio_postgres::Client, key_host: &str) -> bool {
+pub(crate) async fn relay_host(db: &tokio_postgres::Client, key_host: &str) -> bool {
     let Ok(rows) = db.query("SELECT inbox_url FROM ap_relays WHERE state = 'accepted'", &[]).await else { return false };
     rows.iter().any(|row| {
         let inbox: String = row.get(0);

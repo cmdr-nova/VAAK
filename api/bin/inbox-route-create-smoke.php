@@ -226,4 +226,30 @@ $check((int) ($stats['routed_create_log'] ?? 0) === 3 && (int) ($stats['route_de
     && (int) ($stats['route_defer_create_object_host'] ?? 0) === 1,
     'stats count what Rust routed and deferred ' . json_encode($stats));
 
+
+// Relay switch (VAAK_INBOX_ROUTE_CREATE_RELAYED=1): a relay-forwarded Create
+// is stored only from Rust's own origin copy. create.test does not resolve,
+// so there is no copy and the delivery stays PHP's; a relay that is no
+// longer accepted is left to PHP before any fetch.
+$db->exec("INSERT INTO ap_relays (inbox_url, state, created_at, updated_at) VALUES ('https://relay.create.test/inbox', 'accepted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')");
+$relayKey = 'https://relay.create.test/actor#main-key';
+// Mirrored as a relay key directly: PHP memoizes the relay list for 30 s.
+$redis->setEx(ap_inbox_rust_key_mirror_key($relayKey), 3600, json_encode(['pem' => $pem, 'owner' => null, 'relay' => true], JSON_UNESCAPED_SLASHES));
+$relayBody = static fn (string $tag): string => json_encode(['id' => $author . '/statuses/relayed-' . $tag . '/activity', 'type' => 'Create', 'actor' => $author,
+    'to' => [$public], 'object' => ['id' => $author . '/statuses/relayed-' . $tag, 'type' => 'Note', 'attributedTo' => $author,
+    'content' => '<p>relayed</p>', 'to' => [$public]]], JSON_UNESCAPED_SLASHES);
+foreach (['no_copy' => 'accepted', 'not_accepted' => 'idle'] as $tag => $relayState) {
+    $db->exec("UPDATE ap_relays SET state = " . $db->quote($relayState) . " WHERE inbox_url = 'https://relay.create.test/inbox'");
+    $body = $relayBody($tag);
+    $check(rc_post($rust, '/inbox', $body, $relayKey, $priv) === 202, "relayed {$tag}: worker answers 202");
+    $st = $db->prepare('SELECT state FROM ap_inbox_spool WHERE body = ? ORDER BY id DESC LIMIT 1');
+    $st->execute([$body]);
+    $check($st->fetchColumn() === 'pending', "relayed {$tag}: left to the PHP drain");
+    $check(count($events($author . '/statuses/relayed-' . $tag, 'rust')) === 0, "relayed {$tag}: Rust stores no row");
+}
+$stats = $redis->hGetAll('vaak:inbox_rust:stats:v1');
+$check((int) ($stats['route_defer_relay_create_no_copy'] ?? 0) === 1 && (int) ($stats['route_defer_relay_create_not_accepted'] ?? 0) === 1
+    && !isset($stats['routed_create_relayed']) && (int) ($stats['routed_create_log'] ?? 0) === 3,
+    'stats count the relayed deferrals ' . json_encode($stats));
+
 echo "inbox-route-create: {$n} checks passed\n";

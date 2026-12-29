@@ -354,6 +354,8 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
     }
     // Cutover F3/F4/F5/F6: Rust routes a Delete, an Undo, a like, a boost or a follow itself when every guard
     // holds; anything else, or any deferral, is spooled for the drain.
+    // The relay switch already refetched this post: no shadow refetch.
+    let mut relay_routed = false;
     if !mismatch {
         use crate::inbox_route_delete::Routed;
         let routed = match kind.as_str() {
@@ -414,6 +416,30 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
                 crate::inbox_route_create::route(&mut db, &mut redis, &cfg.redis_queue_url, &blocked, &ip, &key_id, uri.path(), &sig_path, &kind, body)
                     .await,
             ),
+            // Relay switch: relayed Creates from Rust's origin copy.
+            "Create"
+                if relay
+                    && !signer_is_actor
+                    && personal_inbox_user(uri.path()).is_none()
+                    && crate::inbox_route_create::relayed_enabled() =>
+            {
+                relay_routed = true;
+                Some(
+                    crate::inbox_route_create::route_relayed(
+                        &mut db,
+                        &mut redis,
+                        &cfg.redis_queue_url,
+                        &blocked,
+                        &ip,
+                        &key_id,
+                        uri.path(),
+                        &sig_path,
+                        &kind,
+                        body,
+                    )
+                    .await,
+                )
+            }
             "Undo" if crate::inbox_route_undo::enabled() => Some(
                 crate::inbox_route_undo::route(&mut db, &mut redis, &cfg.notif_cache_dir, &blocked, &ip, &key_id, uri.path(), &sig_path, &kind, body)
                     .await,
@@ -423,6 +449,9 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
         match routed {
             Some(Routed::Done { spool_id, result }) => {
                 idle_return(db);
+                if relay_routed {
+                    stat(cfg, "routed_create_relayed").await;
+                }
                 return Ok(Accepted::Routed(spool_id, result));
             }
             Some(Routed::Defer(why)) if why != "not_delete" && why != "not_undo" && why != "not_like" && why != "not_follow" => {
@@ -439,6 +468,7 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
         if kind == "Create"
             && relay
             && !signer_is_actor
+            && !relay_routed
             && personal_inbox_user(uri.path()).is_none()
             && crate::inbox_route_relay::sampled(body, relay_pct)
         {
