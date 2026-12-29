@@ -12857,6 +12857,13 @@ function ap_masto_search(string $q, ?string $type = null, bool $resolve = false,
     return $page;
 }
 
+/** Seconds a Mastodon API search reuses a built post card (VAAK_MASTO_SEARCH_CARD_SECS, 0 = off). */
+function ap_masto_search_card_secs(): int
+{
+    $v = getenv('VAAK_MASTO_SEARCH_CARD_SECS');
+    return ($v !== false && $v !== '' && is_numeric($v)) ? max(0, (int) $v) : 300;
+}
+
 /** Deepest offset served. Mastodon caps paging the same way; 6 pages of 20. */
 function ap_masto_search_max_offset(): int
 {
@@ -18410,6 +18417,40 @@ function ap_masto_search_statuses(string $q, int $limit): array
             // Fall through with whatever source maps were hydrated; search is
             // best-effort and the LIKE fallback remains available below.
         }
+        // Ice Cubes searches on every keystroke, and "lin", "linu" and "linux"
+        // mostly hit the same posts. Each card costs 20-300 ms to build, so
+        // the API reuses a card built from the same stored row for a few
+        // minutes, with the viewer's like/boost/bookmark flags read fresh.
+        $card = static function (string $source, string $rowKey, array $row, callable $build): ?array {
+            if (!ap_masto_search_api_mode() || ap_masto_search_card_secs() < 1) {
+                return $build();
+            }
+            $key = 'vaak:masto:search-card:v1:' . (int) ap_db_masto_owner_user_id() . ':' . $source . ':'
+                . hash('sha256', $rowKey . "\n" . (string) json_encode($row, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR));
+            // serialize(), not JSON: an assoc JSON decode turns empty objects
+            // such as media meta {} into [], which Ice Cubes cannot decode (#566).
+            $redis = function_exists('ap_redis_client') ? ap_redis_client('cache') : null;
+            if ($redis) {
+                try {
+                    $raw = $redis->get($key);
+                    $hit = is_string($raw) ? @unserialize($raw, ['allowed_classes' => ['stdClass']]) : false;
+                    if (is_array($hit)) {
+                        return ap_masto_apply_interaction_flags($hit);
+                    }
+                } catch (Throwable $e) {
+                    // A cache miss only costs the build.
+                }
+            }
+            $status = $build();
+            if ($redis && is_array($status)) {
+                try {
+                    $redis->set($key, serialize($status), ['ex' => ap_masto_search_card_secs()]);
+                } catch (Throwable $e) {
+                    // Not cached; the next search builds it again.
+                }
+            }
+            return $status;
+        };
         foreach ($hits as $hit) {
             // Under the API budget, answer with the posts built so far.
             if ($out !== [] && !ap_masto_search_budget_allows()) {
@@ -18424,7 +18465,10 @@ function ap_masto_search_statuses(string $q, int $limit): array
                     }
                     $row = $hydrated['status'][$pk] ?? null;
                     if (is_array($row)) {
-                        $push(ap_masto_status_from_row($row));
+                        $status = $card('status', (string) $pk, $row, static fn() => ap_masto_status_from_row($row));
+                        if (is_array($status)) {
+                            $push($status);
+                        }
                     }
                 } elseif ($source === 'mention') {
                     if ($pk <= 0) {
@@ -18432,7 +18476,10 @@ function ap_masto_search_statuses(string $q, int $limit): array
                     }
                     $row = $hydrated['mention'][$pk] ?? null;
                     if (is_array($row)) {
-                        $push(ap_masto_status_from_mention($row));
+                        $status = $card('mention', (string) $pk, $row, static fn() => ap_masto_status_from_mention($row));
+                        if (is_array($status)) {
+                            $push($status);
+                        }
                     }
                 } elseif ($source === 'event') {
                     if ($pk <= 0) {
@@ -18454,7 +18501,7 @@ function ap_masto_search_statuses(string $q, int $limit): array
                         ) {
                             $row = $canonByObject[$evObject];
                         }
-                        $status = ap_masto_status_from_event($row);
+                        $status = $card('event', (string) $pk, $row, static fn() => ap_masto_status_from_event($row));
                         if (is_array($status)) {
                             $push($status);
                         }
