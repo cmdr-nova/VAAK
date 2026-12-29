@@ -60,6 +60,13 @@ function ap_bsky_mirror_inputs(int $owner, string $note, array $row): array
         if (count($media) !== count($attachments)) throw new RuntimeException('Incomplete media for mirror');
     }
     $text = (string)$row['content_text'];
+    if ($route === 'root' && $media === [] && ap_bsky_note_is_site_blog_share($note)) {
+        // mkultra.monster blog shares (api/ap-site-publish.php) carry a long
+        // excerpt for the fediverse. On Bluesky that split into a thread with
+        // the link in the last part, so mirror title + link (+ tags) as one
+        // post; the link card carries the page's own description.
+        $text = ap_bsky_site_blog_mirror_text($object) ?? $text;
+    }
     $extra = [];
     if ($route === 'ask') {
         $text = ap_ask_bluesky_mirror_text($text, $ask);
@@ -90,4 +97,59 @@ function ap_bsky_mirror_finish(string $note, array $row, array $result): array
     }
     ap_bsky_crosspost_retry_mark_done($note);
     return $result;
+}
+
+/**
+ * True for a Note that api/ap-site-publish.php made for an mkultra.monster
+ * blog post (kind post/blog). VAAK's own blog composer teasers are kind
+ * 'blog' in outbox_notes too, so the outbox kind can't tell them apart.
+ */
+function ap_bsky_note_is_site_blog_share(string $note): bool
+{
+    try {
+        $st = ap_db()->prepare("SELECT 1 FROM site_syndications WHERE note_id IN (?, ?) AND kind IN ('post', 'blog') LIMIT 1");
+        $st->execute([$note, $note . '/']);
+        return (bool) $st->fetchColumn();
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+/**
+ * One-post Bluesky text for a site blog share: "Today on NovaLandia: <title>",
+ * the post URL, then as many hashtags as still fit in 300 graphemes. Null when
+ * the Note lacks a title or an https URL (the caller keeps its text).
+ */
+function ap_bsky_site_blog_mirror_text(array $object, int $limit = 300): ?string
+{
+    $title = trim(preg_replace('/\s+/u', ' ', (string) ($object['summary'] ?? '')) ?? '');
+    $url = trim((string) ($object['url'] ?? ''));
+    if ($title === '' || !str_starts_with($url, 'https://') || preg_match('/\s/', $url)) {
+        return null;
+    }
+    $len = static fn(string $s): int => function_exists('grapheme_strlen')
+        ? (int) grapheme_strlen($s) : mb_strlen($s);
+    $head = 'Today on NovaLandia: ';
+    $room = $limit - $len($head) - 2 - $len($url);
+    if ($room < 10) {
+        return null;
+    }
+    if ($len($title) > $room) {
+        $title = rtrim(mb_substr($title, 0, $room - 1)) . '…';
+    }
+    $text = $head . $title . "\n\n" . $url;
+    $tags = [];
+    foreach ($object['tag'] ?? [] as $tag) {
+        $name = is_array($tag) && ($tag['type'] ?? '') === 'Hashtag' ? (string) ($tag['name'] ?? '') : '';
+        $name = '#' . ltrim(trim($name), '#');
+        if ($name === '#' || preg_match('/\s/u', $name)) {
+            continue;
+        }
+        $next = $tags === [] ? $text . "\n\n" . $name : $text . "\n\n" . implode(' ', [...$tags, $name]);
+        if ($len($next) > $limit) {
+            break;
+        }
+        $tags[] = $name;
+    }
+    return $tags === [] ? $text : $text . "\n\n" . implode(' ', $tags);
 }
