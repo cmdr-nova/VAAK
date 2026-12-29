@@ -43,14 +43,14 @@ pub(crate) fn sampled(body: &[u8], pct: u32) -> bool {
     }
 }
 
-enum Origin {
+pub(crate) enum Origin {
     Copy(Value),
     Dropped,
     Unknown(&'static str),
 }
 
 /// `ap_inbox_refetch_forwarded_create`.
-async fn refetch(posted: &Map<String, Value>, blocked: &[String]) -> Origin {
+pub(crate) async fn refetch(posted: &Map<String, Value>, blocked: &[String]) -> Origin {
     let Some((url, host)) = crate::inbox_origin::forwarded_create_url(posted) else { return Origin::Dropped };
     if crate::inbox_accept::host_blocked(&host, blocked) {
         return Origin::Dropped;

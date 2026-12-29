@@ -500,6 +500,29 @@ pub(crate) async fn route(
     body: &[u8],
 ) -> Routed {
     let Ok(doc) = serde_json::from_slice::<Value>(body) else { return Routed::Defer("create_body") };
+    route_doc(db, redis, queue_url, blocked_domains, ip, key_id, key_id, path, sig_path, kind, body, &doc).await
+}
+
+/// Store `doc` (the delivered activity, or a relayed post's origin copy) the
+/// way step 1 does. `gate_key` is the signer the gate checks against the
+/// actor; `key_id` and `body` are the delivery's own, for the spool row, the
+/// host notes and `bytes`, as PHP keeps them.
+#[allow(clippy::too_many_arguments)]
+async fn route_doc(
+    db: &mut tokio_postgres::Client,
+    redis: &mut redis::aio::ConnectionManager,
+    queue_url: &str,
+    blocked_domains: &[String],
+    ip: &str,
+    key_id: &str,
+    gate_key: &str,
+    path: &str,
+    sig_path: &str,
+    kind: &str,
+    body: &[u8],
+    doc: &Value,
+) -> Routed {
+    let doc = doc.clone();
     if predict(&doc) != Some("log") {
         return Routed::Defer("create_not_log");
     }
@@ -508,7 +531,7 @@ pub(crate) async fn route(
         // PHP fetches a post with no text.
         return Routed::Defer("create_thin");
     }
-    if let Err(why) = gate(&doc, key_id) {
+    if let Err(why) = gate(&doc, gate_key) {
         return Routed::Defer(defer_name(why));
     }
     if !crate::inbox_route_like::fanout_queue_on() {
@@ -543,6 +566,71 @@ pub(crate) async fn route(
             tracing::warn!(error = %e, "inbox Create routing failed; spooling for PHP");
             Routed::Defer("create_error")
         }
+    }
+}
+
+/// `VAAK_INBOX_ROUTE_CREATE_RELAYED=1`: relay-forwarded Creates on the
+/// shared inbox are stored from Rust's own origin copy.
+pub(crate) fn relayed_enabled() -> bool {
+    std::env::var("VAAK_INBOX_ROUTE_CREATE_RELAYED").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Relay switch: refetch a relay-forwarded Create from its origin, as
+/// `ap_inbox_refetch_forwarded_create` does, and store the copy like a
+/// direct delivery. Any miss (no copy, a slow origin, a relay no longer
+/// accepted, anything step 1 defers) leaves the delivery to PHP, which
+/// fetches again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_relayed(
+    db: &mut tokio_postgres::Client,
+    redis: &mut redis::aio::ConnectionManager,
+    queue_url: &str,
+    blocked_domains: &[String],
+    ip: &str,
+    key_id: &str,
+    path: &str,
+    sig_path: &str,
+    kind: &str,
+    body: &[u8],
+) -> Routed {
+    let Ok(posted) = serde_json::from_slice::<Value>(body) else { return Routed::Defer("relay_create_body") };
+    let Some(obj) = posted.as_object() else { return Routed::Defer("relay_create_body") };
+    // ap_relay_is_accepted_key, read now rather than from the key mirror.
+    let key_host = crate::inbox_accept::host_of(key_id).unwrap_or_default();
+    if !crate::inbox_key_fetch::relay_host(db, &key_host).await {
+        return Routed::Defer("relay_create_not_accepted");
+    }
+    let copy = match crate::inbox_route_relay::refetch(obj, blocked_domains).await {
+        crate::inbox_route_relay::Origin::Copy(copy) => copy,
+        crate::inbox_route_relay::Origin::Dropped => return Routed::Defer("relay_create_no_copy"),
+        crate::inbox_route_relay::Origin::Unknown(_) => return Routed::Defer("relay_create_fetch_slow"),
+    };
+    let actor = copy.get("actor").and_then(Value::as_str).unwrap_or_default().to_string();
+    match route_doc(db, redis, queue_url, blocked_domains, ip, key_id, &actor, path, sig_path, kind, body, &copy).await {
+        Routed::Defer(why) => Routed::Defer(relay_defer_name(why)),
+        done => done,
+    }
+}
+
+/// `route_defer_relay_<reason>`: a step 1 deferral of a relayed post.
+fn relay_defer_name(why: &str) -> &'static str {
+    match why {
+        "create_not_log" => "relay_create_not_log",
+        "create_shape" => "relay_create_shape",
+        "create_thin" => "relay_create_thin",
+        "create_object_host" => "relay_create_object_host",
+        "create_bridge" => "relay_create_bridge",
+        "create_emoji" => "relay_create_emoji",
+        "create_bsky_link" => "relay_create_bsky_link",
+        "create_local_ref" => "relay_create_local_ref",
+        "create_fanout_off" => "relay_create_fanout_off",
+        "create_blocked" => "relay_create_blocked",
+        "create_schema" => "relay_create_schema",
+        "create_actor_block" => "relay_create_actor_block",
+        "create_existing_row" => "relay_create_existing_row",
+        "create_db" => "relay_create_db",
+        "create_error" => "relay_create_error",
+        _ => "relay_create_other",
     }
 }
 
