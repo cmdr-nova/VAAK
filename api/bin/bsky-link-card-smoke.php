@@ -15,9 +15,12 @@ reference_load(dirname(__DIR__) . '/ap-link-preview.php', [
 reference_load(dirname(__DIR__) . '/ap-bsky.php', [
     'ap_bsky_link_card_url', 'ap_bsky_link_card_thumb_fit', 'ap_bsky_link_card_embed', 'ap_bsky_build_segment',
 ]);
+reference_load(dirname(__DIR__) . '/ap-bsky-mirror.php', ['ap_bsky_site_blog_mirror_text', 'ap_bsky_note_is_site_blog_share']);
 const AP_BSKY_LINK_CARD_THUMB_MAX_BYTES = 1000000;
 
 function ap_fix_utf8(string $s): string { return $s; }
+$GLOBALS['db'] = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+function ap_db(): PDO { return $GLOBALS['db']; }
 function ap_bsky_build_facets(string $t): array { return []; }
 function ap_bsky_budget_exceeded(): bool { return false; }
 function ap_bsky_access_token(int $o, bool $f = false, int $t = 0): array { return ['ok' => false]; }
@@ -83,5 +86,36 @@ $rec = ap_bsky_build_segment('hi', null, [['alt' => '', 'blob' => ['x' => 1]]], 
 $check(($rec['embed']['$type'] ?? '') === 'app.bsky.embed.images', 'images beat card');
 $rec = ap_bsky_build_segment('hi', null, [], null, null, ['uri' => 'at://did:plc:x/app.bsky.feed.post/1', 'cid' => 'c'], null, [], $embed);
 $check(($rec['embed']['$type'] ?? '') === 'app.bsky.embed.record', 'quote beats card');
+
+// Site blog shares mirror as one post: title, link, then the tags that fit.
+$gallon = [
+    'summary' => 'Last Gallon',
+    'url' => 'https://mkultra.monster/games/2026/12/29/the-last-gallon/',
+    'tag' => [
+        ['type' => 'Hashtag', 'name' => '#gaming'], ['type' => 'Hashtag', 'name' => '#indiedev'],
+        ['type' => 'Hashtag', 'name' => '#survival'],
+    ],
+];
+$mt = ap_bsky_site_blog_mirror_text($gallon);
+$check($mt === "Today on NovaLandia: Last Gallon\n\nhttps://mkultra.monster/games/2026/12/29/the-last-gallon/\n\n#gaming #indiedev #survival",
+    'blog share mirror text is title + link + tags');
+$check(ap_bsky_link_card_url((string) $mt) === 'https://mkultra.monster/games/2026/12/29/the-last-gallon',
+    'card goes to the blog link');
+$long = $gallon;
+$long['summary'] = str_repeat('Very long title ', 40);
+$long['tag'] = array_fill(0, 30, ['type' => 'Hashtag', 'name' => '#somewhatlongtag']);
+$lt = (string) ap_bsky_site_blog_mirror_text($long);
+$check(mb_strlen($lt) <= 300 && str_contains($lt, $gallon['url']) && str_contains($lt, '…'),
+    'long title is shortened, link kept, under 300');
+$check(ap_bsky_site_blog_mirror_text(['summary' => '', 'url' => $gallon['url']]) === null, 'no title -> keep text');
+$check(ap_bsky_site_blog_mirror_text(['summary' => 'T', 'url' => 'http://x']) === null, 'non-https url -> keep text');
+
+// Only site shares get the short form; a missing table means "not one".
+$check(ap_bsky_note_is_site_blog_share('https://mkultra.monster/users/cmdr_nova/notes/a') === false, 'no table -> not a site share');
+ap_db()->exec('CREATE TABLE site_syndications (url TEXT, note_id TEXT, create_id TEXT, kind TEXT, title TEXT, published_at TEXT)');
+ap_db()->exec("INSERT INTO site_syndications VALUES ('u1','https://mkultra.monster/users/cmdr_nova/notes/a','c','post','T','p'), ('u2','https://mkultra.monster/users/cmdr_nova/notes/b','c','note','T','p')");
+$check(ap_bsky_note_is_site_blog_share('https://mkultra.monster/users/cmdr_nova/notes/a'), 'site blog share found');
+$check(!ap_bsky_note_is_site_blog_share('https://mkultra.monster/users/cmdr_nova/notes/b'), 'site note share keeps its text');
+$check(!ap_bsky_note_is_site_blog_share('https://mkultra.monster/users/cmdr_nova/notes/c'), 'composer teaser keeps its text');
 
 exit($fail === 0 ? 0 : 1);
