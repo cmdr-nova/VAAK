@@ -118,6 +118,20 @@ $check(ap_bridgy_handle_for_fedi_actor('https://bsky.brid.gy/ap/did:plc:x') === 
 $check(ap_wafrn_twin_text('<p><a href="https://mkultra.monster/users/cmdr_nova">@<span>cmdr_nova</span></a> <a href="https://x.example/@chaotic_evil">@chaotic_evil</a> Love Anna Faris.</p>')
     === ap_wafrn_twin_text('@cmdr-nova.mkultra.monster @chaotic-evil.x.example.ap.brid.gy Love Anna Faris.'), 'Bridgy copy text matches the fediverse note');
 
+// Wafrn likes/boosts land on both networks (brinazarski@app.wafrn.net and brinazarski.at.app.wafrn.net).
+$check(ap_wafrn_interaction_prefix('https://mkultra.monster/users/cmdr_nova/notes/abc#like-0123456789ab') === 'https://mkultra.monster/users/cmdr_nova/notes/abc#like-', 'like interaction prefix');
+$check(ap_wafrn_interaction_prefix('https://mkultra.monster/users/cmdr_nova/notes/abc#reblog-0123456789ab') === 'https://mkultra.monster/users/cmdr_nova/notes/abc#reblog-', 'boost interaction prefix');
+$check(ap_wafrn_interaction_prefix('https://mkultra.monster/users/cmdr_nova/notes/abc#quote-01') === '', 'quotes are not interaction twins');
+$check(ap_wafrn_bsky_handle_of_actor('https://bsky.app/profile/brinazarski.at.app.wafrn.net') === 'brinazarski.at.app.wafrn.net', 'handle from a Bluesky actor URL');
+$check(ap_wafrn_bsky_handle_of_actor('https://bsky.app/profile/did:plc:abc') === '', 'a DID is not a handle');
+$wafrnActor = 'https://app.wafrn.net/fediverse/blog/brinazarski';
+$check(ap_wafrn_handle_spells_fedi_actor('brinazarski.at.app.wafrn.net', $wafrnActor), 'Wafrn user.at.host handle pairs with the fediverse actor');
+$check(ap_wafrn_handle_spells_fedi_actor('brinazarski.app.wafrn.net', $wafrnActor, 'brinazarski'), 'user.host handle pairs too');
+$check(!ap_wafrn_handle_spells_fedi_actor('someone.at.app.wafrn.net', $wafrnActor), 'another user on the host does not pair');
+$check(!ap_wafrn_handle_spells_fedi_actor('brinazarski.bsky.social', $wafrnActor), 'a handle on another host does not pair');
+$check(ap_wafrn_notification_mention_db_id(['type' => 'favourite', 'id' => '4242']) === 4242, 'favourite notifications reach the twin check');
+$check(ap_wafrn_notification_mention_db_id(['type' => 'follow', 'id' => '4242']) === 0, 'follow notifications do not');
+
 if ($failures !== []) {
     fwrite(STDERR, "wafrn-crosspost-smoke failed\n- " . implode("\n- ", $failures) . "\n");
     exit(1);

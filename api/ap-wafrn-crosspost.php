@@ -950,8 +950,153 @@ function ap_wafrn_twin_mention_ids(int $ownerUserId, array $ids): array
     foreach (ap_bridgy_twin_mention_ids($ownerUserId, $rest) as $id => $_) {
         $out[$id] = true;
     }
+    $rest = array_values(array_filter(array_map('intval', $ids), static fn(int $id): bool => !isset($out[$id])));
+    foreach (ap_wafrn_twin_interaction_ids($ownerUserId, $rest) as $id => $_) {
+        $out[$id] = true;
+    }
 
     return $out;
+}
+
+/**
+ * Likes and boosts from a dual-published account (Rust: wafrn_crosspost::twin_interaction_ids).
+ * Wafrn keeps one post for the owner's Note and its Bluesky mirror, and a
+ * Wafrn user with Bluesky on likes or boosts it on both networks. The
+ * fediverse copy stays: a Bluesky like/repost row is a twin when a fediverse
+ * Like/Announce of the same post and kind exists from that account's learned
+ * Wafrn link, or from the actor its handle spells (user.host or user.at.host).
+ *
+ * @param list<int> $ids mentions.id values
+ * @return array<int,true>
+ */
+function ap_wafrn_twin_interaction_ids(int $ownerUserId, array $ids): array
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn(int $id): bool => $id > 0)));
+    if ($ownerUserId < 1 || $ids === [] || !function_exists('ap_db')) {
+        return [];
+    }
+    $out = [];
+    try {
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $st = ap_db()->prepare(
+            "SELECT id, actor_id, object_id, activity_id FROM mentions
+             WHERE owner_user_id = ? AND id IN ($ph) AND deleted_at IS NULL
+               AND activity_id LIKE 'at://%'
+               AND COALESCE(activity_type, '') IN ('Like', 'Announce')"
+        );
+        $st->execute(array_merge([$ownerUserId], $ids));
+        $cands = [];
+        $dids = [];
+        foreach ($st->fetchAll() ?: [] as $row) {
+            $prefix = ap_wafrn_interaction_prefix((string) ($row['object_id'] ?? ''));
+            if ($prefix === '') {
+                continue;
+            }
+            $did = '';
+            if (preg_match('~^at://(did:[^/]+)/~', (string) ($row['activity_id'] ?? ''), $m)) {
+                $did = $m[1];
+                $dids[$did] = true;
+            }
+            $cands[] = [(int) $row['id'], $prefix, $did, ap_wafrn_bsky_handle_of_actor((string) ($row['actor_id'] ?? ''))];
+        }
+        if ($cands === []) {
+            return [];
+        }
+        $linked = [];
+        if ($dids !== []) {
+            try {
+                $dph = implode(',', array_fill(0, count($dids), '?'));
+                $lst = ap_db()->prepare("SELECT bsky_did, actor_id FROM wafrn_bsky_actors WHERE bsky_did IN ($dph)");
+                $lst->execute(array_keys($dids));
+                foreach ($lst->fetchAll() ?: [] as $link) {
+                    $linked[(string) $link['bsky_did']][ap_wafrn_post_identity((string) $link['actor_id'])] = true;
+                }
+            } catch (Throwable $e) {
+                // Missing link table: the handle check still runs.
+            }
+        }
+        $fst = ap_db()->prepare(
+            "SELECT m.actor_id, ra.username FROM mentions m
+             LEFT JOIN remote_actors ra ON ra.actor_id = m.actor_id
+             WHERE m.owner_user_id = ? AND m.deleted_at IS NULL
+               AND m.object_id LIKE ? ESCAPE '\\'
+               AND COALESCE(m.activity_id, '') NOT LIKE 'at://%'
+               AND COALESCE(m.actor_id, '') NOT LIKE 'https://bsky.app/%'
+             LIMIT 64"
+        );
+        foreach ($cands as [$id, $prefix, $did, $handle]) {
+            $links = $linked[$did] ?? [];
+            if ($links === [] && $handle === '') {
+                continue;
+            }
+            $fst->execute([$ownerUserId, addcslashes($prefix, '\\%_') . '%']);
+            foreach ($fst->fetchAll() ?: [] as $fedi) {
+                $actor = (string) ($fedi['actor_id'] ?? '');
+                if (isset($links[ap_wafrn_post_identity($actor)])
+                    || ($handle !== '' && ap_wafrn_handle_spells_fedi_actor($handle, $actor, (string) ($fedi['username'] ?? '')))) {
+                    $out[$id] = true;
+                    break;
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[ap-wafrn] interaction twin check: ' . $e->getMessage());
+    }
+
+    return $out;
+}
+
+/** target#like- / target#reblog- from a stored interaction object id, or ''. */
+function ap_wafrn_interaction_prefix(string $objectId): string
+{
+    if (!preg_match('~^(https://[^#]+)#(like|reblog)-~', trim($objectId), $m)) {
+        return '';
+    }
+
+    return $m[1] . '#' . $m[2] . '-';
+}
+
+/** Lowercased handle from a bsky.app profile URL or bare handle, or '' (DIDs too). */
+function ap_wafrn_bsky_handle_of_actor(string $actor): string
+{
+    $actor = rtrim(trim($actor), '/');
+    if (stripos($actor, 'https://bsky.app/profile/') === 0) {
+        $actor = substr($actor, 25);
+    }
+    $handle = strtolower(ltrim($actor, '@'));
+    if (!str_contains($handle, '.') || str_starts_with($handle, 'did:') || strpbrk($handle, "/?#@ :") !== false) {
+        return '';
+    }
+
+    return $handle;
+}
+
+/** True when a Bluesky handle is the fediverse actor's own name on its host (user.host or user.at.host). */
+function ap_wafrn_handle_spells_fedi_actor(string $handle, string $actor, string $cachedUsername = ''): bool
+{
+    if (str_ends_with($handle, '.ap.brid.gy')) {
+        return false;
+    }
+    if (!preg_match('~^https://([^/?#]+)(/[^?#]*)?$~i', rtrim(trim($actor), '/'), $m)) {
+        return false;
+    }
+    $host = strtolower($m[1]);
+    if (!str_ends_with($handle, '.' . $host)) {
+        return false;
+    }
+    $user = substr($handle, 0, -strlen('.' . $host));
+    if (str_ends_with($user, '.at')) {
+        $user = substr($user, 0, -3);
+    }
+    if ($user === '' || str_contains($user, '.')) {
+        return false;
+    }
+    $norm = static fn(string $s): string => str_replace('_', '-', strtolower($s));
+    $cached = explode('@', ltrim(trim($cachedUsername), '@'))[0];
+    $path = (string) ($m[2] ?? '');
+    $last = ltrim((string) substr($path, (int) strrpos($path, '/') + 1), '@');
+
+    return ($cached !== '' && $norm($cached) === $norm($user)) || ($last !== '' && $norm($last) === $norm($user));
 }
 
 /**
@@ -1251,7 +1396,8 @@ function ap_wafrn_notification_mention_db_id(mixed $item): int
         return $kind === 'mention' ? max(0, (int) ($row['id'] ?? 0)) : 0;
     }
     $type = (string) ($item['type'] ?? '');
-    if (!in_array($type, ['mention', 'quote', 'status'], true)) {
+    // Favourites and boosts are mentions rows too (ap_wafrn_twin_interaction_ids).
+    if (!in_array($type, ['mention', 'quote', 'status', 'favourite', 'reblog'], true)) {
         return 0;
     }
     $raw = preg_replace('/\D/', '', (string) ($item['id'] ?? '')) ?? '';

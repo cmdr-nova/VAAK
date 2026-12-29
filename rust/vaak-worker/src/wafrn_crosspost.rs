@@ -1026,7 +1026,171 @@ pub async fn twin_mention_ids(db: &Client, owner: i64, ids: &[i64]) -> Result<Ha
     let mut out = wafrn_twin_mention_ids(db, owner, ids).await?;
     let rest: Vec<i64> = ids.iter().copied().filter(|id| !out.contains(id)).collect();
     out.extend(bridgy_twin_mention_ids(db, owner, &rest).await?);
+    let rest: Vec<i64> = ids.iter().copied().filter(|id| !out.contains(id)).collect();
+    out.extend(twin_interaction_ids(db, owner, &rest).await?);
     Ok(out)
+}
+
+/// Likes and boosts from a dual-published account. Wafrn keeps one post for
+/// the owner's Note and its Bluesky mirror (the mirror names the Note in
+/// `fediverseId`), and a Wafrn user with Bluesky turned on who likes or
+/// boosts it does so on both networks. The owner then gets an ActivityPub
+/// Like and a Bluesky like for the same post from the same person. The
+/// fediverse copy stays: a Bluesky like/repost row is a twin when a
+/// fediverse Like/Announce of the same post and kind exists from an actor
+/// that is that Bluesky account's learned Wafrn link (`wafrn_bsky_actors`),
+/// or whose host and username its handle spells (`user.host` or
+/// `user.at.host`). No time window: one person, one post, one kind.
+async fn twin_interaction_ids(db: &Client, owner: i64, ids: &[i64]) -> Result<HashSet<i64>> {
+    let mut out = HashSet::new();
+    if owner < 1 || ids.is_empty() {
+        return Ok(out);
+    }
+    let keys: Vec<i64> = ids.iter().copied().collect::<HashSet<_>>().into_iter().collect();
+    let rows = db
+        .query(
+            "SELECT id::bigint, COALESCE(actor_id, ''), COALESCE(object_id, ''), COALESCE(activity_id, '')
+             FROM mentions
+             WHERE owner_user_id = $1::bigint AND id = ANY($2) AND deleted_at IS NULL
+               AND activity_id LIKE 'at://%'
+               AND COALESCE(activity_type, '') IN ('Like', 'Announce')",
+            &[&owner, &keys],
+        )
+        .await?;
+    // (mention id, target#kind- prefix, did, handle)
+    let mut cands: Vec<(i64, String, String, String)> = Vec::new();
+    for row in rows {
+        let Some(prefix) = interaction_prefix(&row.get::<_, String>(2)) else {
+            continue;
+        };
+        let activity: String = row.get(3);
+        let did = activity
+            .strip_prefix("at://")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|did| did.starts_with("did:"))
+            .unwrap_or("")
+            .to_string();
+        let handle = bsky_handle_of_actor(&row.get::<_, String>(1)).unwrap_or_default();
+        cands.push((row.get(0), prefix, did, handle));
+    }
+    if cands.is_empty() {
+        return Ok(out);
+    }
+    let dids: Vec<String> = cands
+        .iter()
+        .map(|(_, _, did, _)| did.clone())
+        .filter(|did| !did.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut linked: HashMap<String, HashSet<String>> = HashMap::new();
+    if !dids.is_empty() {
+        match db
+            .query(
+                "SELECT bsky_did, actor_id FROM wafrn_bsky_actors WHERE bsky_did = ANY($1)",
+                &[&dids],
+            )
+            .await
+        {
+            Ok(rows) => {
+                for row in rows {
+                    linked
+                        .entry(row.get::<_, String>(0))
+                        .or_default()
+                        .insert(post_identity(&row.get::<_, String>(1)));
+                }
+            }
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if !missing_actors_table(&error) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    for (id, prefix, did, handle) in cands {
+        let links = linked.get(&did);
+        if links.is_none() && handle.is_empty() {
+            continue;
+        }
+        let pattern = format!("{}%", like_escape(&prefix));
+        let rows = db
+            .query(
+                "SELECT COALESCE(m.actor_id, ''), COALESCE(ra.username, '')
+                 FROM mentions m
+                 LEFT JOIN remote_actors ra ON ra.actor_id = m.actor_id
+                 WHERE m.owner_user_id = $1::bigint AND m.deleted_at IS NULL
+                   AND m.object_id LIKE $2
+                   AND COALESCE(m.activity_id, '') NOT LIKE 'at://%'
+                   AND COALESCE(m.actor_id, '') NOT LIKE 'https://bsky.app/%'
+                 LIMIT 64",
+                &[&owner, &pattern],
+            )
+            .await?;
+        let hit = rows.into_iter().any(|row| {
+            let actor: String = row.get(0);
+            let username: String = row.get(1);
+            links.is_some_and(|set| set.contains(&post_identity(&actor)))
+                || (!handle.is_empty() && handle_spells_fedi_actor(&handle, &actor, &username))
+        });
+        if hit {
+            out.insert(id);
+        }
+    }
+    Ok(out)
+}
+
+/// `target#like-` / `target#reblog-` from a stored interaction object id
+/// (`ap_mention_interaction_object_id`), or None.
+pub fn interaction_prefix(object_id: &str) -> Option<String> {
+    let (target, frag) = object_id.trim().split_once('#')?;
+    let kind = ["like", "reblog"].into_iter().find(|kind| {
+        frag.strip_prefix(kind).is_some_and(|rest| rest.starts_with('-'))
+    })?;
+    (target.starts_with("https://") && !target.is_empty()).then(|| format!("{target}#{kind}-"))
+}
+
+/// Lowercased handle from `https://bsky.app/profile/<handle>` or a bare
+/// handle; None for a DID or anything else.
+fn bsky_handle_of_actor(actor: &str) -> Option<String> {
+    let actor = actor.trim().trim_end_matches('/');
+    let handle = match actor.get(..25) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("https://bsky.app/profile/") => &actor[25..],
+        _ => actor,
+    };
+    let handle = handle.trim_start_matches('@').to_ascii_lowercase();
+    (handle.contains('.') && !handle.starts_with("did:") && !handle.contains(['/', '?', '#', '@', ' ', ':']))
+        .then_some(handle)
+}
+
+/// True when a Bluesky handle is the fediverse actor's own name on its own
+/// host: `user.host` or Wafrn's `user.at.host`. Bridgy handles have their own
+/// pass and never match here.
+pub fn handle_spells_fedi_actor(handle: &str, actor: &str, cached_username: &str) -> bool {
+    if handle.ends_with(BRIDGY_AP_SUFFIX) {
+        return false;
+    }
+    let actor = actor.trim().trim_end_matches('/');
+    let Some(rest) = actor.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let Some(user) = handle.strip_suffix(&format!(".{host}")) else {
+        return false;
+    };
+    let user = user.strip_suffix(".at").unwrap_or(user);
+    if user.is_empty() || user.contains('.') {
+        return false;
+    }
+    let cached = cached_username.trim().trim_start_matches('@');
+    let cached = cached.split('@').next().unwrap_or("").to_ascii_lowercase();
+    let last = path.rsplit('/').next().unwrap_or("").trim_start_matches('@').to_ascii_lowercase();
+    let norm = |s: &str| s.replace('_', "-");
+    (!cached.is_empty() && norm(&cached) == norm(user)) || (!last.is_empty() && norm(&last) == norm(user))
 }
 
 /// Bridgy Fed copies of fediverse mentions. A fediverse account bridged to
@@ -1366,11 +1530,12 @@ pub async fn drop_twin_notifications(db: &Client, owner: i64, items: &mut Vec<Va
     Ok(())
 }
 
-/// The `mentions.id` behind a notification whose status is the notifier's
-/// own post. Favourites and boosts point at our post and never twin here.
+/// The `mentions.id` behind a mention, quote, favourite or boost notification.
 pub fn notification_mention_db_id(item: &Value) -> Option<i64> {
+    // Favourites and boosts are mentions rows too: twin_interaction_ids
+    // checks Bluesky copies of a dual-published account's like or boost.
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    if !matches!(kind, "mention" | "quote" | "status") {
+    if !matches!(kind, "mention" | "quote" | "status" | "favourite" | "reblog") {
         return None;
     }
     if let Some(row) = item.get("row").filter(|row| row.is_object()) {
@@ -1573,6 +1738,28 @@ fn tags() -> &'static regex::Regex {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn wafrn_like_twins_pair_by_handle_and_target() {
+        use super::{handle_spells_fedi_actor, interaction_prefix};
+        assert_eq!(
+            interaction_prefix("https://mkultra.monster/users/cmdr_nova/notes/abc#like-0123456789ab").as_deref(),
+            Some("https://mkultra.monster/users/cmdr_nova/notes/abc#like-")
+        );
+        assert_eq!(
+            interaction_prefix("https://mkultra.monster/users/cmdr_nova/notes/abc#reblog-0123456789ab").as_deref(),
+            Some("https://mkultra.monster/users/cmdr_nova/notes/abc#reblog-")
+        );
+        assert_eq!(interaction_prefix("https://mkultra.monster/users/cmdr_nova/notes/abc#quote-01"), None);
+        assert_eq!(interaction_prefix("bsky:at://did:plc:x/app.bsky.feed.post/1"), None);
+        let actor = "https://app.wafrn.net/fediverse/blog/brinazarski";
+        assert!(handle_spells_fedi_actor("brinazarski.at.app.wafrn.net", actor, ""));
+        assert!(handle_spells_fedi_actor("brinazarski.app.wafrn.net", actor, "brinazarski"));
+        assert!(handle_spells_fedi_actor("bri-n.at.app.wafrn.net", "https://app.wafrn.net/fediverse/blog/x", "bri_n"));
+        assert!(!handle_spells_fedi_actor("someone.at.app.wafrn.net", actor, ""));
+        assert!(!handle_spells_fedi_actor("brinazarski.bsky.social", actor, ""));
+        assert!(!handle_spells_fedi_actor("brinazarski.app.wafrn.net.ap.brid.gy", actor, ""));
+    }
+
+    #[test]
     fn bridgy_handles_pair_fedi_and_bsky_accounts() {
         assert_eq!(
             bridgy_handle_of_bsky_actor("https://bsky.app/profile/josh.hactivedirectory.com.ap.brid.gy").as_deref(),
@@ -1608,7 +1795,9 @@ mod tests {
         let follow = crate::notif::snowflake_id(Some("2026-11-04T15:53:00Z"), 4242, 6);
         assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "mention"})), Some(4242));
         assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "quote"})), Some(4242));
-        assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "favourite"})), None);
+        assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "favourite"})), Some(4242));
+        assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "reblog"})), Some(4242));
+        assert_eq!(notification_mention_db_id(&json!({"id": mention, "type": "follow"})), None);
         assert_eq!(notification_mention_db_id(&json!({"id": follow, "type": "mention"})), None);
         assert_eq!(notification_mention_db_id(&json!({"id": "12345", "type": "mention"})), Some(12345));
     }
