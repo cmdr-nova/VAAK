@@ -18,6 +18,8 @@ reference_load(dirname(__DIR__) . '/ap-masto-entities.php', [
     'ap_masto_attachment_asset_urls',
     'ap_masto_outer_media_without_quote_duplicates',
     'ap_masto_quoted_media_is_authoritative',
+    'ap_masto_did_in',
+    'ap_masto_parent_media_is_own',
     'ap_masto_rehome_flattened_quote_media',
 ]);
 if (!function_exists('ap_fix_utf8')) {
@@ -211,6 +213,31 @@ $record = [
 $recordHtml = layout_render($record, 'home');
 layout_assert_outside($recordHtml, 'https://media.test/own.jpg', 'recordWithMedia outer');
 layout_assert_inside($recordHtml, 'https://media.test/quoted.jpg', 'recordWithMedia quoted');
+
+// A local quote post owns its files even while the quoted post is not
+// cached: they stay outside the card (no nameless "Quoted post @" stub).
+$own = 'https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:zzofxcatgqb5wpkqetnng4wo/own@jpeg';
+$localPending = ap_masto_rehome_flattened_quote_media([
+    'uri' => 'https://mkultra.monster/users/cmdr_nova/notes/d6a0dda6c52a4d8b',
+    'content' => '<p>I will keep fighting</p>',
+    'media_attachments' => [['type' => 'image', 'url' => $own]],
+    'quote' => ['state' => 'pending', 'quoted_status' => null],
+    'quote_url' => 'https://bsky.app/profile/mike10010100.com/post/3n5ufsivwsl2k',
+]);
+layout_assert(($localPending['media_attachments'][0]['url'] ?? '') === $own, 'local quote post lost its own file');
+layout_assert(array_key_exists('quoted_status', $localPending['quote'] ?? []) && $localPending['quote']['quoted_status'] === null, 'pending quote became a summary stub');
+$bskyOwn = ap_masto_rehome_flattened_quote_media([
+    'uri' => 'at://did:plc:abc123xyz/app.bsky.feed.post/3k',
+    'media_attachments' => [['type' => 'video', 'url' => 'https://video.bsky.app/watch/did%3Aplc%3Aabc123xyz/b/playlist.m3u8']],
+    'vaak_quote_preview' => ['acct' => 'q.bsky.social', 'text' => 'hi', 'url' => 'https://bsky.app/profile/q.bsky.social/post/1'],
+]);
+layout_assert(count($bskyOwn['media_attachments'] ?? []) === 1, 'Bluesky post lost a file its author uploaded');
+$bskyOther = ap_masto_rehome_flattened_quote_media([
+    'uri' => 'at://did:plc:quoter111/app.bsky.feed.post/3k',
+    'media_attachments' => [['type' => 'image', 'url' => 'https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:quoted222/x@jpeg']],
+    'vaak_quote_preview' => ['acct' => 'q.bsky.social', 'text' => 'hi', 'url' => 'https://bsky.app/profile/q.bsky.social/post/1'],
+]);
+layout_assert(($bskyOther['media_attachments'] ?? null) === [], 'quoted author file stayed on the quoting Bluesky post');
 
 $target = 'https://mastodon.social/@EveryPkmnCard/99';
 $formatted = ap_format_quote_feed_summary(
