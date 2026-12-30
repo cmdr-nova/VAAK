@@ -146,7 +146,8 @@ function ap_masto_did_in(string $value): string
 /**
  * The quoting post owns the files on it, so none of them are a flattened
  * quote copy: a local note (its media rows are its own, Bluesky imports
- * included) or a Bluesky post whose CDN files carry its author's DID.
+ * included), any Bluesky post, or a post whose Bluesky CDN files carry its
+ * author's DID.
  * Same rule as Rust quote_media::parent_media_is_own.
  *
  * @param array<string,mixed> $status
@@ -155,6 +156,17 @@ function ap_masto_parent_media_is_own(array $status): bool
 {
     foreach (['uri', 'url'] as $key) {
         if (preg_match('#^https://mkultra\.monster/users/[^/]+/(?:notes|statuses)/#', trim((string) ($status[$key] ?? '')))) {
+            return true;
+        }
+    }
+    // A Bluesky post never carries its quoted post's files: recordWithMedia
+    // media (images, video, a Klipy GIF card) belongs to the quoting post.
+    if ((string) ($status['source'] ?? '') === 'bluesky') {
+        return true;
+    }
+    foreach (['uri', 'url'] as $key) {
+        $value = trim((string) ($status[$key] ?? ''));
+        if (str_starts_with($value, 'at://') || preg_match('#^https://bsky\.app/profile/[^/]+/post/#', $value)) {
             return true;
         }
     }

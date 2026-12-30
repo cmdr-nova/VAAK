@@ -140,8 +140,8 @@ fn bsky_media_owner(media: &Value) -> Option<String> {
 
 /// The quoting post owns the files on it, so none of them are a flattened
 /// quote copy. True for a local note (VAAK stores a local post's own media,
-/// including Bluesky imports, which only take `recordWithMedia.media`) and
-/// for a Bluesky post whose CDN files carry its own author's DID.
+/// including Bluesky imports, which only take `recordWithMedia.media`), any
+/// Bluesky post, and a post whose Bluesky CDN files carry its author's DID.
 fn parent_media_is_own(status: &Value) -> bool {
     let local_note = |url: &str| {
         let url = url.trim();
@@ -151,6 +151,18 @@ fn parent_media_is_own(status: &Value) -> bool {
     };
     let field = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     if ["uri", "url"].iter().any(|key| local_note(&field(status, key))) {
+        return true;
+    }
+    // A Bluesky post never carries its quoted post's files: the quoted media
+    // stays in the record embed, and `recordWithMedia.media` (images, video,
+    // a Klipy GIF card) belongs to the quoting post. Only the fediverse
+    // quote summary path ever flattened quoted files onto the parent.
+    let bsky_post = |url: &str| {
+        let url = url.trim();
+        url.starts_with("at://")
+            || url.strip_prefix("https://bsky.app/profile/").is_some_and(|rest| rest.contains("/post/"))
+    };
+    if field(status, "source") == "bluesky" || ["uri", "url"].iter().any(|key| bsky_post(&field(status, key))) {
         return true;
     }
     let account = status.get("account").cloned().unwrap_or(Value::Null);
@@ -389,14 +401,32 @@ mod tests {
     }
 
     #[test]
-    fn bluesky_post_with_the_quoted_authors_file_still_rehomes() {
+    fn fresh_bluesky_quote_keeps_its_own_gif_card() {
+        // everettruessfans' Jetstream row: recordWithMedia with a Klipy GIF,
+        // quoted post not cached yet. The GIF stays on the quoting post.
         let mut status = json!({
-            "uri":"at://did:plc:quoter111/app.bsky.feed.post/3k",
-            "media_attachments":[{"type":"image","url":"https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:quoted222/x@jpeg"}],
-            "vaak_quote_preview":{"acct":"quoted.bsky.social","text":"hi","url":"https://bsky.app/profile/quoted.bsky.social/post/1"}
+            "uri":"at://did:plc:n5jdltlzkkvggggbkvezlaq5/app.bsky.feed.post/3n5vbfeoehc2r",
+            "url":"https://bsky.app/profile/everettruessfans.bsky.social/post/3n5vbfeoehc2r",
+            "source":"bluesky",
+            "content":"<p>nancarrow, ives and bernstein:</p>",
+            "media_attachments":[{"type":"gifv","url":"https://static.klipy.com/ii/d7ae/aa/30/JR1dvofx.mp4"}],
+            "quote":{"state":"pending","quoted_status":null,"quoted_status_id":null},
+            "quote_url":"https://bsky.app/profile/did:plc:bg3w4drwj2qgbsrrab45w7ww/post/3n5t2r2ntwk2t"
+        });
+        rehome_flattened_quote_media(&mut status);
+        assert_eq!(status["media_attachments"].as_array().unwrap().len(), 1);
+        assert!(status["quote"]["quoted_status"].is_null());
+    }
+
+    #[test]
+    fn fediverse_summary_still_claims_flattened_media() {
+        let mut status = json!({
+            "uri":"https://roddie.social/users/roddie/statuses/1",
+            "media_attachments":[{"type":"image","url":"https://media.test/ambipom.jpg"}],
+            "vaak_quote_preview":{"acct":"EveryPkmnCard@mastodon.social","text":"Ambipom","url":"https://mastodon.social/@EveryPkmnCard/9"}
         });
         rehome_flattened_quote_media(&mut status);
         assert!(status["media_attachments"].as_array().unwrap().is_empty());
-        assert_eq!(status["quote"]["quoted_status"]["account"]["acct"], "quoted.bsky.social");
+        assert_eq!(status["quote"]["quoted_status"]["account"]["acct"], "EveryPkmnCard@mastodon.social");
     }
 }
