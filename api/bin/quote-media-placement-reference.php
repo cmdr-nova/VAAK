@@ -17,6 +17,8 @@ reference_load(dirname(__DIR__).'/ap-masto-entities.php',[
     'ap_masto_attachment_asset_urls',
     'ap_masto_outer_media_without_quote_duplicates',
     'ap_masto_quoted_media_is_authoritative',
+    'ap_masto_did_in',
+    'ap_masto_parent_media_is_own',
     'ap_masto_rehome_flattened_quote_media',
 ]);
 $actualLookupSource=(string)file_get_contents(dirname(__DIR__).'/ap-masto-entities.php');

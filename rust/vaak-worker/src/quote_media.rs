@@ -115,6 +115,67 @@ fn preview_looks_like_status(preview: &Value) -> bool {
         || preview.get("source").and_then(Value::as_str).is_some()
 }
 
+/// `did:plc:…` / `did:web:…` named by a Bluesky URL or AT URI, lowercased.
+fn did_in(value: &str) -> Option<String> {
+    let decoded = value.replace("%3A", ":").replace("%3a", ":");
+    let start = decoded.find("did:plc:").or_else(|| decoded.find("did:web:"))?;
+    let did: String = decoded[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '-' | '_'))
+        .collect();
+    (did.len() > 8).then(|| did.to_ascii_lowercase())
+}
+
+/// Blob owner of a Bluesky CDN image or video URL (the DID in its path).
+fn bsky_media_owner(media: &Value) -> Option<String> {
+    attachment_identities(media).into_iter().find_map(|url| {
+        let rest = url.strip_prefix("https://")?;
+        let (host, path) = rest.split_once('/')?;
+        if host != "cdn.bsky.app" && host != "video.bsky.app" && !host.ends_with(".bsky.network") {
+            return None;
+        }
+        did_in(path)
+    })
+}
+
+/// The quoting post owns the files on it, so none of them are a flattened
+/// quote copy. True for a local note (VAAK stores a local post's own media,
+/// including Bluesky imports, which only take `recordWithMedia.media`) and
+/// for a Bluesky post whose CDN files carry its own author's DID.
+fn parent_media_is_own(status: &Value) -> bool {
+    let local_note = |url: &str| {
+        let url = url.trim();
+        url.strip_prefix("https://mkultra.monster/users/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, tail)| tail.starts_with("notes/") || tail.starts_with("statuses/"))
+    };
+    let field = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    if ["uri", "url"].iter().any(|key| local_note(&field(status, key))) {
+        return true;
+    }
+    let account = status.get("account").cloned().unwrap_or(Value::Null);
+    let author_dids: HashSet<String> = [
+        field(status, "uri"),
+        field(status, "url"),
+        field(&account, "uri"),
+        field(&account, "url"),
+        field(&account, "id"),
+    ]
+    .iter()
+    .filter_map(|value| did_in(value))
+    .collect();
+    if author_dids.is_empty() {
+        return false;
+    }
+    status
+        .get("media_attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(bsky_media_owner)
+        .any(|did| author_dids.contains(&did))
+}
+
 /// Move flattened quoted files off the parent and onto a summary stub.
 /// A loaded quote keeps its own attachment list, even when that list is empty.
 /// Only url/remote_url copies are removed from the parent. Preview URLs are
@@ -141,7 +202,7 @@ pub(crate) fn rehome_flattened_quote_media(status: &mut Value) {
         == Some("quote-summary");
     let missing = !quote.get("quoted_status").is_some_and(Value::is_object);
     let parent = status.get("media_attachments").and_then(Value::as_array).cloned().unwrap_or_default();
-    if (summary || missing) && !child_has && !parent.is_empty() {
+    if (summary || missing) && !child_has && !parent.is_empty() && !parent_media_is_own(status) {
         if missing {
             let preview = status.get("vaak_quote_preview").cloned().unwrap_or(Value::Null);
             let text = preview.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -281,5 +342,61 @@ mod tests {
         assert_eq!(status["quote"]["quoted_status"]["content"], "Ambipom");
         assert_eq!(status["quote"]["quoted_status"]["media_attachments"][0]["url"], "https://media.test/card.jpg");
         assert_eq!(status["quote"]["quoted_status"]["account"]["acct"], "EveryPkmnCard@mastodon.social");
+    }
+
+    #[test]
+    fn local_quote_post_keeps_its_own_images_when_the_quote_is_not_cached() {
+        // cmdr_nova's Bluesky-imported quote post with four screenshots of her
+        // own: the pending quote must not take them and paint "Quoted post @".
+        let mut status = json!({
+            "uri":"https://mkultra.monster/users/cmdr_nova/notes/d6a0dda6c52a4d8b",
+            "content":"<p>I will keep fighting this fight until they're all banned</p>",
+            "media_attachments":[
+                {"type":"image","url":"https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:zzofxcatgqb5wpkqetnng4wo/a@jpeg"},
+                {"type":"image","url":"https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:zzofxcatgqb5wpkqetnng4wo/b@jpeg"}
+            ],
+            "quote":{"state":"pending","quoted_status":null},
+            "quote_url":"https://bsky.app/profile/mike10010100.com/post/3n5ufsivwsl2k"
+        });
+        rehome_flattened_quote_media(&mut status);
+        assert_eq!(status["media_attachments"].as_array().unwrap().len(), 2);
+        assert!(status["quote"]["quoted_status"].is_null());
+        assert_eq!(status["quote"]["state"], "pending");
+    }
+
+    #[test]
+    fn local_quote_summary_does_not_claim_the_local_post_media() {
+        let mut status = json!({
+            "uri":"https://mkultra.monster/users/shana_flux/notes/1",
+            "media_attachments":[{"type":"image","url":"https://media.cmplxdecay.space/mkultra/media/x.webp"}],
+            "vaak_quote_preview":{"acct":"a@b.test","text":"quoted words","url":"https://b.test/@a/1"}
+        });
+        rehome_flattened_quote_media(&mut status);
+        assert_eq!(status["media_attachments"].as_array().unwrap().len(), 1);
+        assert!(status["quote"]["quoted_status"].is_null());
+    }
+
+    #[test]
+    fn bluesky_post_keeps_media_its_own_author_uploaded() {
+        let mut status = json!({
+            "uri":"at://did:plc:abc123xyz/app.bsky.feed.post/3k",
+            "account":{"acct":"someone.bsky.social","uri":"https://bsky.app/profile/did:plc:abc123xyz"},
+            "media_attachments":[{"type":"video","url":"https://video.bsky.app/watch/did%3Aplc%3Aabc123xyz/bafk/playlist.m3u8"}],
+            "quote":{"state":"pending","quoted_status":null}
+        });
+        rehome_flattened_quote_media(&mut status);
+        assert_eq!(status["media_attachments"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bluesky_post_with_the_quoted_authors_file_still_rehomes() {
+        let mut status = json!({
+            "uri":"at://did:plc:quoter111/app.bsky.feed.post/3k",
+            "media_attachments":[{"type":"image","url":"https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:quoted222/x@jpeg"}],
+            "vaak_quote_preview":{"acct":"quoted.bsky.social","text":"hi","url":"https://bsky.app/profile/quoted.bsky.social/post/1"}
+        });
+        rehome_flattened_quote_media(&mut status);
+        assert!(status["media_attachments"].as_array().unwrap().is_empty());
+        assert_eq!(status["quote"]["quoted_status"]["account"]["acct"], "quoted.bsky.social");
     }
 }

@@ -136,6 +136,57 @@ function ap_masto_quoted_media_is_authoritative(array $quoted): bool
     return array_key_exists('media_attachments', $quoted);
 }
 
+/** `did:plc:…` / `did:web:…` named by a Bluesky URL or AT URI, lowercased, or ''. */
+function ap_masto_did_in(string $value): string
+{
+    $value = str_ireplace('%3A', ':', $value);
+    return preg_match('/did:(?:plc|web):[A-Za-z0-9:._-]+/', $value, $m) ? strtolower($m[0]) : '';
+}
+
+/**
+ * The quoting post owns the files on it, so none of them are a flattened
+ * quote copy: a local note (its media rows are its own, Bluesky imports
+ * included) or a Bluesky post whose CDN files carry its author's DID.
+ * Same rule as Rust quote_media::parent_media_is_own.
+ *
+ * @param array<string,mixed> $status
+ */
+function ap_masto_parent_media_is_own(array $status): bool
+{
+    foreach (['uri', 'url'] as $key) {
+        if (preg_match('#^https://mkultra\.monster/users/[^/]+/(?:notes|statuses)/#', trim((string) ($status[$key] ?? '')))) {
+            return true;
+        }
+    }
+    $account = is_array($status['account'] ?? null) ? $status['account'] : [];
+    $authors = [];
+    foreach ([$status['uri'] ?? '', $status['url'] ?? '', $account['uri'] ?? '', $account['url'] ?? '', $account['id'] ?? ''] as $value) {
+        $did = ap_masto_did_in((string) $value);
+        if ($did !== '') {
+            $authors[$did] = true;
+        }
+    }
+    if ($authors === []) {
+        return false;
+    }
+    foreach ((is_array($status['media_attachments'] ?? null) ? $status['media_attachments'] : []) as $attachment) {
+        if (!is_array($attachment)) {
+            continue;
+        }
+        foreach (ap_masto_attachment_asset_urls($attachment) as $url) {
+            $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+            if ($host !== 'cdn.bsky.app' && $host !== 'video.bsky.app' && !str_ends_with($host, '.bsky.network')) {
+                continue;
+            }
+            $did = ap_masto_did_in((string) parse_url($url, PHP_URL_PATH));
+            if ($did !== '' && isset($authors[$did])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /**
  * Put flattened quoted attachments back on the quote and drop those copies
  * from the parent. A resolved quote with its own attachment list is left
@@ -173,7 +224,8 @@ function ap_masto_rehome_flattened_quote_media(array $status): array
     $summary = is_array($quoted) && ($quoted['source'] ?? '') === 'quote-summary';
     $missing = !is_array($quoted);
     $loaded = is_array($quoted) && ap_masto_quoted_media_is_authoritative($quoted);
-    if (!$loaded && ($summary || $missing) && $childUrls === [] && $parent !== []) {
+    if (!$loaded && ($summary || $missing) && $childUrls === [] && $parent !== []
+        && !ap_masto_parent_media_is_own($status)) {
         if (!is_array($quoted)) {
             $preview = is_array($status['vaak_quote_preview'] ?? null) ? $status['vaak_quote_preview'] : [];
             $text = trim((string) ($preview['text'] ?? ''));
