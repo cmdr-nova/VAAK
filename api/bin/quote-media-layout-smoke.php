@@ -232,12 +232,13 @@ $bskyOwn = ap_masto_rehome_flattened_quote_media([
     'vaak_quote_preview' => ['acct' => 'q.bsky.social', 'text' => 'hi', 'url' => 'https://bsky.app/profile/q.bsky.social/post/1'],
 ]);
 layout_assert(count($bskyOwn['media_attachments'] ?? []) === 1, 'Bluesky post lost a file its author uploaded');
-$bskyOther = ap_masto_rehome_flattened_quote_media([
-    'uri' => 'at://did:plc:quoter111/app.bsky.feed.post/3k',
-    'media_attachments' => [['type' => 'image', 'url' => 'https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:quoted222/x@jpeg']],
-    'vaak_quote_preview' => ['acct' => 'q.bsky.social', 'text' => 'hi', 'url' => 'https://bsky.app/profile/q.bsky.social/post/1'],
+$bskyGif = ap_masto_rehome_flattened_quote_media([
+    'uri' => 'at://did:plc:n5jdltlzkkvggggbkvezlaq5/app.bsky.feed.post/3n5vbfeoehc2r',
+    'source' => 'bluesky',
+    'media_attachments' => [['type' => 'gifv', 'url' => 'https://static.klipy.com/ii/d7ae/aa/30/JR1dvofx.mp4']],
+    'quote' => ['state' => 'pending', 'quoted_status' => null],
 ]);
-layout_assert(($bskyOther['media_attachments'] ?? null) === [], 'quoted author file stayed on the quoting Bluesky post');
+layout_assert(count($bskyGif['media_attachments'] ?? []) === 1, 'fresh Bluesky quote lost its own GIF');
 
 $target = 'https://mastodon.social/@EveryPkmnCard/99';
 $formatted = ap_format_quote_feed_summary(
