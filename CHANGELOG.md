@@ -12,6 +12,17 @@ anything else bumps the patch number.
 Releases up to **0.9.83** used a two-digit deploy counter (0.9.05, 0.9.83)
 and have no notes here; their tags and GitHub Releases are unchanged.
 
+## [0.189.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.189.0) - 2027-01-01
+
+### ✨ Features
+* Predict link-card posts in Rust (shadow, then a switch) by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/675
+### ⚡ Performance
+* Mastodon API search: whole words and newest-first index reads by @cmdr-nova in https://github.com/cmdr-nova/VAAK/pull/674
+### 🧹 Maintenance
+* Bump the cargo-minor-patch group in /rust with 4 updates by @dependabot[bot] in https://github.com/cmdr-nova/VAAK/pull/673
+
+**Full Changelog**: https://github.com/cmdr-nova/VAAK/compare/v0.188.0...v0.189.0
+
 ## [0.188.0](https://github.com/cmdr-nova/VAAK/releases/tag/v0.188.0) - 2026-12-30
 
 ### ✨ Features
