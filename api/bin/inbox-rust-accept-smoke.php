@@ -444,13 +444,18 @@ $f8Cases = [
                          ['type' => 'Document', 'mediaType' => 'video/mp4', 'url' => 'https://files.remote.test/media/b.mp4', 'name' => null],
                      ]]],
         'log'],
+    // Link card slice: PHP adds the card's URL to the summary.
+    ['public post with a link card', ['id' => $alice . '/statuses/f8-10/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
+        'object' => ['id' => $alice . '/statuses/f8-10', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>read this</p>', 'to' => [$pub],
+                     'attachment' => [['type' => 'Link', 'mediaType' => 'text/html', 'href' => 'https://news.remote.test/story?a=1&b=2']]]],
+        'log'],
     // Switch step 0: a post the first write switch leaves to PHP (emoji ingest).
     ['public post with custom emoji', ['id' => $alice . '/statuses/f8-9/activity', 'type' => 'Create', 'actor' => $alice, 'to' => [$pub],
         'object' => ['id' => $alice . '/statuses/f8-9', 'type' => 'Note', 'attributedTo' => $alice, 'content' => '<p>party :blob:</p>', 'to' => [$pub],
                      'tag' => [['type' => 'Emoji', 'name' => ':blob:', 'icon' => ['type' => 'Image', 'url' => 'https://files.remote.test/e/blob.png']]]]],
         'log'],
 ];
-$f8Gate = ['public post' => 'ok', 'public post with media' => 'ok', 'public post with custom emoji' => 'emoji'];
+$f8Gate = ['public post' => 'ok', 'public post with media' => 'ok', 'public post with a link card' => 'ok', 'public post with custom emoji' => 'emoji'];
 // A local post reaching another local inbox: ap_metrics_record keeps its
 // own compose row instead of writing a local_observe one.
 $composed = 'https://mkultra.monster/users/f6_private/notes/f8-local';
@@ -487,19 +492,19 @@ foreach ($f8Cases as [$label, $doc, $want]) {
     $check($result === $want, "F8: PHP routes the {$label} the same (got " . var_export($result, true) . ')');
 }
 $shadow = $redis->hGetAll('vaak:inbox_route_shadow:stats:v1');
-$check((int) ($shadow['agree'] ?? 0) === 6 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
+$check((int) ($shadow['agree'] ?? 0) === 7 && !isset($shadow['disagree']) && !isset($shadow['skipped']),
     'F8: the drain agrees on every Create and its events row (' . json_encode($shadow) . ')');
 // Slice 2: the stored summary, reply, CW, sensitive and visibility match
 // (slice 3: and the media URLs of the post with files);
 // the composed local post's row is not one Rust would write.
-$check((int) ($shadow['fields_agree:create_log'] ?? 0) === 3
+$check((int) ($shadow['fields_agree:create_log'] ?? 0) === 4
     && (int) ($shadow['fields_agree:create_local_observe'] ?? 0) === 1
     && (int) ($shadow['fields_skipped:create_local_observe'] ?? 0) === 1
     && !isset($shadow['fields_disagree:create_log']) && !isset($shadow['fields_disagree:create_local_observe']),
     'F8: the drain agrees on the events row fields (' . json_encode($shadow) . ')');
 // Switch step 0: the two posts the switch would take, and what PHP stored for them.
-$check((int) ($shadow['gate:create_ok'] ?? 0) === 2
-    && (int) ($shadow['gate_ok:fields_agree'] ?? 0) === 2
+$check((int) ($shadow['gate:create_ok'] ?? 0) === 3
+    && (int) ($shadow['gate_ok:fields_agree'] ?? 0) === 3
     && (int) ($shadow['gate:create_emoji'] ?? 0) === 1
     && count(array_filter(array_keys($shadow), static fn ($k) => str_starts_with((string) $k, 'gate_ok:'))) === 1,
     'F8: the drain counts the switch gate (' . json_encode($shadow) . ')');

@@ -356,6 +356,8 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
     // holds; anything else, or any deferral, is spooled for the drain.
     // The relay switch already refetched this post: no shadow refetch.
     let mut relay_routed = false;
+    // A relayed post the relay switch deferred after fetching its copy.
+    let mut relay_copy: Option<Value> = None;
     if !mismatch {
         use crate::inbox_route_delete::Routed;
         let routed = match kind.as_str() {
@@ -424,21 +426,21 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
                     && crate::inbox_route_create::relayed_enabled() =>
             {
                 relay_routed = true;
-                Some(
-                    crate::inbox_route_create::route_relayed(
-                        &mut db,
-                        &mut redis,
-                        &cfg.redis_queue_url,
-                        &blocked,
-                        &ip,
-                        &key_id,
-                        uri.path(),
-                        &sig_path,
-                        &kind,
-                        body,
-                    )
-                    .await,
+                let (routed, copy) = crate::inbox_route_create::route_relayed(
+                    &mut db,
+                    &mut redis,
+                    &cfg.redis_queue_url,
+                    &blocked,
+                    &ip,
+                    &key_id,
+                    uri.path(),
+                    &sig_path,
+                    &kind,
+                    body,
                 )
+                .await;
+                relay_copy = copy;
+                Some(routed)
             }
             "Undo" if crate::inbox_route_undo::enabled() => Some(
                 crate::inbox_route_undo::route(&mut db, &mut redis, &cfg.notif_cache_dir, &blocked, &ip, &key_id, uri.path(), &sig_path, &kind, body)
@@ -461,7 +463,14 @@ async fn fast_path(cfg: &crate::config::Config, uri: &Uri, headers: &HeaderMap, 
         }
     }
     // Cutover F3/F5 shadow: what Rust expects the drain's router to return.
-    let predicted = if !mismatch && crate::inbox_route_shadow::enabled() {
+    let predicted = if let (Some(copy), true) = (&relay_copy, crate::inbox_route_shadow::enabled()) {
+        // Free origin shadow: the copy is already here.
+        let actor = copy.get("actor").and_then(Value::as_str).unwrap_or_default().to_string();
+        Some(match crate::inbox_route_shadow::predict_create(&db, copy, &actor).await {
+            Some(r) => format!("origin {r}"),
+            None => "origin unpredicted".to_string(),
+        })
+    } else if !mismatch && crate::inbox_route_shadow::enabled() {
         // F8 relay shadow: a sample of relay-forwarded Creates on the shared
         // inbox is refetched from its origin, as the drain will do.
         let relay_pct = crate::inbox_route_relay::sample_pct();
