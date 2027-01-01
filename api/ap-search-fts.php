@@ -383,7 +383,39 @@ function ap_search_fts_match_query(string $q, string $tagName = ''): ?string
     if (!$tokens) {
         return null;
     }
+    if (ap_search_fts_api_fast()) {
+        // Ice Cubes searches on every keystroke. A short prefix such as "lin*"
+        // matched 18.9k posts and took 11 s on prod (2027-01-01), so the
+        // Mastodon API treats every word as whole except a last word of
+        // VAAK_MASTO_SEARCH_PREFIX_MIN (4) letters or more, which stays a prefix.
+        $min = ap_search_fts_api_prefix_min();
+        $last = count($tokens) - 1;
+        foreach ($tokens as $i => $t) {
+            $word = rtrim($t, '*');
+            $tokens[$i] = ($i === $last && $min > 0 && mb_strlen($word) >= $min) ? $word . '*' : $word;
+        }
+    }
     return implode(' AND ', $tokens);
+}
+
+/**
+ * True inside a Mastodon API search (ap_masto_search_limited), unless
+ * VAAK_MASTO_SEARCH_FTS_FAST=0. Web Search keeps prefixes and relevance order.
+ */
+function ap_search_fts_api_fast(): bool
+{
+    if (!function_exists('ap_masto_search_api_mode') || !ap_masto_search_api_mode()) {
+        return false;
+    }
+    $v = getenv('VAAK_MASTO_SEARCH_FTS_FAST');
+    return !($v !== false && $v !== '' && trim($v) === '0');
+}
+
+/** Shortest last word the Mastodon API still matches as a prefix. */
+function ap_search_fts_api_prefix_min(): int
+{
+    $v = getenv('VAAK_MASTO_SEARCH_PREFIX_MIN');
+    return ($v !== false && $v !== '' && is_numeric($v)) ? max(0, (int) $v) : 4;
 }
 
 /**
@@ -455,7 +487,27 @@ function ap_search_fts_ranked_hits(string $match, string $tagName, int $limit, s
     if (!$pgsql && $tagLike !== null) {
         $tagSql = " AND lower(d.body) LIKE ? ESCAPE '\\'";
     }
-    if ($pgsql) {
+    if ($pgsql && ap_search_fts_api_fast()) {
+        // Newest first, no ts_rank_cd: ranking read every match's tsvector,
+        // about two thirds of a 1 s "linux" search on prod (2027-01-01).
+        $tsquery = ap_search_fts_postgres_query($match);
+        $st = ap_db()->prepare(
+            "SELECT d.source, d.source_pk, d.object_id, d.created_at, 0.0 AS rank
+             FROM ap_search_docs d
+             WHERE d.body_tsv @@ to_tsquery('simple', ?)
+               AND $sourceSql
+               AND $liveSql
+               $tagSql
+             ORDER BY d.created_at DESC
+             LIMIT ?"
+        );
+        $params = [$tsquery];
+        if ($tagLike !== null) {
+            $params[] = $tagLike;
+        }
+        $params[] = $limit;
+        $st->execute($params);
+    } elseif ($pgsql) {
         $tsquery = ap_search_fts_postgres_query($match);
         $st = ap_db()->prepare(
             "SELECT d.source, d.source_pk, d.object_id, d.created_at,

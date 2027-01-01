@@ -114,6 +114,7 @@ php_tests=(
   api/bin/masto-context-no-as2-smoke.php
   api/bin/masto-acct-actor-memo-smoke.php
   api/bin/masto-search-card-cache-smoke.php
+  api/bin/masto-search-fts-fast-smoke.php
   api/bin/bsky-thread-fragment-smoke.php
   api/bin/bsky-observation-refresh-smoke.php
   api/bin/classic-profile-redirect-smoke.php
