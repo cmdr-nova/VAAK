@@ -209,6 +209,8 @@ $deferred = [
     'local_ref' => ['content' => '<p>read https://mkultra.monster/blog/x</p>'],
     'not_log' => ['content' => '<p>hi @cmdr_nova</p>', 'tag' => [['type' => 'Mention', 'href' => LOCAL_ACTOR, 'name' => '@cmdr_nova@mkultra.monster']]],
     'object_host' => null,
+    // Link card slice: stored only with VAAK_INBOX_ROUTE_CREATE_LINKS=1.
+    'link_card' => ['content' => '<p>read</p>', 'attachment' => [['type' => 'Link', 'href' => 'https://news.create.test/story']]],
 ];
 foreach ($deferred as $why => $fields) {
     $note = $why === 'object_host' ? 'https://elsewhere.test/notes/' . $why : $author . '/statuses/deferred-' . $why;
@@ -223,7 +225,7 @@ $stats = $redis->hGetAll('vaak:inbox_rust:stats:v1');
 $check((int) ($stats['routed_create_log'] ?? 0) === 3 && (int) ($stats['route_defer_create_existing_row'] ?? 0) === 1
     && (int) ($stats['route_defer_create_emoji'] ?? 0) === 1 && (int) ($stats['route_defer_create_bsky_link'] ?? 0) === 1
     && (int) ($stats['route_defer_create_local_ref'] ?? 0) === 1 && (int) ($stats['route_defer_create_not_log'] ?? 0) === 1
-    && (int) ($stats['route_defer_create_object_host'] ?? 0) === 1,
+    && (int) ($stats['route_defer_create_object_host'] ?? 0) === 1 && (int) ($stats['route_defer_create_link_card'] ?? 0) === 1,
     'stats count what Rust routed and deferred ' . json_encode($stats));
 
 

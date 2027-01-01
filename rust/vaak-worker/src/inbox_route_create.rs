@@ -323,7 +323,12 @@ fn model_ext(url: &str) -> bool {
 /// `ap_extract_media_urls` over `attachment`, for the shapes this slice
 /// covers: `Some(null)` without attachments, `Some([urls])` for plain media,
 /// None for anything PHP could treat differently (see the module notes).
-fn media_urls(att: Option<&Value>) -> Option<Option<Vec<String>>> {
+///
+/// With `links`, a `Link` attachment that does not look like media is left
+/// out (PHP adds its URL to the summary, see `link_card`); a post whose only
+/// attachments are such links has no media. PHP then refetches the post for
+/// media (`ap_enrich_activity_for_feed`) and, with the same copy, finds none.
+fn media_urls(att: Option<&Value>, links: bool) -> Option<Option<Vec<String>>> {
     let items: Vec<&Value> = match att {
         None | Some(Value::Null) => return Some(None),
         Some(Value::Array(list)) if list.is_empty() => return Some(None),
@@ -332,13 +337,32 @@ fn media_urls(att: Option<&Value>) -> Option<Option<Vec<String>>> {
         _ => return None,
     };
     let mut urls: Vec<String> = Vec::new();
+    let (mut skipped_links, mut others) = (0usize, 0usize);
     for item in items {
-        let Value::Object(m) = item else { continue };
+        let Value::Object(m) = item else {
+            others += 1;
+            continue;
+        };
         let kind = php_str(m.get("type"))?;
-        if kind.eq_ignore_ascii_case("link") {
-            return None;
-        }
         let mt = php_str(m.get("mediaType"))?.to_lowercase();
+        if kind.eq_ignore_ascii_case("link") {
+            if !links {
+                return None;
+            }
+            // A Link PHP could take for media stays PHP's.
+            let url = match (m.get("href"), m.get("url")) {
+                (Some(Value::String(h)), _) => Some(h.as_str()),
+                (_, Some(Value::String(u))) => Some(u.as_str()),
+                (_, None) => None,
+                _ => return None,
+            };
+            if kind != "Link" || mt.starts_with("image/") || mt.starts_with("video/") || url.is_some_and(|u| media_ext(u) || model_ext(u)) {
+                return None;
+            }
+            skipped_links += 1;
+            continue;
+        }
+        others += 1;
         if mt.starts_with("model/") {
             return None;
         }
@@ -376,7 +400,7 @@ fn media_urls(att: Option<&Value>) -> Option<Option<Vec<String>>> {
     }
     // No usable URL with attachments present: PHP fetches the post instead.
     if urls.is_empty() {
-        return None;
+        return (skipped_links > 0 && others == 0).then_some(None);
     }
     Some(Some(urls))
 }
@@ -400,7 +424,8 @@ pub(crate) struct Row {
 /// null, `r` in_reply_to or null, `cw` spoiler hash or null, `sen`
 /// sensitive, `v` visibility, `m` media URLs (null without attachments).
 pub(crate) fn row_fields(doc: &Value) -> Option<String> {
-    let r = row(doc)?;
+    // The shadow predicts link-card posts too (link card slice).
+    let r = row_opts(doc, true)?;
     let cw = (!r.spoiler.is_empty()).then(|| short_hash(&r.spoiler));
     Some(
         json!({"s": r.summary.as_deref().map(short_hash), "r": r.reply, "cw": cw, "sen": r.sensitive, "v": r.visibility, "m": r.media})
@@ -409,6 +434,55 @@ pub(crate) fn row_fields(doc: &Value) -> Option<String> {
 }
 
 pub(crate) fn row(doc: &Value) -> Option<Row> {
+    row_opts(doc, links_enabled())
+}
+
+/// `VAAK_INBOX_ROUTE_CREATE_LINKS=1`: the Create switches also store posts
+/// with a link card (`Link` attachments).
+pub(crate) fn links_enabled() -> bool {
+    std::env::var("VAAK_INBOX_ROUTE_CREATE_LINKS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `ap_as2_text_summary`'s `$link`: the first `Link` attachment's `href`
+/// (else `url`) string that is https, or None.
+fn link_card(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let items: Vec<&Value> = match obj.get("attachment") {
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(o @ Value::Object(m)) if ["type", "href", "url"].iter().any(|k| m.get(*k).is_some_and(|v| !v.is_null())) => vec![o],
+        Some(Value::Object(m)) => m.values().collect(),
+        _ => Vec::new(),
+    };
+    items.into_iter().find_map(|item| {
+        let Value::Object(m) = item else { return None };
+        if !php_str(m.get("type")).is_some_and(|t| t.eq_ignore_ascii_case("link")) {
+            return None;
+        }
+        let candidate = match (m.get("href"), m.get("url")) {
+            (Some(Value::String(h)), _) => h.as_str(),
+            (_, Some(Value::String(u))) => u.as_str(),
+            _ => "",
+        };
+        candidate.starts_with("https://").then(|| candidate.to_string())
+    })
+}
+
+/// PHP `htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE)` for valid UTF-8.
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#039;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn row_opts(doc: &Value, links: bool) -> Option<Row> {
     let Some(Value::Object(obj)) = doc.get("object") else { return None };
     if obj.get("type").and_then(Value::as_str) != Some("Note") {
         return None;
@@ -432,8 +506,16 @@ pub(crate) fn row(doc: &Value) -> Option<Row> {
     }) {
         return None;
     }
-    let media = media_urls(obj.get("attachment"))?;
-    let plain: String = crate::library::body::html_to_plain(content).chars().take(4000).collect();
+    let media = media_urls(obj.get("attachment"), links)?;
+    // ap_as2_text_summary: the link card's URL as a last paragraph, unless
+    // the text already has it.
+    let mut body = content.to_string();
+    if links {
+        if let Some(link) = link_card(obj).filter(|l| !strip_tags(content).contains(l.as_str())) {
+            body.push_str(&format!("<p>{}</p>", html_escape(&link)));
+        }
+    }
+    let plain: String = crate::library::body::html_to_plain(&body).chars().take(4000).collect();
     let summary = (!plain.is_empty()).then_some(plain);
 
     let reply = obj
@@ -526,7 +608,10 @@ async fn route_doc(
     if predict(&doc) != Some("log") {
         return Routed::Defer("create_not_log");
     }
-    let Some(r) = row(&doc) else { return Routed::Defer("create_shape") };
+    let Some(r) = row(&doc) else {
+        // Link card slice: counted apart while its switch is off.
+        return Routed::Defer(if row_opts(&doc, true).is_some() { "create_link_card" } else { "create_shape" });
+    };
     if r.summary.is_none() {
         // PHP fetches a post with no text.
         return Routed::Defer("create_thin");
@@ -592,23 +677,24 @@ pub(crate) async fn route_relayed(
     sig_path: &str,
     kind: &str,
     body: &[u8],
-) -> Routed {
-    let Ok(posted) = serde_json::from_slice::<Value>(body) else { return Routed::Defer("relay_create_body") };
-    let Some(obj) = posted.as_object() else { return Routed::Defer("relay_create_body") };
+) -> (Routed, Option<Value>) {
+    let Ok(posted) = serde_json::from_slice::<Value>(body) else { return (Routed::Defer("relay_create_body"), None) };
+    let Some(obj) = posted.as_object() else { return (Routed::Defer("relay_create_body"), None) };
     // ap_relay_is_accepted_key, read now rather than from the key mirror.
     let key_host = crate::inbox_accept::host_of(key_id).unwrap_or_default();
     if !crate::inbox_key_fetch::relay_host(db, &key_host).await {
-        return Routed::Defer("relay_create_not_accepted");
+        return (Routed::Defer("relay_create_not_accepted"), None);
     }
     let copy = match crate::inbox_route_relay::refetch(obj, blocked_domains).await {
         crate::inbox_route_relay::Origin::Copy(copy) => copy,
-        crate::inbox_route_relay::Origin::Dropped => return Routed::Defer("relay_create_no_copy"),
-        crate::inbox_route_relay::Origin::Unknown(_) => return Routed::Defer("relay_create_fetch_slow"),
+        crate::inbox_route_relay::Origin::Dropped => return (Routed::Defer("relay_create_no_copy"), None),
+        crate::inbox_route_relay::Origin::Unknown(_) => return (Routed::Defer("relay_create_fetch_slow"), None),
     };
     let actor = copy.get("actor").and_then(Value::as_str).unwrap_or_default().to_string();
+    // A deferred post keeps its copy: the shadow predicts PHP's result for it.
     match route_doc(db, redis, queue_url, blocked_domains, ip, key_id, &actor, path, sig_path, kind, body, &copy).await {
-        Routed::Defer(why) => Routed::Defer(relay_defer_name(why)),
-        done => done,
+        Routed::Defer(why) => (Routed::Defer(relay_defer_name(why)), Some(copy)),
+        done => (done, None),
     }
 }
 
@@ -630,6 +716,7 @@ fn relay_defer_name(why: &str) -> &'static str {
         "create_existing_row" => "relay_create_existing_row",
         "create_db" => "relay_create_db",
         "create_error" => "relay_create_error",
+        "create_link_card" => "relay_create_link_card",
         _ => "relay_create_other",
     }
 }
@@ -780,7 +867,10 @@ mod tests {
     #[test]
     fn row_fields_skip_media_quotes_and_polls() {
         for extra in [
-            json!({"attachment": [{"type": "Link", "href": "https://r.test/card"}]}),
+            json!({"attachment": [{"type": "Link", "href": "https://r.test/card.png"}]}),
+            json!({"attachment": [{"type": "Link", "mediaType": "image/png", "href": "https://r.test/card"}]}),
+            json!({"attachment": [{"type": "link", "href": "https://r.test/card"}]}),
+            json!({"attachment": [{"type": "Link", "href": "https://r.test/card"}, {"type": "PropertyValue", "name": "x"}]}),
             json!({"attachment": [{"type": "Document", "url": [{"href": "https://r.test/a.png"}]}]}),
             json!({"attachment": [{"type": "Document", "url": "https://r.test/m.glb"}]}),
             json!({"attachment": [{"type": "Document", "mediaType": "application/pdf", "url": "https://r.test/a.pdf"}]}),
@@ -803,6 +893,30 @@ mod tests {
         // Other results carry no fields.
         let text = json!({"type": "Note", "content": "<p>quiet</p>"});
         assert_eq!(predict_stored(&create(text, json!(["https://r.test/f"]), json!([]))).as_deref(), Some("private_firehose_skipped"));
+    }
+
+    #[test]
+    fn link_cards_append_the_url_like_php() {
+        let card = |content: &str, att: Value| {
+            let note = json!({"type": "Note", "content": content, "attachment": att});
+            row_opts(&create(note, json!([PUB]), json!([])), true)
+        };
+        // A Link-only card: the URL becomes a last paragraph, no media.
+        let r = card("<p>look</p>", json!([{"type": "Link", "href": "https://news.test/a?b=1&c=2", "mediaType": "text/html"}])).unwrap();
+        assert_eq!(r.summary.as_deref(), Some("look\n\nhttps://news.test/a?b=1&c=2"));
+        assert_eq!(r.media, None);
+        // Already in the text: nothing appended.
+        let r = card("<p>see https://news.test/a</p>", json!([{"type": "Link", "href": "https://news.test/a"}])).unwrap();
+        assert_eq!(r.summary.as_deref(), Some("see https://news.test/a"));
+        // With real media the card adds text and the image stays media.
+        let r = card("<p>x</p>", json!([{"type": "Image", "url": "https://files.test/a.png"}, {"type": "Link", "url": "https://news.test/b"}])).unwrap();
+        assert_eq!(r.summary.as_deref(), Some("x\n\nhttps://news.test/b"));
+        assert_eq!(r.media, Some(vec!["https://files.test/a.png".to_string()]));
+        // Not https: no card text (PHP's str_starts_with check).
+        let r = card("<p>x</p>", json!([{"type": "Link", "href": "http://news.test/c"}])).unwrap();
+        assert_eq!(r.summary.as_deref(), Some("x"));
+        // The switch path leaves cards alone unless the links switch is on.
+        assert!(row_opts(&create(json!({"type": "Note", "content": "x", "attachment": [{"type": "Link", "href": "https://n.test/d"}]}), json!([PUB]), json!([])), false).is_none());
     }
 
     #[test]
