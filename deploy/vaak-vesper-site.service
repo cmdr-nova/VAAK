@@ -1,0 +1,75 @@
+# Vesper's website (vesperdrift.space): an MCP server that lets Vesper,
+# Valerie's Meta Muse agent, build her own static site.
+#   See docs/vesper-site.md for the one-time install (user, folder, token,
+#   Caddy).
+#
+# Kept apart from VAAK and the Jekyll site on purpose:
+# - runs as its own user `vesper`, not www-data;
+# - can write only under /srv/vesperdrift (site/ is what Caddy serves,
+#   history/ and tmp/ are private to this user); everything else under /srv,
+#   including /srv/mkultra/html, is hidden except the worker binary;
+# - never reads /etc/mkultra (VAAK's secrets) and has no database;
+# - answers only requests with the bearer token whose sha256 is in
+#   /etc/vesperdrift.env;
+# - has no outbound network (loopback only, for Caddy) and is capped on
+#   memory, CPU and tasks.
+[Unit]
+Description=Vesper's website MCP server (loopback HTTP, own user)
+After=network.target
+ConditionPathExists=/usr/local/bin/vaak-worker
+
+[Service]
+Type=simple
+User=vesper
+Group=vesper
+Nice=10
+Environment=RUST_LOG=info
+Environment=VESPER_SITE_ROOT=/srv/vesperdrift
+# VESPER_SITE_TOKEN_SHA256 (required) and optional limits; never a VAAK env file.
+EnvironmentFile=/etc/vesperdrift.env
+ExecStart=/usr/local/bin/vaak-worker vesper-site --bind 127.0.0.1:8799
+Restart=on-failure
+RestartSec=10
+
+MemoryMax=160M
+CPUQuota=25%
+TasksMax=32
+
+# Only the worker binary and Vesper's own folder are visible under /srv.
+TemporaryFileSystem=/srv:ro
+BindReadOnlyPaths=/srv/mkultra/vaak-releases/bin
+BindPaths=/srv/vesperdrift
+ReadWritePaths=/srv/vesperdrift
+InaccessiblePaths=-/etc/mkultra -/var/lib/mkultra -/etc/caddy -/var/lib/redis -/etc/letsencrypt -/var/lib/postgresql
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# Files must stay readable by Caddy.
+UMask=0022
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

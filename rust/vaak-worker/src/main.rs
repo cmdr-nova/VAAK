@@ -172,6 +172,7 @@ mod inbox_route_shadow;
 mod inbox_route_undo;
 mod inbox_sig_shadow;
 mod parity_replay;
+mod vesper_site;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -738,6 +739,13 @@ enum Command {
         action: String,
         target: Option<String>,
     },
+    /// Vesper's website (vesperdrift.space): an MCP server whose file tools
+    /// reach one static-site folder only. Behind Caddy on loopback
+    /// (deploy/vaak-vesper-site.service). VESPER_SITE=0 idles it.
+    VesperSite {
+        #[arg(long, default_value = "127.0.0.1:8799")]
+        bind: String,
+    },
     /// Trending service: keeps On VAAK and network-wide trend snapshots
     /// fresh in Redis so page requests never compute them
     /// (deploy/vaak-trends-service.service). VAAK_TRENDS_SERVICE=0 idles it.
@@ -999,6 +1007,11 @@ async fn worker_main(cli: Cli) -> Result<()> {
             println!("{}", agent_map::admin::run(action, target.as_deref()).await?);
             return Ok(());
         }
+        // Same for Vesper's site: only VESPER_SITE_* variables, no VAAK data.
+        Command::VesperSite { bind } => {
+            let addr: SocketAddr = bind.parse()?;
+            return vesper_site::serve(addr).await;
+        }
         _ => {}
     }
 
@@ -1251,8 +1264,8 @@ async fn worker_main(cli: Cli) -> Result<()> {
             let addr: SocketAddr = bind.parse()?;
             nostr::backup_relay::serve(&cfg, addr).await?;
         }
-        Command::AgentMap { .. } | Command::AgentMapAdmin { .. } => {
-            unreachable!("agent map returns before config load");
+        Command::AgentMap { .. } | Command::AgentMapAdmin { .. } | Command::VesperSite { .. } => {
+            unreachable!("agent map and vesper site return before config load");
         }
         Command::TrendsService => {
             trends_service::run(&cfg).await?;
